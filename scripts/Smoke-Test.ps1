@@ -64,8 +64,8 @@ try {
     if ($unauthorized.StatusCode -ne 401) { throw 'API did not reject missing token' }
     $origin = Invoke-WebRequest -Uri "$url/api/processes" -Headers ($headers + @{ Origin = 'http://example.org' }) -SkipHttpErrorCheck -TimeoutSec 5
     if ($origin.StatusCode -ne 403) { throw 'API did not reject foreign origin' }
-    $home = Invoke-WebRequest -Uri $url -TimeoutSec 5
-    if ($home.Content -notmatch 'Process Monitor') { throw 'Dashboard unavailable' }
+    $dashboardResponse = Invoke-WebRequest -Uri $url -TimeoutSec 5
+    if ($dashboardResponse.Content -notmatch 'Process Monitor') { throw 'Dashboard unavailable' }
     Act start
     $first = Wait-Entry running
     $lastPid = $first.root_pid

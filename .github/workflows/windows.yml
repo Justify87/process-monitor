@@ -24,17 +24,15 @@ jobs:
       - name: Native Windows service smoke
         shell: pwsh
         run: ./scripts/Smoke-Test.ps1 -Executable ./target/release/process-monitor.exe -ServiceMode
+      - name: Stage portable package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist/scripts -Force | Out-Null
+          Copy-Item target/release/process-monitor.exe,Cargo.lock,config.example.toml,README.md,LICENSE -Destination dist
+          Copy-Item scripts/New-Config.ps1,scripts/Install-Service.ps1,scripts/Uninstall-Service.ps1 -Destination dist/scripts
       - name: Build artifact
         uses: actions/upload-artifact@v4
         with:
           name: process-monitor-windows-x64
-          path: |
-            target/release/process-monitor.exe
-            Cargo.lock
-            config.example.toml
-            scripts/New-Config.ps1
-            scripts/Install-Service.ps1
-            scripts/Uninstall-Service.ps1
-            README.md
-            LICENSE
+          path: dist/
           if-no-files-found: error
