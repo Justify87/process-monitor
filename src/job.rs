@@ -1,0 +1,198 @@
+//! Windows 10+ atomic job assignment and explicit inherited stdio.
+//! All raw handles are scoped here; the rest of the app uses safe OwnedHandle.
+use crate::config::ProcessConfig;
+use anyhow::{Result, Context, ensure};
+use std::{
+    ffi::{OsStr, c_void},
+    fs::{File, OpenOptions},
+    io,
+    mem::{size_of, size_of_val, zeroed},
+    os::windows::{ffi::OsStrExt, io::{AsRawHandle, FromRawHandle, OwnedHandle}},
+    path::{Path, PathBuf},
+    ptr::{null, null_mut},
+};
+use windows_sys::Win32::{
+    Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation},
+    System::{
+        JobObjects::*,
+        SystemInformation::GetSystemDirectoryW,
+        Threading::*,
+    },
+};
+
+// ProcThreadAttributeValue(13, FALSE, TRUE, FALSE): JOB_LIST.
+// The explicit value also works with SDK bindings that omit this macro.
+const JOB_LIST: usize = 0x0002_000D;
+const HANDLE_LIST: usize = 0x0002_0002;
+
+fn check(ok: i32) -> io::Result<()> {
+    if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+fn wide(s: &OsStr) -> Vec<u16> {
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}
+fn owned(h: HANDLE) -> io::Result<OwnedHandle> {
+    if h.is_null() || h as isize == -1 { return Err(io::Error::last_os_error()); }
+    // SAFETY: caller transfers a newly acquired, non-pseudo handle.
+    Ok(unsafe { OwnedHandle::from_raw_handle(h) })
+}
+
+// Standard Windows CRT argument quoting, including trailing backslashes.
+fn quote(s: &str) -> String {
+    let mut out = String::from("\"");
+    let mut slashes = 0;
+    for c in s.chars() {
+        match c {
+            '\\' => slashes += 1,
+            '"' => {
+                out.extend(std::iter::repeat_n('\\', slashes * 2 + 1));
+                out.push('"');
+                slashes = 0;
+            }
+            _ => {
+                out.extend(std::iter::repeat_n('\\', slashes));
+                slashes = 0;
+                out.push(c);
+            }
+        }
+    }
+    out.extend(std::iter::repeat_n('\\', slashes * 2));
+    out.push('"');
+    out
+}
+
+fn command(p: &ProcessConfig) -> Result<(PathBuf, String)> {
+    let path = p.program.to_str().context("non-Unicode program path")?;
+    if p.program.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
+        let mut cmd = quote(path);
+        for arg in &p.args { cmd.push(' '); cmd.push_str(&quote(arg)); }
+        return Ok((p.program.clone(), cmd));
+    }
+    // Never resolve cmd.exe through PATH or a user-controlled COMSPEC.
+    let mut buf = vec![0u16; 32768];
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    ensure!(len > 0 && len < buf.len(), "cannot resolve Windows system directory");
+    let exe = PathBuf::from(String::from_utf16(&buf[..len])?).join("cmd.exe");
+    let cmd = format!("{} /D /V:OFF /S /C \"\"{}\"\"", quote(exe.to_str().context("system path")?), path);
+    Ok((exe, cmd))
+}
+
+struct Attributes {
+    // usize allocation ensures sufficient alignment; moving Vec does not move its buffer.
+    _storage: Vec<usize>,
+    ptr: LPPROC_THREAD_ATTRIBUTE_LIST,
+}
+impl Attributes {
+    fn new() -> io::Result<Self> {
+        let mut size = 0usize;
+        unsafe { InitializeProcThreadAttributeList(null_mut(), 2, 0, &mut size); }
+        if size == 0 { return Err(io::Error::last_os_error()); }
+        let mut storage = vec![0usize; size.div_ceil(size_of::<usize>())];
+        let ptr = storage.as_mut_ptr().cast();
+        unsafe { check(InitializeProcThreadAttributeList(ptr, 2, 0, &mut size))?; }
+        Ok(Self { _storage: storage, ptr })
+    }
+    fn set_handles(&self, attr: usize, handles: &mut [HANDLE]) -> io::Result<()> {
+        // The caller keeps the backing handle arrays alive through CreateProcessW.
+        unsafe { check(UpdateProcThreadAttribute(self.ptr, 0, attr, handles.as_mut_ptr().cast(), size_of_val(handles), null_mut(), null_mut())) }
+    }
+}
+impl Drop for Attributes {
+    fn drop(&mut self) { unsafe { DeleteProcThreadAttributeList(self.ptr); } }
+}
+
+pub struct Job {
+    handle: OwnedHandle,
+    root: OwnedHandle,
+    pub pid: u32,
+}
+impl Job {
+    pub fn launch(p: &ProcessConfig, log: &Path) -> Result<Self> {
+        let (exe, cmd) = command(p)?;
+        let mut cmd = wide(OsStr::new(&cmd));
+        let exe = wide(exe.as_os_str());
+        let cwd = wide(p.cwd.as_os_str());
+        let handle = owned(unsafe { CreateJobObjectW(null(), null()) }).context("create job")?;
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        unsafe {
+            check(SetInformationJobObject(handle.as_raw_handle(), JobObjectExtendedLimitInformation, (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast::<c_void>(), size_of_val(&limits) as u32)).context("set job limits")?;
+        }
+
+        let output = OpenOptions::new().create(true).append(true).open(log).context("open process log")?;
+        let input = File::open("NUL").context("open NUL")?;
+        let mut inherited = [input.as_raw_handle(), output.as_raw_handle()];
+        for h in inherited { unsafe { check(SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT))?; } }
+        let mut job_handles = [handle.as_raw_handle()];
+        let attrs = Attributes::new()?;
+        attrs.set_handles(JOB_LIST, &mut job_handles).context("atomic job assignment requires Windows 10+")?;
+        attrs.set_handles(HANDLE_LIST, &mut inherited)?;
+        let mut startup: STARTUPINFOEXW = unsafe { zeroed() };
+        startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput = inherited[0];
+        startup.StartupInfo.hStdOutput = inherited[1];
+        startup.StartupInfo.hStdError = inherited[1];
+        startup.lpAttributeList = attrs.ptr;
+        let mut info: PROCESS_INFORMATION = unsafe { zeroed() };
+        unsafe {
+            check(CreateProcessW(exe.as_ptr(), cmd.as_mut_ptr(), null(), null(), 1, EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW, null(), cwd.as_ptr(), &startup.StartupInfo, &mut info)).context("launch configured process")?;
+        }
+        // Both handles are returned by successful CreateProcessW.
+        let root = owned(info.hProcess)?;
+        let _thread = owned(info.hThread)?;
+        Ok(Self { handle, root, pid: info.dwProcessId })
+    }
+
+    pub fn active(&self) -> io::Result<u32> {
+        let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { zeroed() };
+        unsafe { check(QueryInformationJobObject(self.handle.as_raw_handle(), JobObjectBasicAccountingInformation, (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(), size_of_val(&info) as u32, null_mut()))?; }
+        Ok(info.ActiveProcesses)
+    }
+    pub fn root_pid(&self) -> io::Result<Option<u32>> {
+        match unsafe { WaitForSingleObject(self.root.as_raw_handle(), 0) } {
+            0 => Ok(None),
+            258 => Ok(Some(self.pid)),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+    pub fn exit_code(&self) -> io::Result<u32> {
+        let mut code = 0;
+        unsafe { check(GetExitCodeProcess(self.root.as_raw_handle(), &mut code))?; }
+        Ok(code)
+    }
+    pub fn stop(&self) -> io::Result<()> {
+        unsafe { check(TerminateJobObject(self.handle.as_raw_handle(), 1)) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{thread, time::{Duration, Instant}};
+    #[test]
+    fn quotes_trailing_backslashes_and_quotes() {
+        assert_eq!(quote(r"C:\path\"), r#""C:\path\\""#);
+        assert_eq!(quote("a\"b"), r#""a\"b""#);
+        assert_eq!(quote(""), "\"\"");
+    }
+    #[test]
+    fn batch_descendant_remains_tracked_after_root_exits() {
+        let dir = std::env::temp_dir().join(format!("pm-job-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("child.cmd");
+        std::fs::write(&script, "@echo off\r\nstart \"\" /b ping.exe -n 60 127.0.0.1\r\nexit /b 0\r\n").unwrap();
+        let p = ProcessConfig { id:"test".into(), name:"Test".into(), program:script, cwd:dir.clone(), args:vec![], autostart:false, autorestart:false };
+        let job = Job::launch(&p, &dir.join("output.log")).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while job.root_pid().unwrap().is_some() && Instant::now() < deadline { thread::sleep(Duration::from_millis(50)); }
+        assert!(job.root_pid().unwrap().is_none());
+        assert!(job.active().unwrap() > 0);
+        job.stop().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while job.active().unwrap() > 0 && Instant::now() < deadline { thread::sleep(Duration::from_millis(50)); }
+        assert_eq!(job.active().unwrap(), 0);
+        drop(job);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
