@@ -1,0 +1,36 @@
+name: Windows validation
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: rustup update stable --no-self-update
+      - name: Unit and process-tree tests
+        run: cargo +stable test --locked
+      - name: Release build
+        run: cargo +stable build --release --locked
+      - name: HTTP and crash cleanup smoke
+        shell: pwsh
+        run: ./scripts/Smoke-Test.ps1 -Executable ./target/release/process-monitor.exe
+      - name: Native Windows service smoke
+        shell: pwsh
+        run: ./scripts/Smoke-Test.ps1 -Executable ./target/release/process-monitor.exe -ServiceMode
+      - name: Stage portable package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist/scripts -Force | Out-Null
+          Copy-Item target/release/process-monitor.exe,Cargo.lock,config.example.toml,README.md,LICENSE -Destination dist
+          Copy-Item scripts/New-Config.ps1,scripts/Install-Service.ps1,scripts/Uninstall-Service.ps1 -Destination dist/scripts
+      - name: Build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: process-monitor-windows-x64
+          path: dist/
+          if-no-files-found: error
