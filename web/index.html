@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Process Monitor</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<main>
+<header><div><p class="eyebrow">LOCAL WINDOWS SUPERVISOR</p><h1>Process Monitor</h1><p class="muted">Manage your background applications.</p></div><div class="session"><span id="connection" role="status">Not connected</span><button id="logout" hidden>Lock</button></div></header>
+<section id="login"><h2>Unlock dashboard</h2><p class="muted">Use the token from your local configuration.</p><form id="login-form"><label for="token">Access token</label><div class="login-row"><input id="token" type="password" required autocomplete="off" spellcheck="false"><button type="submit">Connect</button></div></form></section>
+<p id="message" role="alert" hidden></p>
+<section id="dashboard" hidden>
+<div class="summary"><div><span class="muted">Running</span><strong id="running">—</strong></div><div><span class="muted">Configured</span><strong id="total">—</strong></div><div><span class="muted">Needs attention</span><strong id="attention">—</strong></div></div>
+<div class="section-title"><h2>Processes</h2><span class="muted">Refreshes every 2 seconds</span></div>
+<div id="processes"></div>
+<p class="muted note">Stop and restart terminate the complete process tree. Running means a process exists, not that its HTTP endpoint is healthy.</p>
+</section>
+</main></body></html>
