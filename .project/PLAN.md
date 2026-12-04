@@ -6,5 +6,5 @@ Semantics: IDs immutable; states PLANNED / IMPLEMENTED / VERIFIED / BLOCKED. Rev
 | M02 | M01 | T04 config validation; T05 process tree ownership; T06 state machine/restart; T07 tests | R02 | IMPLEMENTED |
 | M03 | M02 | T08 loopback API/auth; T09 dashboard; T10 SCM lifecycle | R03 | IMPLEMENTED |
 | M04 | M03 | T11 example/config/install docs; T12 Windows CI/smoke; T13 final acceptance | R04 | CI verified at 403b4a0; local acceptance open |
-| M05 | M04 | [Reliability hardening](M05.md), T14–T20 | G05 | PLANNED |
+| M05 | M04 | [Reliability hardening](M05.md), T14–T20 | G05 | IMPLEMENTED; CI/local gates pending |
 Release gate: Windows CI must pass, lockfile committed, and the actual three local apps must pass manual smoke in foreground and service modes. Do not mark READY solely on static reviews.

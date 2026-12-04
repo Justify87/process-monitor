@@ -47,8 +47,10 @@ fn run_service() -> Result<()> {
         ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
         _ => ServiceControlHandlerResult::NotImplemented,
     };
-    let handle = service_control_handler::register(NAME, handler)?;
-    handle.set_service_status(status(ServiceState::StartPending, 0))?;
+    let handle = service_control_handler::register(NAME, handler)
+        .map_err(anyhow::Error::from).inspect_err(write_error)?;
+    handle.set_service_status(status(ServiceState::StartPending, 0))
+        .map_err(anyhow::Error::from).inspect_err(write_error)?;
     let result = (|| -> Result<()> {
         let path = PathBuf::from(std::env::args_os().nth(2).context("missing config path")?);
         let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;

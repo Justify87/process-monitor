@@ -192,26 +192,33 @@ mod tests {
         };
         Entry::new(config, std::path::Path::new(r"C:\nonexistent-pm-test"))
     }
-    #[test]
-    fn stop_cancels_due_autostart_without_launching() {
-        let mut e = entry(true);
-        assert!(e.pending.is_some());
-        assert_eq!(e.phase, Phase::RestartWait);
+    fn assert_stop_cancels_pending(mut e: Entry, label: &str) {
+        let dir = std::env::temp_dir().join(format!("pm-intent-{label}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        e.log = dir.join("attempt.log");
+        // Even a failed launch opens the log before CreateProcessW. This detects
+        // a transient launch attempt whose error would otherwise be cleared by stop.
+        assert!(!e.log.exists());
         e.action("stop").unwrap();
         e.tick();
         assert_eq!(e.phase, Phase::Stopped);
         assert!(e.pending.is_none() && e.job.is_none() && !e.desired);
-        assert!(e.error.is_none());
+        assert!(e.error.is_none() && !e.log.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn stop_cancels_due_autostart_without_launching() {
+        let e = entry(true);
+        assert!(e.pending.is_some());
+        assert_eq!(e.phase, Phase::RestartWait);
+        assert_stop_cancels_pending(e, "autostart");
     }
     #[test]
     fn stop_cancels_due_retry_without_launching() {
         let mut e = entry(false);
         e.desired = true;
         e.retry(Instant::now() - RETRY_DELAY);
-        e.action("stop").unwrap();
-        e.tick();
-        assert_eq!(e.phase, Phase::Stopped);
-        assert!(e.pending.is_none() && e.error.is_none());
+        assert_stop_cancels_pending(e, "retry");
     }
     #[test]
     fn stop_cancels_queued_restart_after_old_job_has_exited() {
@@ -238,6 +245,7 @@ mod tests {
         }
         assert_eq!(job.active().unwrap(), 0);
         assert!(job.root_pid().unwrap().is_none());
+        e.log = dir.join("unexpected-restart.log");
         e.observe();
         assert_eq!(e.phase, Phase::RestartWait);
         assert!(e.pending.is_some() && e.job.is_none());
@@ -245,6 +253,7 @@ mod tests {
         e.tick();
         assert_eq!(e.phase, Phase::Stopped);
         assert!(e.job.is_none() && e.pending.is_none() && !e.desired);
+        assert!(!e.log.exists());
         drop(e);
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
