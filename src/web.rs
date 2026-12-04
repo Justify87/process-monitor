@@ -54,7 +54,7 @@ async fn css() -> impl IntoResponse { ([(header::CONTENT_TYPE, "text/css; charse
 async fn list(State(app): State<Shared>) -> Response {
     match app.entries.lock() {
         Ok(mut entries) => {
-            for e in entries.iter_mut() { e.tick(); }
+            for e in entries.iter_mut() { e.observe(); }
             Json(entries.iter().map(Entry::snapshot).collect::<Vec<_>>()).into_response()
         }
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "manager unavailable").into_response(),
@@ -64,7 +64,6 @@ async fn list(State(app): State<Shared>) -> Response {
 async fn action(State(app): State<Shared>, RoutePath((id, action)): RoutePath<(String, String)>) -> Response {
     let Ok(mut entries) = app.entries.lock() else { return (StatusCode::INTERNAL_SERVER_ERROR, "manager unavailable").into_response(); };
     let Some(e) = entries.iter_mut().find(|e| e.id() == id) else { return StatusCode::NOT_FOUND.into_response(); };
-    e.tick();
     if let Err(message) = e.action(&action) {
         return (StatusCode::CONFLICT, message).into_response();
     }

@@ -36,6 +36,7 @@ pub struct Entry {
     retries: u8,
     exit: Option<u32>,
     error: Option<String>,
+    observation_error: Option<String>,
     active: Option<u32>,
     pid: Option<u32>,
 }
@@ -44,8 +45,8 @@ impl Entry {
     pub fn new(config: ProcessConfig, logs: &std::path::Path) -> Self {
         let log = logs.join(format!("process-{}.log", config.id));
         let desired = config.autostart;
-        let mut e = Self { config, log, job:None, phase:Phase::Stopped, started:None, pending:None, desired, stopping:false, retries:0, exit:None, error:None, active:Some(0), pid:None };
-        if desired { e.pending = Some(Instant::now()); }
+        let mut e = Self { config, log, job:None, phase:Phase::Stopped, started:None, pending:None, desired, stopping:false, retries:0, exit:None, error:None, observation_error:None, active:Some(0), pid:None };
+        if desired { e.pending = Some(Instant::now()); e.phase = Phase::RestartWait; }
         e
     }
     pub fn id(&self) -> &str { &self.config.id }
@@ -63,6 +64,7 @@ impl Entry {
         self.pending = None;
         self.stopping = false;
         self.error = None;
+        self.observation_error = None;
         match Job::launch(&self.config, &self.log) {
             Ok(job) => {
                 self.pid = Some(job.pid);
@@ -78,45 +80,56 @@ impl Entry {
             }
         }
     }
-    pub fn tick(&mut self) {
+    // Observation may schedule a start, but never launches a process.
+    pub fn observe(&mut self) {
         let now = Instant::now();
         if let Some(job) = &self.job {
             match (job.active(), job.root_pid()) {
                 (Ok(n), Ok(pid)) => {
+                    self.observation_error = None;
                     self.active = Some(n);
                     self.pid = pid;
-                    if n == 0 {
+                    if n == 0 && pid.is_none() {
                         self.exit = job.exit_code().ok();
+                        self.reset_retry_budget(now);
                         self.job = None;
                         self.started = None;
                         if self.stopping {
                             self.stopping = false;
                             self.phase = Phase::Stopped;
-                            if self.desired { self.launch(); }
+                            if self.desired { self.pending = Some(now); self.phase = Phase::RestartWait; }
                         } else {
                             self.phase = if self.exit == Some(0) { Phase::Exited } else { Phase::Failed };
                             self.retry(now);
                         }
                     } else {
                         self.phase = if self.stopping { Phase::Stopping } else { Phase::Running };
-                        if self.started.is_some_and(|t| now.duration_since(t) >= STABLE) { self.retries = 0; }
+                        if !self.stopping { self.reset_retry_budget(now); }
                     }
                 }
                 (a, b) => {
                     self.phase = Phase::Unknown;
                     self.active = None;
                     self.pid = None;
-                    self.error = Some(format!("job query failed: {a:?}, {b:?}"));
+                    self.observation_error = Some(format!("job query failed: {a:?}, {b:?}"));
                     // Retain ownership; never launch another tree when status is uncertain.
                 }
             }
-        } else if self.pending.is_some_and(|t| now >= t) {
+        }
+    }
+    fn reset_retry_budget(&mut self, now: Instant) {
+        if self.started.is_some_and(|t| now.saturating_duration_since(t) >= STABLE) { self.retries = 0; }
+    }
+    pub fn tick(&mut self) {
+        self.observe();
+        if self.job.is_none() && self.desired && self.pending.is_some_and(|t| Instant::now() >= t) {
             self.launch();
         }
     }
     pub fn action(&mut self, action: &str) -> Result<(), String> {
         match action {
             "start" => {
+                self.observe();
                 if self.job.is_some() {
                     if self.stopping { return Err("stop in progress; use restart to queue a start".into()); }
                     return Ok(());
@@ -126,9 +139,14 @@ impl Entry {
                 self.launch();
             }
             "stop" | "restart" => {
+                // Apply the stop intent before observing a completed generation.
+                self.desired = false;
+                self.pending = None;
+                self.observe();
                 self.desired = action == "restart";
                 self.pending = None;
                 self.retries = 0;
+                self.error = None;
                 if let Some(job) = &self.job {
                     if !self.stopping {
                         if let Err(e) = job.stop() {
@@ -153,8 +171,65 @@ impl Entry {
             id:self.config.id.clone(), name:self.config.name.clone(), phase:self.phase,
             root_pid:self.pid, active_processes:self.active,
             uptime_seconds:self.started.map(|s| s.elapsed().as_secs()),
-            last_exit:self.exit, error:self.error.clone(), autorestart:self.config.autorestart,
+            last_exit:self.exit, error:self.observation_error.clone().or_else(|| self.error.clone()), autorestart:self.config.autorestart,
             retries:self.retries,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn entry(autostart: bool) -> Entry {
+        // Intentionally invalid executable; tests exercise intent and budget without spawning.
+        let config = ProcessConfig {
+            id: "state-test".into(), name: "State test".into(),
+            program: PathBuf::from(r"C:\nonexistent-pm-test\missing.exe"),
+            cwd: PathBuf::from(r"C:\nonexistent-pm-test"),
+            args: vec![], autostart, autorestart: true,
+        };
+        Entry::new(config, std::path::Path::new(r"C:\nonexistent-pm-test"))
+    }
+    #[test]
+    fn stop_cancels_due_autostart_without_launching() {
+        let mut e = entry(true);
+        assert!(e.pending.is_some());
+        assert_eq!(e.phase, Phase::RestartWait);
+        e.action("stop").unwrap();
+        e.tick();
+        assert_eq!(e.phase, Phase::Stopped);
+        assert!(e.pending.is_none() && e.job.is_none() && !e.desired);
+        assert!(e.error.is_none());
+    }
+    #[test]
+    fn stop_cancels_due_retry_without_launching() {
+        let mut e = entry(false);
+        e.desired = true;
+        e.retry(Instant::now() - RETRY_DELAY);
+        e.action("stop").unwrap();
+        e.tick();
+        assert_eq!(e.phase, Phase::Stopped);
+        assert!(e.pending.is_none() && e.error.is_none());
+    }
+    #[test]
+    fn retry_budget_is_capped_and_resets_after_stable_run() {
+        let mut e = entry(false);
+        let now = Instant::now();
+        e.desired = true;
+        for attempt in 1..=MAX_RETRIES {
+            e.pending = None;
+            e.retry(now);
+            assert_eq!(e.retries, attempt);
+            assert_eq!(e.pending, Some(now + RETRY_DELAY));
+        }
+        e.pending = None;
+        e.phase = Phase::Failed;
+        e.retry(now);
+        assert!(!e.desired && e.pending.is_none());
+        e.started = Some(now);
+        e.reset_retry_budget(now + STABLE - Duration::from_secs(1));
+        assert_eq!(e.retries, MAX_RETRIES);
+        e.reset_retry_budget(now + STABLE);
+        assert_eq!(e.retries, 0);
     }
 }
