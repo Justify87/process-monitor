@@ -23,7 +23,7 @@ fn main() -> anyhow::Result<()> {
         let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
         runtime.block_on(web::run(&config, async {
             let _ = tokio::signal::ctrl_c().await;
-        }, || { println!("Process Monitor is ready."); Ok(()) }))?;
+        }, || { println!("Process Monitor is ready."); Ok(()) }, || Ok(())))?;
     } else {
         anyhow::bail!("unknown mode; use run or service");
     }

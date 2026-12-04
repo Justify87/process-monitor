@@ -15,10 +15,12 @@ pub fn dispatch() -> Result<()> {
 }
 
 fn service_main(_: Vec<OsString>) {
-    if let Err(e) = run_service() {
-        if let Some(path) = std::env::args_os().nth(2).map(PathBuf::from) {
-            let _ = std::fs::write(path.with_extension("error.log"), format!("{e:#}\n"));
-        }
+    let _ = run_service();
+}
+
+fn write_error(e: &anyhow::Error) {
+    if let Some(path) = std::env::args_os().nth(2).map(PathBuf::from) {
+        let _ = std::fs::write(path.with_extension("error.log"), format!("{e:#}\n"));
     }
 }
 
@@ -55,11 +57,14 @@ fn run_service() -> Result<()> {
         }, || {
             handle.set_service_status(status(ServiceState::Running, 0))?;
             Ok(())
+        }, || {
+            handle.set_service_status(status(ServiceState::StopPending, 0))?;
+            Ok(())
         }));
-        let _ = handle.set_service_status(status(ServiceState::StopPending, 0));
         drop(runtime);
         result
     })();
+    if let Err(ref e) = result { write_error(e); }
     let code = if result.is_ok() { 0 } else { 1 };
     handle.set_service_status(status(ServiceState::Stopped, code))?;
     result

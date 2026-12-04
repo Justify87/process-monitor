@@ -166,6 +166,7 @@ impl Entry {
         }
         Ok(())
     }
+    pub fn has_job(&self) -> bool { self.job.is_some() }
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             id:self.config.id.clone(), name:self.config.name.clone(), phase:self.phase,
