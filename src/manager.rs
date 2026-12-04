@@ -51,6 +51,7 @@ impl Entry {
     }
     pub fn id(&self) -> &str { &self.config.id }
     fn retry(&mut self, now: Instant) {
+        self.pending = None;
         if self.desired && self.config.autorestart && self.retries < MAX_RETRIES {
             self.retries += 1;
             self.pending = Some(now + RETRY_DELAY);

@@ -25,7 +25,7 @@ name = "Ping test"
 program = '$system\PING.EXE'
 cwd = '$system'
 args = ["-n", "120", "127.0.0.1"]
-autostart = false
+autostart = true
 autorestart = true
 "@ | Set-Content -LiteralPath $cfg -Encoding utf8NoBOM
 $proc = $null
@@ -59,19 +59,24 @@ try {
     } else {
         $proc = Start-Process -FilePath $exe -ArgumentList ('run "{0}"' -f $cfg) -PassThru -RedirectStandardOutput (Join-Path $dir 'stdout.log') -RedirectStandardError (Join-Path $dir 'stderr.log')
     }
-    Wait-Entry stopped | Out-Null
+    # A configured autostart must work without any HTTP action.
+    $first = Wait-Entry running
+    if (!$first.root_pid) { throw 'Autostart did not create a root PID' }
     $unauthorized = Invoke-WebRequest -Uri "$url/api/processes" -SkipHttpErrorCheck -TimeoutSec 5
     if ($unauthorized.StatusCode -ne 401) { throw 'API did not reject missing token' }
     $origin = Invoke-WebRequest -Uri "$url/api/processes" -Headers ($headers + @{ Origin = 'http://example.org' }) -SkipHttpErrorCheck -TimeoutSec 5
     if ($origin.StatusCode -ne 403) { throw 'API did not reject foreign origin' }
     $dashboardResponse = Invoke-WebRequest -Uri $url -TimeoutSec 5
     if ($dashboardResponse.Content -notmatch 'Process Monitor') { throw 'Dashboard unavailable' }
-    Act start
-    $first = Wait-Entry running
     $lastPid = $first.root_pid
     if (!$lastPid) { throw 'Expected a root PID' }
     Act start
     if ((Get-Entry).root_pid -ne $lastPid) { throw 'Duplicate start replaced root PID' }
+    # Kill the child externally to exercise real autorestart rather than a manual restart.
+    Stop-Process -Id $lastPid -Force
+    $recovered = Wait-Entry running $lastPid
+    if ($recovered.retries -ne 1) { throw 'Unexpected automatic restart count' }
+    $lastPid = $recovered.root_pid
     Act restart
     $second = Wait-Entry running $lastPid
     if (Get-Process -Id $lastPid -ErrorAction SilentlyContinue) { throw 'Old root survived restart' }
@@ -86,6 +91,14 @@ try {
     if ($ServiceMode) {
         Stop-Service ProcessMonitor
         (Get-Service ProcessMonitor).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(25))
+        if (Get-Process -Id $lastPid -ErrorAction SilentlyContinue) { throw 'Old root survived SCM Stopped' }
+        # Start again immediately; autostart must produce a fresh generation.
+        Start-Service ProcessMonitor
+        $next = Wait-Entry running $lastPid
+        $lastPid = $next.root_pid
+        Stop-Service ProcessMonitor
+        (Get-Service ProcessMonitor).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(25))
+        if (Get-Process -Id $lastPid -ErrorAction SilentlyContinue) { throw 'Root survived second SCM stop' }
     } else {
         # Abrupt supervisor exit must also kill its job-owned child.
         Stop-Process -Id $proc.Id -Force
