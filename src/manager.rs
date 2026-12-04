@@ -214,6 +214,49 @@ mod tests {
         assert!(e.pending.is_none() && e.error.is_none());
     }
     #[test]
+    fn stop_cancels_queued_restart_after_old_job_has_exited() {
+        let dir = std::env::temp_dir().join(format!("pm-manager-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let system = PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot")).join("System32");
+        let mut e = Entry::new(ProcessConfig {
+            id: "queued".into(), name: "Queued restart".into(),
+            program: system.join("PING.EXE"), cwd: system,
+            args: vec!["-n".into(), "60".into(), "127.0.0.1".into()],
+            autostart: false, autorestart: true,
+        }, &dir);
+        e.action("start").unwrap();
+        assert!(e.has_job());
+        e.observation_error = Some("old query error".into());
+        e.observe();
+        assert!(e.observation_error.is_none());
+        e.action("restart").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // Wait using the existing job only, without observing/scheduling through Entry.
+        let job = e.job.as_ref().unwrap();
+        while (job.active().unwrap() != 0 || job.root_pid().unwrap().is_some()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(job.active().unwrap(), 0);
+        assert!(job.root_pid().unwrap().is_none());
+        e.observe();
+        assert_eq!(e.phase, Phase::RestartWait);
+        assert!(e.pending.is_some() && e.job.is_none());
+        e.action("stop").unwrap();
+        e.tick();
+        assert_eq!(e.phase, Phase::Stopped);
+        assert!(e.job.is_none() && e.pending.is_none() && !e.desired);
+        drop(e);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match std::fs::remove_dir_all(&dir) {
+                Ok(()) => break,
+                Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) && Instant::now() < deadline =>
+                    std::thread::sleep(Duration::from_millis(50)),
+                Err(e) => panic!("test directory cleanup failed: {e}"),
+            }
+        }
+    }
+    #[test]
     fn retry_budget_is_capped_and_resets_after_stable_run() {
         let mut e = entry(false);
         let now = Instant::now();

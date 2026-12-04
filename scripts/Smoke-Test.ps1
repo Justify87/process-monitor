@@ -10,12 +10,26 @@ New-Item -ItemType Directory -Path $dir | Out-Null
 $socket = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
 $socket.Start()
 $port = $socket.LocalEndpoint.Port
+# Reserve a separate port while selecting it; release both before launching.
+$childSocket = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+$childSocket.Start()
+$childPort = $childSocket.LocalEndpoint.Port
+$childSocket.Stop()
 $socket.Stop()
 $token = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)).ToLowerInvariant()
 $headers = @{ Authorization = "Bearer $token" }
 $url = "http://127.0.0.1:$port"
 $cfg = Join-Path $dir 'config.toml'
 $system = [Environment]::SystemDirectory
+$listenerScript = Join-Path $dir 'listener.ps1'
+@'
+param([int]$Port)
+$ErrorActionPreference = 'Stop'
+$listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, $Port)
+$listener.ExclusiveAddressUse = $true
+$listener.Start()
+try { while ($true) { Start-Sleep -Seconds 1 } } finally { $listener.Stop() }
+'@ | Set-Content -LiteralPath $listenerScript -Encoding utf8NoBOM
 @"
 port = $port
 token = "$token"
@@ -27,13 +41,21 @@ cwd = '$system'
 args = ["-n", "120", "127.0.0.1"]
 autostart = true
 autorestart = true
+[[process]]
+id = "listener"
+name = "Listener test"
+program = '$system\WindowsPowerShell\v1.0\powershell.exe'
+cwd = '$dir'
+args = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', '$listenerScript', '$childPort']
+autostart = true
+autorestart = false
 "@ | Set-Content -LiteralPath $cfg -Encoding utf8NoBOM
 $proc = $null
 $installed = $false
 $lastPid = $null
 function Get-Entry {
     $items = Invoke-RestMethod -Uri "$url/api/processes" -Headers $headers -TimeoutSec 3
-    return @($items)[0]
+    return @($items | Where-Object { $_.id -eq 'ping' })[0]
 }
 function Wait-Entry([string]$phase, [int]$differentPid = 0) {
     $deadline = [DateTime]::UtcNow.AddSeconds(25)
@@ -45,6 +67,21 @@ function Wait-Entry([string]$phase, [int]$differentPid = 0) {
         Start-Sleep -Milliseconds 250
     } while ([DateTime]::UtcNow -lt $deadline)
     throw "Timeout waiting for $phase (last state: $($entry | ConvertTo-Json -Compress))"
+}
+function Wait-Listener([int]$differentPid = 0) {
+    $deadline = [DateTime]::UtcNow.AddSeconds(25)
+    do {
+        try {
+            $items = Invoke-RestMethod -Uri "$url/api/processes" -Headers $headers -TimeoutSec 3
+            $entry = @($items | Where-Object { $_.id -eq 'listener' })[0]
+            if ($entry.phase -eq 'running' -and $entry.root_pid -and $entry.root_pid -ne $differentPid) {
+                $bound = Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort $childPort -State Listen -ErrorAction SilentlyContinue
+                if ($bound.OwningProcess -contains $entry.root_pid) { return $entry.root_pid }
+            }
+        } catch { }
+        Start-Sleep -Milliseconds 250
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw 'Child listener failed to bind'
 }
 function Act([string]$action) {
     Invoke-RestMethod -Method Post -Uri "$url/api/processes/ping/$action" -Headers $headers -TimeoutSec 5 | Out-Null
@@ -62,6 +99,7 @@ try {
     # A configured autostart must work without any HTTP action.
     $first = Wait-Entry running
     if (!$first.root_pid) { throw 'Autostart did not create a root PID' }
+    $listenerPid = Wait-Listener
     $unauthorized = Invoke-WebRequest -Uri "$url/api/processes" -SkipHttpErrorCheck -TimeoutSec 5
     if ($unauthorized.StatusCode -ne 401) { throw 'API did not reject missing token' }
     $origin = Invoke-WebRequest -Uri "$url/api/processes" -Headers ($headers + @{ Origin = 'http://example.org' }) -SkipHttpErrorCheck -TimeoutSec 5
@@ -92,13 +130,17 @@ try {
         Stop-Service ProcessMonitor
         (Get-Service ProcessMonitor).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(25))
         if (Get-Process -Id $lastPid -ErrorAction SilentlyContinue) { throw 'Old root survived SCM Stopped' }
-        # Start again immediately; autostart must produce a fresh generation.
+        if (Get-Process -Id $listenerPid -ErrorAction SilentlyContinue) { throw 'Listener survived SCM Stopped' }
+        # Start again immediately; both children must produce a fresh generation.
+        # The listener must bind the same exclusive port without overlap.
         Start-Service ProcessMonitor
         $next = Wait-Entry running $lastPid
         $lastPid = $next.root_pid
+        $listenerPid = Wait-Listener $listenerPid
         Stop-Service ProcessMonitor
         (Get-Service ProcessMonitor).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(25))
         if (Get-Process -Id $lastPid -ErrorAction SilentlyContinue) { throw 'Root survived second SCM stop' }
+        if (Get-Process -Id $listenerPid -ErrorAction SilentlyContinue) { throw 'Listener survived second SCM stop' }
     } else {
         # Abrupt supervisor exit must also kill its job-owned child.
         Stop-Process -Id $proc.Id -Force
@@ -107,6 +149,9 @@ try {
     $deadline = [DateTime]::UtcNow.AddSeconds(10)
     while ((Get-Process -Id $lastPid -ErrorAction SilentlyContinue) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 200 }
     if (Get-Process -Id $lastPid -ErrorAction SilentlyContinue) { throw 'Root survived monitor shutdown' }
+    $deadline = [DateTime]::UtcNow.AddSeconds(10)
+    while ((Get-Process -Id $listenerPid -ErrorAction SilentlyContinue) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 200 }
+    if (Get-Process -Id $listenerPid -ErrorAction SilentlyContinue) { throw 'Listener survived monitor shutdown' }
     Write-Host "Smoke test passed (service=$ServiceMode)"
 } finally {
     if ($installed) {
