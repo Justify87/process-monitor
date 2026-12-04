@@ -193,6 +193,20 @@ mod tests {
         while job.active().unwrap() > 0 && Instant::now() < deadline { thread::sleep(Duration::from_millis(50)); }
         assert_eq!(job.active().unwrap(), 0);
         drop(job);
-        std::fs::remove_dir_all(dir).unwrap();
+        // Windows may report zero active job processes before all inherited
+        // file handles are released. Retry transient sharing/lock violations
+        // only; all process-lifetime assertions above remain strict.
+        let cleanup_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match std::fs::remove_dir_all(&dir) {
+                Ok(()) => break,
+                Err(e) if matches!(e.raw_os_error(), Some(32 | 33))
+                    && Instant::now() < cleanup_deadline =>
+                {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => panic!("test directory cleanup failed: {e}"),
+            }
+        }
     }
 }
