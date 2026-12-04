@@ -1,0 +1,29 @@
+# Copy to config.toml. Replace token and paths before use.
+port = 8787
+token = "REPLACE_WITH_RANDOM_64_HEX_CHARACTERS"
+
+[[process]]
+id = "comfyui"
+name = "ComfyUI"
+program = 'C:\Apps\ComfyUI\run_nvidia_gpu.bat'
+cwd = 'C:\Apps\ComfyUI'
+autostart = false
+autorestart = false
+
+[[process]]
+id = "smartgallery"
+name = "SmartGallery"
+program = 'C:\Apps\SmartGallery\run_smartgallery.bat'
+cwd = 'C:\Apps\SmartGallery'
+autostart = false
+autorestart = false
+
+[[process]]
+id = "filebrowser"
+name = "FileBrowser Quantum"
+program = 'C:\Apps\FileBrowser\filebrowser.exe'
+cwd = 'C:\Apps\FileBrowser'
+# Use the actual arguments of your installed version; this is intentionally empty.
+args = []
+autostart = false
+autorestart = false

@@ -1,9 +1,9 @@
 # Milestone ledger
 Semantics: IDs immutable; states PLANNED / IMPLEMENTED / VERIFIED / BLOCKED. Review gates record evidence, risks, and follow-up. No VERIFIED without executed evidence. Separate review pass after each milestone, not an external reviewer.
-| ID | Depends | Tasks | Gate |
-|---|---|---|---|
-| M01 | — | T01 repo and shortcut inventory; T02 research; T03 scope/threat model | R01 |
-| M02 | M01 | T04 config validation; T05 process tree ownership; T06 state machine/restart; T07 tests | R02 |
-| M03 | M02 | T08 loopback API/auth; T09 dashboard; T10 SCM lifecycle | R03 |
-| M04 | M03 | T11 example/config/install docs; T12 Windows CI/smoke; T13 final acceptance | R04 |
-Status: M01 IMPLEMENTED, M02–M04 PLANNED. Review files are authoritative for verification.
+| ID | Depends | Tasks | Gate | Status |
+|---|---|---|---|---|
+| M01 | — | T01 repo and shortcut inventory; T02 research; T03 scope/threat model | R01 | IMPLEMENTED |
+| M02 | M01 | T04 config validation; T05 process tree ownership; T06 state machine/restart; T07 tests | R02 | IMPLEMENTED |
+| M03 | M02 | T08 loopback API/auth; T09 dashboard; T10 SCM lifecycle | R03 | IMPLEMENTED |
+| M04 | M03 | T11 example/config/install docs; T12 Windows CI/smoke; T13 final acceptance | R04 | IMPLEMENTED; Windows verification pending |
+Release gate: Windows CI must pass, lockfile committed, and the actual three local apps must pass manual smoke in foreground and service modes. Do not mark READY solely on static reviews.

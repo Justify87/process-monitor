@@ -45,7 +45,7 @@ impl Entry {
         let log = logs.join(format!("process-{}.log", config.id));
         let desired = config.autostart;
         let mut e = Self { config, log, job:None, phase:Phase::Stopped, started:None, pending:None, desired, stopping:false, retries:0, exit:None, error:None, active:Some(0), pid:None };
-        if desired { e.launch(); }
+        if desired { e.pending = Some(Instant::now()); }
         e
     }
     pub fn id(&self) -> &str { &self.config.id }
