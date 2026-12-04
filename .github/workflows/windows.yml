@@ -12,8 +12,6 @@ jobs:
       - uses: actions/checkout@v4
       - name: Rust toolchain
         run: rustup update stable --no-self-update
-      - name: Resolve dependencies
-        run: cargo +stable generate-lockfile
       - name: Unit and process-tree tests
         run: cargo +stable test --locked
       - name: Release build
