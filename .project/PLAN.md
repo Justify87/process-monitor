@@ -8,4 +8,5 @@ Semantics: IDs immutable; states PLANNED / IMPLEMENTED / VERIFIED / BLOCKED. Rev
 | M04 | M03 | T11 example/config/install docs; T12 Windows CI/smoke; T13 final acceptance | R04 | CI verified at 403b4a0; local acceptance open |
 | M05 | M04 | [Reliability hardening](M05.md), T14–T20 | G05 | IMPLEMENTED; CI/local gates pending |
 | M06 | M05 | [Release automation](M06.md), T21–T24 | R06 | IMPLEMENTED; validation pending |
+| M07 | M06 | [Release reliability](M07.md), T25–T30 | G07 | PLANNED |
 Release gate: Windows CI must pass, lockfile committed, and the actual three local apps must pass manual smoke in foreground and service modes. Do not mark READY solely on static reviews.
