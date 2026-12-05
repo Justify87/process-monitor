@@ -127,6 +127,16 @@ def canonical(value):
 TAG_MARKER = "\n\nprocess-monitor-release: "
 
 
+def tag_commit(api, tag):
+    ref = api.get(f"git/ref/tags/{tag}")["object"]
+    # Resolve the tag itself, not an ambiguous branch/tag name in compare().
+    if ref["type"] == "tag":
+        ref = api.get("git/tags/" + ref["sha"])["object"]
+    require(ref["type"] == "commit" and re.fullmatch(r"[a-f0-9]{40}", ref["sha"]),
+            "Previous release tag does not resolve directly to a commit")
+    return ref["sha"]
+
+
 def tag_manifest(api, tag):
     ref = api.get(f"git/ref/tags/{tag}", missing=True)
     if ref is None:
@@ -183,7 +193,8 @@ def preflight(api, expected, root):
                 and tag_version(r["tag_name"]) < wanted]
     previous_tag = max(previous, key=lambda r: tag_version(r["tag_name"]))["tag_name"] if previous else None
     if previous_tag:
-        comparison = api.get(f"compare/{previous_tag}...{expected['sha']}")
+        previous_sha = tag_commit(api, previous_tag)
+        comparison = api.get(f"compare/{previous_sha}...{expected['sha']}")
         require(comparison["status"] == "ahead", "Previous published version is not an ancestor with new commits")
     print(f"Preflight passed: {tag}; previous={previous_tag or '(first release)'}; "
           f"resume={owned is not None}")
@@ -331,12 +342,13 @@ def publish(api, expected, root, dist, *, dry_run=False):
                 and (not uploaded.get("digest") or uploaded["digest"] == record["digest"]),
                 "Upload response does not match expected asset")
 
-    # Re-check version order, current main and tag ownership before publication.
+    # Wait for asset digests first, then re-check main and ownership as close
+    # to publication as practical. GitHub does not offer a multi-resource CAS.
+    verify_assets(api, rid, manifest)
     latest_tag, latest_release, _ = preflight(api, expected, root)
     require(latest_tag == manifest and latest_release is not None
             and latest_release["id"] == rid, "Release changed during upload")
     check_release(latest_release, tag, manifest, draft=True)
-    verify_assets(api, rid, manifest)
     result = api.request("PATCH", f"releases/{rid}", {
         "draft": False, "prerelease": manifest["prerelease"],
         "make_latest": "false" if manifest["prerelease"] else "true"})

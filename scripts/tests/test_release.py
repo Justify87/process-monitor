@@ -174,6 +174,22 @@ class ReleaseTests(unittest.TestCase):
             self.publish()
         self.assertEqual(self.api.writes(), [])
 
+    def test_wrong_build_commit_no_writes(self):
+        path = self.dist / "build-info.json"
+        info = json.loads(path.read_text())
+        info["sha"] = OTHER
+        path.write_text(json.dumps(info))
+        with self.assertRaisesRegex(pm.ReleaseError, "metadata"):
+            self.publish()
+        self.assertEqual(self.api.writes(), [])
+
+    def test_previous_missing_tag_refuses_publish(self):
+        self.prepare("0.2.0")
+        self.api.prior = [{"tag_name": "v0.1.0", "draft": False, "prerelease": True}]
+        with self.assertRaises(pm.ReleaseError):
+            self.publish()
+        self.assertEqual(self.api.writes(), [])
+
     def test_bad_checksum_no_writes(self):
         self.zip.write_bytes(b"tampered")
         with self.assertRaisesRegex(pm.ReleaseError, "Checksum"):
@@ -217,6 +233,29 @@ class ReleaseTests(unittest.TestCase):
         self.assertFalse(self.api.releases[1]["draft"])
         self.assertEqual(self.api.writes().count(("POST", "git/refs")), 1)
 
+    def test_resume_reuses_matching_asset_without_overwrite(self):
+        paths, manifest = pm.assets_for(self.dist, self.expected)
+        pm.create_tag(self.api, "v0.1.0", manifest)
+        pm.create_draft(self.api, "v0.1.0", manifest, None, self.root)
+        self.api.request("POST", "releases/1/assets?name=" + self.name, asset=paths[self.name])
+        writes = self.api.writes().copy()
+        self.publish(dry_run=True)
+        self.assertEqual(self.api.writes(), writes)
+        self.publish()
+        self.assertEqual(self.api.writes().count(("POST", "releases/1/assets?name=" + self.name)), 1)
+        self.assertFalse(self.api.releases[1]["draft"])
+
+    def test_unexpected_asset_is_not_deleted(self):
+        paths, manifest = pm.assets_for(self.dist, self.expected)
+        pm.create_tag(self.api, "v0.1.0", manifest)
+        pm.create_draft(self.api, "v0.1.0", manifest, None, self.root)
+        self.api.assets["foreign.zip"] = {"id": 99, "name": "foreign.zip", "state": "starter", "size": 0}
+        writes = self.api.writes().copy()
+        with self.assertRaisesRegex(pm.ReleaseError, "Unexpected or duplicate"):
+            self.publish()
+        self.assertEqual(self.api.writes(), writes)
+        self.assertTrue(self.api.releases[1]["draft"])
+
     def test_wrong_remote_digest_prevents_publication(self):
         self.api.bad_digest = True
         with self.assertRaises(pm.ReleaseError):
@@ -237,6 +276,8 @@ class ReleaseTests(unittest.TestCase):
 
     def test_previous_preview_and_regular_latest(self):
         self.prepare("0.11.0", False)
+        self.api.tags["v0.10.0"] = {"object": {"type": "tag", "sha": "d" * 40}}
+        self.api.objects["d" * 40] = {"object": {"type": "commit", "sha": OTHER}}
         self.api.prior = [
             {"tag_name": "v0.2.0", "draft": False, "prerelease": False},
             {"tag_name": "v0.10.0", "draft": False, "prerelease": True},
@@ -244,11 +285,13 @@ class ReleaseTests(unittest.TestCase):
         ]
         self.publish()
         self.assertIn(("NOTES", "v0.10.0"), self.api.calls)
+        self.assertIn(("COMPARE", f"compare/{OTHER}...{SHA}"), self.api.calls)
         self.assertEqual(self.api.releases[1]["make_latest"], "true")
 
     def test_previous_must_be_ancestor(self):
         self.prepare("0.2.0")
         self.api.prior = [{"tag_name": "v0.1.0", "draft": False, "prerelease": True}]
+        self.api.tags["v0.1.0"] = {"object": {"type": "commit", "sha": OTHER}}
         self.api.comparison = "diverged"
         with self.assertRaisesRegex(pm.ReleaseError, "not an ancestor"):
             self.publish()

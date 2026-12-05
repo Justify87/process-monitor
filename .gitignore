@@ -5,3 +5,5 @@
 *.local.toml
 
 /dist/
+
+__pycache__/
