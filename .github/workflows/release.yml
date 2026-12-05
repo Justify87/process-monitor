@@ -1,5 +1,5 @@
 name: Release
-run-name: Release v${{ inputs.version }}
+run-name: Release v${{ inputs.version }}${{ inputs.dry_run && ' (dry run)' || '' }}
 on:
   workflow_dispatch:
     inputs:
@@ -8,7 +8,12 @@ on:
         required: true
         type: string
       prerelease:
-        description: Mark as a preview (recommended before local application validation)
+        description: Mark as a preview (required for v0.1.0)
+        required: true
+        type: boolean
+        default: true
+      dry_run:
+        description: Validate and build without creating a tag or release
         required: true
         type: boolean
         default: true
@@ -17,70 +22,59 @@ permissions:
 concurrency:
   group: process-monitor-release
   cancel-in-progress: false
+env:
+  RELEASE_VERSION: ${{ inputs.version }}
+  PRERELEASE: ${{ inputs.prerelease }}
 jobs:
   validate:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - name: Require main and a normal semantic version
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Preflight
         env:
-          VERSION: ${{ inputs.version }}
-        run: |
-          set -euo pipefail
-          [[ "$GITHUB_REF" == "refs/heads/main" ]] || { echo "::error::Release must run from main"; exit 1; }
-          [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo "::error::Expected X.Y.Z"; exit 1; }
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release.py preflight
   build:
     needs: validate
     uses: ./.github/workflows/windows.yml
     with:
       expected_version: ${{ inputs.version }}
+  dry-run:
+    if: inputs.dry_run
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: process-monitor-windows-x64
+          path: dist
+      - name: Read-only release verification
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release.py dry-run
   publish:
+    if: "!inputs.dry_run"
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: process-monitor-windows-x64
           path: dist
-      - name: Verify and publish tested assets
-        working-directory: dist
+      - name: Publish verified release
         env:
           GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          VERSION: ${{ needs.build.outputs.version }}
-          REQUESTED_VERSION: ${{ inputs.version }}
-          PRERELEASE: ${{ inputs.prerelease }}
-        run: |
-          set -euo pipefail
-          [[ "$GITHUB_REF" == "refs/heads/main" && "$VERSION" == "$REQUESTED_VERSION" ]]
-          [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
-          tag="v$VERSION"
-          asset="process-monitor-$VERSION-windows-x64.zip"
-          [[ -f "$asset" && -f SHA256SUMS.txt ]]
-          sha256sum --strict -c SHA256SUMS.txt
-          # Never replace an existing release or move a tag. Creating the ref
-          # atomically fails if it already exists, including concurrent creation.
-          if gh release view "$tag" >/dev/null 2>&1; then
-            echo "::error::Release already exists; choose a new version."
-            exit 1
-          fi
-          # Annotated release tag points to the exact commit built by the caller.
-          tag_sha=$(gh api --method POST "repos/$GH_REPO/git/tags" \
-            -f "tag=$tag" -f "message=Process Monitor $tag" -f "object=$GITHUB_SHA" -f type=commit \
-            -f 'tagger[name]=github-actions[bot]' -f 'tagger[email]=41898282+github-actions[bot]@users.noreply.github.com' --jq .sha)
-          [[ "$tag_sha" =~ ^[0-9a-f]{40}$ ]]
-          gh api --method POST "repos/$GH_REPO/git/refs" -f "ref=refs/tags/$tag" -f "sha=$tag_sha" >/dev/null
-          [[ "$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq .object.sha)" == "$tag_sha" ]]
-          args=(--verify-tag --target "$GITHUB_SHA" --draft --title "Process Monitor $tag" --generate-notes)
-          if [[ -f release-notes.md ]]; then args+=(--notes "$(cat release-notes.md)"); fi
-          if [[ "$PRERELEASE" == "true" ]]; then args+=(--prerelease); fi
-          gh release create "$tag" "$asset" SHA256SUMS.txt "${args[@]}"
-          # All assets are uploaded before publication, including immutable releases.
-          if [[ "$PRERELEASE" == "true" ]]; then
-            gh release edit "$tag" --draft=false --latest=false
-          else
-            gh release edit "$tag" --draft=false --latest
-          fi
-          gh release view "$tag" --json url,tagName,isDraft,isPrerelease
+        run: python3 scripts/release.py publish
