@@ -66,9 +66,15 @@ jobs:
             echo "::error::Release already exists; choose a new version."
             exit 1
           fi
-          gh api --method POST "repos/$GH_REPO/git/refs" -f "ref=refs/tags/$tag" -f "sha=$GITHUB_SHA" >/dev/null
-          args=(--verify-tag --draft --title "Process Monitor $tag" --generate-notes)
-          if [[ -f release-notes.md ]]; then args+=(--notes-file release-notes.md); fi
+          # Annotated release tag points to the exact commit built by the caller.
+          tag_sha=$(gh api --method POST "repos/$GH_REPO/git/tags" \
+            -f "tag=$tag" -f "message=Process Monitor $tag" -f "object=$GITHUB_SHA" -f type=commit \
+            -f 'tagger[name]=github-actions[bot]' -f 'tagger[email]=41898282+github-actions[bot]@users.noreply.github.com' --jq .sha)
+          [[ "$tag_sha" =~ ^[0-9a-f]{40}$ ]]
+          gh api --method POST "repos/$GH_REPO/git/refs" -f "ref=refs/tags/$tag" -f "sha=$tag_sha" >/dev/null
+          [[ "$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq .object.sha)" == "$tag_sha" ]]
+          args=(--verify-tag --target "$GITHUB_SHA" --draft --title "Process Monitor $tag" --generate-notes)
+          if [[ -f release-notes.md ]]; then args+=(--notes "$(cat release-notes.md)"); fi
           if [[ "$PRERELEASE" == "true" ]]; then args+=(--prerelease); fi
           gh release create "$tag" "$asset" SHA256SUMS.txt "${args[@]}"
           # All assets are uploaded before publication, including immutable releases.
