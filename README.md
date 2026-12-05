@@ -13,7 +13,7 @@ A small Windows 10/11 process supervisor in Rust. One executable, embedded local
 - Localhost-only browser dashboard, token-protected API; native Windows service or foreground mode.
 
 ## Quick start (PowerShell)
-1. Download the Windows CI artifact from a **successful** workflow run or build from source using stable Rust and the MSVC C++ Build Tools: cargo build --release.
+1. Download the versioned Windows ZIP from [GitHub Releases](https://github.com/Justify87/process-monitor/releases) (or the package from a **successful** CI run) or build from source using stable Rust and the MSVC C++ Build Tools: cargo build --release --locked.
 2. Extract into a permanent directory, e.g. C:\ProcessMonitor. Keep it separate from application directories.
 3. Run:
 ```powershell
@@ -52,5 +52,7 @@ Logs are append-only and may grow indefinitely during a single run. For a small 
 
 ## Development
 Windows stable toolchain: cargo test, cargo build --release. The Windows workflow runs unit tests and real process-tree, API and service lifecycle smoke tests. Cargo.lock is committed and CI uses --locked for tests and release builds. Update dependencies deliberately with cargo update and review the lockfile diff.
+
+Release procedure: [docs/RELEASING.md](docs/RELEASING.md). Check the executable version with `process-monitor.exe --version`.
 
 Architecture and reviews: .project/GOAL.md, .project/PLAN.md, .project/reviews/.

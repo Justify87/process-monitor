@@ -1,15 +1,29 @@
 name: Windows validation
 on:
   push:
+    branches: ['**']
   pull_request:
+  workflow_call:
+    inputs:
+      expected_version:
+        type: string
+        required: true
+    outputs:
+      version:
+        description: Validated package version
+        value: ${{ jobs.windows.outputs.version }}
 permissions:
   contents: read
 jobs:
   windows:
     runs-on: windows-2025
     timeout-minutes: 15
+    outputs:
+      version: ${{ steps.package.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - name: Rust toolchain
         run: rustup update stable --no-self-update
       - name: Unit and process-tree tests
@@ -22,14 +36,14 @@ jobs:
       - name: Native Windows service smoke
         shell: pwsh
         run: ./scripts/Smoke-Test.ps1 -Executable ./target/release/process-monitor.exe -ServiceMode
-      - name: Stage portable package
+      - name: Package and verify release assets
+        id: package
         shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Path dist/scripts -Force | Out-Null
-          Copy-Item target/release/process-monitor.exe,Cargo.lock,config.example.toml,README.md,LICENSE -Destination dist
-          Copy-Item scripts/New-Config.ps1,scripts/Install-Service.ps1,scripts/Uninstall-Service.ps1 -Destination dist/scripts
-      - name: Build artifact
-        uses: actions/upload-artifact@v4
+        env:
+          EXPECTED_VERSION: ${{ inputs.expected_version }}
+        run: ./scripts/Package-Release.ps1 -ExpectedVersion $env:EXPECTED_VERSION
+      - name: Upload verified package
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: process-monitor-windows-x64
           path: dist/

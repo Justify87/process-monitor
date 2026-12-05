@@ -15,6 +15,10 @@ fn main() -> anyhow::Result<()> {
     use std::{ffi::OsStr, path::PathBuf};
     let mut args = std::env::args_os().skip(1);
     let mode = args.next().context("usage: process-monitor.exe <run|service> <absolute config.toml>")?;
+    if mode == OsStr::new("--version") && args.next().is_none() {
+        println!("process-monitor {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     let config = PathBuf::from(args.next().context("missing config path")?);
     ensure!(config.is_absolute() && args.next().is_none(), "absolute config path required; no extra arguments");
     if mode == OsStr::new("service") {

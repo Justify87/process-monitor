@@ -3,3 +3,5 @@
 /config.error.log
 /logs/
 *.local.toml
+
+/dist/
