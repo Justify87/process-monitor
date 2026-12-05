@@ -60,7 +60,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/release.py dry-run
   publish:
-    if: "!inputs.dry_run"
+    if: ${{ !inputs.dry_run }}
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10

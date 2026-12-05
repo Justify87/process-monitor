@@ -35,8 +35,13 @@ try {
         if ($LASTEXITCODE -ne 0 -or $reported -cne "process-monitor $version") { throw 'Packaged executable version mismatch.' }
         $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
         [IO.File]::WriteAllText((Join-Path $out 'SHA256SUMS.txt'), "$hash  $asset" + [char]10, [Text.Encoding]::ASCII)
-        $notes = Join-Path $root "docs/releases/v$version.md"
-        if (Test-Path -LiteralPath $notes -PathType Leaf) { Copy-Item -LiteralPath $notes -Destination (Join-Path $out 'release-notes.md') }
+        if ($env:GITHUB_ACTIONS -eq 'true') {
+            if ($env:RUNNER_ARCH -ne 'X64' -or $env:RUNNER_OS -ne 'Windows') { throw 'Expected a Windows x64 runner.' }
+            $compiler = & rustc +stable --version
+            if ($LASTEXITCODE -ne 0) { throw 'Unable to identify Rust compiler.' }
+            @{ sha = $env:GITHUB_SHA; os = $env:RUNNER_OS; arch = $env:RUNNER_ARCH; rustc = [string]$compiler } |
+                ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $out 'build-info.json') -Encoding utf8NoBOM
+        }
         if ($env:GITHUB_OUTPUT) { "version=$version" | Add-Content -LiteralPath $env:GITHUB_OUTPUT -Encoding utf8 }
         Write-Host "Verified package: $asset ($hash)"
     } finally {

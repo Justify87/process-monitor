@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import time
 import tomllib
 import urllib.error
 import urllib.parse
@@ -200,7 +201,12 @@ def assets_for(dist, expected):
     require(paths["SHA256SUMS.txt"].read_bytes() ==
             (records[name]["digest"][7:] + "  " + name + "\n").encode("ascii"),
             "Checksum file does not describe exactly the versioned ZIP")
-    return paths, {**expected, "assets": records}
+    build_info = json.loads((dist / "build-info.json").read_text(encoding="utf-8-sig"))
+    require(build_info["sha"] == expected["sha"] and build_info["arch"] == "X64"
+            and build_info["os"] == "Windows" and isinstance(build_info["rustc"], str)
+            and re.fullmatch(r"rustc [^\r\n]+", build_info["rustc"]),
+            "Build metadata does not match the release commit/platform")
+    return paths, {**expected, "assets": records, "build": build_info}
 
 
 def create_tag(api, tag, manifest):
@@ -223,7 +229,8 @@ def create_draft(api, tag, manifest, previous, root):
     path = root / "docs" / "releases" / (tag + ".md")
     curated = path.read_text(encoding="utf-8").strip() if path.is_file() else ""
     body = "\n\n".join(filter(None, [curated, generated["body"],
-        f"Build: {manifest['sha']} · [Workflow run](https://github.com/{api.repo}/actions/runs/{manifest['run']})",
+        f"Build: {manifest['sha']} · {manifest['build']['rustc']} · Windows x64 · "
+        f"[Workflow run](https://github.com/{api.repo}/actions/runs/{manifest['run']})",
         release_marker(manifest)]))
     release = api.request("POST", "releases", {
         "tag_name": tag, "target_commitish": manifest["sha"], "name": "Process Monitor " + tag,
@@ -249,10 +256,34 @@ def remote_assets(api, release_id, manifest):
 
 
 def verify_assets(api, release_id, manifest):
-    assets = remote_assets(api, release_id, manifest)
-    require(assets.keys() == manifest["assets"].keys(), "Release is missing expected assets")
-    for name, asset in assets.items():
-        check_asset(asset, manifest["assets"][name])
+    # Allow a short read-only delay for GitHub to calculate an uploaded digest.
+    for attempt in range(5):
+        assets = remote_assets(api, release_id, manifest)
+        require(assets.keys() == manifest["assets"].keys(), "Release is missing expected assets")
+        pending = False
+        for name, asset in assets.items():
+            record = manifest["assets"][name]
+            if asset["state"] == "uploaded" and asset["size"] == record["size"] and not asset.get("digest"):
+                pending = True
+            else:
+                check_asset(asset, record)
+        if not pending:
+            return
+        if attempt < 4:
+            time.sleep(2)
+    raise ReleaseError("Remote asset digest unavailable; retry failed job")
+
+
+def verify_published(api, rid, tag, manifest):
+    confirmed = api.get(f"releases/{rid}")
+    check_release(confirmed, tag, manifest, draft=False)
+    require(tag_manifest(api, tag) == manifest, "Published tag verification failed")
+    verify_assets(api, rid, manifest)
+    if not manifest["prerelease"]:
+        require(api.get("releases/latest")["id"] == rid, "Latest release verification failed")
+    if not confirmed.get("immutable"):
+        print("::warning::GitHub did not report this release as immutable; enable repository protection before future releases.")
+    print("Published and verified:", confirmed["html_url"])
 
 
 def publish(api, expected, root, dist, *, dry_run=False):
@@ -265,8 +296,7 @@ def publish(api, expected, root, dist, *, dry_run=False):
         check_release(release, tag, manifest)
         if not release["draft"]:
             # Lost response after publication: verify only; never edit a public release.
-            verify_assets(api, release["id"], manifest)
-            print("Already published by this run; verified without changes:", release["html_url"])
+            verify_published(api, release["id"], tag, manifest)
             return
     if dry_run:
         if release is not None:
@@ -291,12 +321,15 @@ def publish(api, expected, root, dist, *, dry_run=False):
                 # GitHub can leave this empty placeholder after an upstream 502.
                 api.request("DELETE", f"releases/assets/{asset['id']}")
             else:
-                check_asset(asset, record)
+                if not (asset["state"] == "uploaded" and asset["size"] == record["size"] and not asset.get("digest")):
+                    check_asset(asset, record)
                 continue
         uploaded = api.request("POST", f"releases/{rid}/assets?name=" + urllib.parse.quote(name, safe=""),
                                asset=paths[name])
         require(uploaded["name"] == name, "Unexpected uploaded asset name")
-        check_asset(uploaded, record)
+        require(uploaded["state"] == "uploaded" and uploaded["size"] == record["size"]
+                and (not uploaded.get("digest") or uploaded["digest"] == record["digest"]),
+                "Upload response does not match expected asset")
 
     # Re-check version order, current main and tag ownership before publication.
     latest_tag, latest_release, _ = preflight(api, expected, root)
@@ -308,15 +341,7 @@ def publish(api, expected, root, dist, *, dry_run=False):
         "draft": False, "prerelease": manifest["prerelease"],
         "make_latest": "false" if manifest["prerelease"] else "true"})
     check_release(result, tag, manifest, draft=False)
-    confirmed = api.get(f"releases/{rid}")
-    check_release(confirmed, tag, manifest, draft=False)
-    require(tag_manifest(api, tag) == manifest, "Published tag verification failed")
-    verify_assets(api, rid, manifest)
-    if not manifest["prerelease"]:
-        require(api.get("releases/latest")["id"] == rid, "Latest release verification failed")
-    if not confirmed.get("immutable"):
-        print("::warning::GitHub did not report this release as immutable; enable repository protection before future releases.")
-    print("Published and verified:", confirmed["html_url"])
+    verify_published(api, rid, tag, manifest)
 
 
 def main():

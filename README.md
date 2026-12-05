@@ -51,8 +51,8 @@ Running = a process in the job is alive, not necessarily application readiness. 
 Logs are append-only and may grow indefinitely during a single run. For a small private installation, check the logs directory and free disk space regularly. To archive logs, stop the corresponding process in the dashboard, wait for Stopped, then run e.g. `Move-Item .\logs\process-comfyui.log .\logs\process-comfyui.old.log -Force` from the configuration directory; the next start creates a fresh log. Delete old archives when no longer needed. Do not truncate files while a process is writing. Automatic rotation is deliberately out of scope. Do not expose the port via reverse proxy or port forwarding. A local app or browser extension that obtains the token can operate the supervisor.
 
 ## Development
-Windows stable toolchain: cargo test, cargo build --release. The Windows workflow runs unit tests and real process-tree, API and service lifecycle smoke tests. Cargo.lock is committed and CI uses --locked for tests and release builds. Update dependencies deliberately with cargo update and review the lockfile diff.
+Windows stable toolchain: cargo test --locked, cargo build --release --locked. The Windows workflow runs unit tests and real process-tree, API and service lifecycle smoke tests. Cargo.lock is committed and CI uses --locked for tests and release builds. Update dependencies deliberately with cargo update and review the lockfile diff.
 
-Release procedure: [docs/RELEASING.md](docs/RELEASING.md). Check the executable version with `process-monitor.exe --version`.
+Release procedure: [Release guide](https://github.com/Justify87/process-monitor/blob/main/docs/RELEASING.md). Check the executable version with `process-monitor.exe --version`.
 
 Architecture and reviews: .project/GOAL.md, .project/PLAN.md, .project/reviews/.

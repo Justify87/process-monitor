@@ -1,0 +1,268 @@
+"""Release regression tests: isolated fake REST API, no network/token."""
+import copy
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+SPEC = importlib.util.spec_from_file_location("pm_release", Path(__file__).resolve().parents[1] / "release.py")
+pm = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(pm)
+SHA = "a" * 40
+OTHER = "b" * 40
+
+
+class FakeGitHub:
+    repo = "test/process-monitor"
+
+    def __init__(self):
+        self.main = SHA
+        self.tags = {}
+        self.objects = {}
+        self.releases = {}
+        self.assets = {}
+        self.calls = []
+        self.prior = []
+        self.comparison = "ahead"
+        self.fail_upload = False
+        self.bad_digest = False
+        self.fail_after_publish = False
+        self.advance_after_upload = False
+
+    def get(self, path, *, missing=False):
+        if path == "git/ref/heads/main":
+            return {"object": {"sha": self.main}}
+        if path.startswith("git/ref/tags/"):
+            value = self.tags.get(path.split("/")[-1])
+            if value is None and not missing:
+                raise pm.ReleaseError("Not found")
+            return copy.deepcopy(value)
+        if path.startswith("git/tags/"):
+            return copy.deepcopy(self.objects[path.split("/")[-1]])
+        if path.startswith("compare/"):
+            self.calls.append(("COMPARE", path))
+            return {"status": self.comparison}
+        if path == "releases/latest":
+            return copy.deepcopy(self.releases[1])
+        if path.startswith("releases/"):
+            return copy.deepcopy(self.releases[int(path.split("/")[1])])
+        raise AssertionError(path)
+
+    def pages(self, path):
+        if path == "releases":
+            return copy.deepcopy(self.prior + list(self.releases.values()))
+        if path == "tags":
+            return [{"name": t} for t in self.tags]
+        if path == "releases/1/assets":
+            return copy.deepcopy(list(self.assets.values()))
+        raise AssertionError(path)
+
+    def request(self, method, path, payload=None, *, asset=None):
+        self.calls.append((method, path))
+        if (method, path) == ("POST", "git/tags"):
+            self.objects["c" * 40] = {
+                "tag": payload["tag"], "message": payload["message"],
+                "object": {"type": "commit", "sha": payload["object"]}}
+            return {"sha": "c" * 40}
+        if (method, path) == ("POST", "git/refs"):
+            tag = payload["ref"].split("/")[-1]
+            if tag in self.tags:
+                raise pm.ReleaseError("duplicate ref")
+            self.tags[tag] = {"object": {"type": "tag", "sha": payload["sha"]}}
+            return self.tags[tag]
+        if path == "releases/generate-notes":
+            self.calls.append(("NOTES", payload.get("previous_tag_name")))
+            return {"body": "Generated notes"}
+        if (method, path) == ("POST", "releases"):
+            self.releases[1] = {**payload, "id": 1, "html_url": "https://github.com/test/process-monitor/releases/1"}
+            return copy.deepcopy(self.releases[1])
+        if path.startswith("releases/1/assets?name="):
+            name = asset.name
+            data = asset.read_bytes()
+            if self.fail_upload:
+                self.fail_upload = False
+                self.assets[name] = {"id": 1, "name": name, "state": "starter", "size": 0}
+                raise pm.ReleaseError("upstream 502")
+            value = {"id": len(self.assets) + 1, "name": name, "state": "uploaded",
+                     "size": len(data), "digest": "sha256:" + hashlib.sha256(data).hexdigest()}
+            if self.bad_digest:
+                value["digest"] = "sha256:" + "0" * 64
+            self.assets[name] = value
+            if self.advance_after_upload:
+                self.main = OTHER
+            return copy.deepcopy(value)
+        if method == "DELETE" and path.startswith("releases/assets/"):
+            asset_id = int(path.split("/")[-1])
+            name = next(n for n, a in self.assets.items() if a["id"] == asset_id)
+            del self.assets[name]
+            return None
+        if (method, path) == ("PATCH", "releases/1"):
+            self.releases[1].update(payload)
+            self.releases[1]["immutable"] = True
+            if self.fail_after_publish:
+                self.fail_after_publish = False
+                raise pm.ReleaseError("response lost")
+            return copy.deepcopy(self.releases[1])
+        raise AssertionError((method, path))
+
+    def writes(self):
+        return [c for c in self.calls if c[0] in ("POST", "PATCH", "DELETE")]
+
+
+class ReleaseTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.dist = self.root / "dist"
+        self.dist.mkdir()
+        self.api = FakeGitHub()
+        self.prepare("0.1.0")
+
+    def prepare(self, version, preview=True):
+        self.expected = pm.identity(version, SHA, "1234", preview)
+        (self.root / "Cargo.toml").write_text(f'[package]\nname = "process-monitor"\nversion = "{version}"\n')
+        (self.root / "Cargo.lock").write_text(f'[[package]]\nname = "process-monitor"\nversion = "{version}"\n')
+        self.name = f"process-monitor-{version}-windows-x64.zip"
+        self.zip = self.dist / self.name
+        self.zip.write_bytes(b"tested zip")
+        self.checksum()
+        (self.dist / "build-info.json").write_text(json.dumps({
+            "sha": SHA, "arch": "X64", "os": "Windows", "rustc": "rustc 1.99.0 (test)"}))
+
+    def checksum(self):
+        (self.dist / "SHA256SUMS.txt").write_bytes(
+            (hashlib.sha256(self.zip.read_bytes()).hexdigest() + "  " + self.name + "\n").encode("ascii"))
+
+    def publish(self, dry_run=False):
+        pm.publish(self.api, self.expected, self.root, self.dist, dry_run=dry_run)
+
+    def test_numeric_version_order_and_initial_preview(self):
+        self.assertGreater(pm.version("0.10.0"), pm.version("0.9.9"))
+        for bad in ["v0.1.0", "0.01.0", "0.1", "0.1.0-rc.1"]:
+            with self.assertRaises(pm.ReleaseError):
+                pm.version(bad)
+        with self.assertRaises(pm.ReleaseError):
+            pm.identity("0.1.0", SHA, "1234", False)
+
+    def test_cargo_lock_mismatch(self):
+        (self.root / "Cargo.lock").write_text('[[package]]\nname="process-monitor"\nversion="0.0.0"\n')
+        with self.assertRaisesRegex(pm.ReleaseError, "versions differ"):
+            pm.preflight(self.api, self.expected, self.root)
+        self.assertEqual(self.api.writes(), [])
+
+    def test_dry_run_no_mutation(self):
+        self.publish(dry_run=True)
+        self.assertEqual(self.api.writes(), [])
+        self.assertEqual(self.api.tags, {})
+
+    def test_stale_main_and_higher_version(self):
+        self.api.main = OTHER
+        with self.assertRaisesRegex(pm.ReleaseError, "main moved"):
+            self.publish()
+        self.api.main = SHA
+        self.api.tags["v0.10.0"] = {}
+        with self.assertRaisesRegex(pm.ReleaseError, "Higher version"):
+            self.publish()
+        self.assertEqual(self.api.writes(), [])
+
+    def test_unowned_tag_is_rejected(self):
+        self.api.tags["v0.1.0"] = {"object": {"type": "commit", "sha": SHA}}
+        with self.assertRaisesRegex(pm.ReleaseError, "not an owned"):
+            self.publish()
+        self.assertEqual(self.api.writes(), [])
+
+    def test_bad_checksum_no_writes(self):
+        self.zip.write_bytes(b"tampered")
+        with self.assertRaisesRegex(pm.ReleaseError, "Checksum"):
+            self.publish()
+        self.assertEqual(self.api.writes(), [])
+
+    def test_preview_publication_and_idempotent_verification(self):
+        self.publish()
+        self.assertFalse(self.api.releases[1]["draft"])
+        self.assertTrue(self.api.releases[1]["prerelease"])
+        self.assertEqual(self.api.releases[1]["make_latest"], "false")
+        self.assertEqual(set(self.api.assets), {self.name, "SHA256SUMS.txt"})
+        writes = self.api.writes().copy()
+        self.publish()
+        self.assertEqual(self.api.writes(), writes)
+        self.expected["run"] = "9999"
+        with self.assertRaisesRegex(pm.ReleaseError, "another release run"):
+            self.publish()
+
+    def test_resume_failed_upload_same_run(self):
+        self.api.fail_upload = True
+        with self.assertRaisesRegex(pm.ReleaseError, "502"):
+            self.publish()
+        self.assertTrue(self.api.releases[1]["draft"])
+        self.assertEqual(self.api.assets[self.name]["state"], "starter")
+        self.publish()
+        self.assertFalse(self.api.releases[1]["draft"])
+        self.assertIn(("DELETE", "releases/assets/1"), self.api.writes())
+        self.assertEqual(self.api.writes().count(("POST", "git/refs")), 1)
+
+    def test_tag_only_resume_and_wrong_bytes(self):
+        paths, manifest = pm.assets_for(self.dist, self.expected)
+        pm.create_tag(self.api, "v0.1.0", manifest)
+        self.zip.write_bytes(b"rebuilt bytes")
+        self.checksum()
+        with self.assertRaisesRegex(pm.ReleaseError, "different artifact bytes"):
+            self.publish()
+        self.zip.write_bytes(b"tested zip")
+        self.checksum()
+        self.publish()
+        self.assertFalse(self.api.releases[1]["draft"])
+        self.assertEqual(self.api.writes().count(("POST", "git/refs")), 1)
+
+    def test_wrong_remote_digest_prevents_publication(self):
+        self.api.bad_digest = True
+        with self.assertRaises(pm.ReleaseError):
+            self.publish()
+        self.assertTrue(self.api.releases[1]["draft"])
+        writes = self.api.writes().copy()
+        self.api.bad_digest = False
+        with self.assertRaisesRegex(pm.ReleaseError, "digest mismatch"):
+            self.publish()
+        self.assertEqual(self.api.writes(), writes)
+
+    def test_main_moves_after_upload(self):
+        self.api.advance_after_upload = True
+        with self.assertRaisesRegex(pm.ReleaseError, "main moved"):
+            self.publish()
+        self.assertTrue(self.api.releases[1]["draft"])
+        self.assertNotIn(("PATCH", "releases/1"), self.api.writes())
+
+    def test_previous_preview_and_regular_latest(self):
+        self.prepare("0.11.0", False)
+        self.api.prior = [
+            {"tag_name": "v0.2.0", "draft": False, "prerelease": False},
+            {"tag_name": "v0.10.0", "draft": False, "prerelease": True},
+            {"tag_name": "v0.10.1", "draft": True, "prerelease": False},
+        ]
+        self.publish()
+        self.assertIn(("NOTES", "v0.10.0"), self.api.calls)
+        self.assertEqual(self.api.releases[1]["make_latest"], "true")
+
+    def test_previous_must_be_ancestor(self):
+        self.prepare("0.2.0")
+        self.api.prior = [{"tag_name": "v0.1.0", "draft": False, "prerelease": True}]
+        self.api.comparison = "diverged"
+        with self.assertRaisesRegex(pm.ReleaseError, "not an ancestor"):
+            self.publish()
+        self.assertEqual(self.api.writes(), [])
+
+    def test_lost_publish_response_verifies_without_writes(self):
+        self.api.fail_after_publish = True
+        with self.assertRaisesRegex(pm.ReleaseError, "response lost"):
+            self.publish()
+        self.assertFalse(self.api.releases[1]["draft"])
+        writes = self.api.writes().copy()
+        self.publish()
+        self.assertEqual(self.api.writes(), writes)
+
+
+if __name__ == "__main__":
+    unittest.main()
