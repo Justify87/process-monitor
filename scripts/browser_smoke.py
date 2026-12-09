@@ -52,7 +52,9 @@ with tempfile.TemporaryDirectory(prefix="pm-desktop-") as directory:
             page.locator('[data-key="name"]').fill("Ping from UI")
             system=Path(os.environ["SystemRoot"])/"System32"
             page.locator('[data-key="program"]').fill(str(system/"PING.EXE"))
+            expect(page.locator('[data-key="cwd"]')).to_have_value(str(system))
             page.locator('[data-key="cwd"]').fill(str(system))
+            expect(page.locator('[data-key="cwd"]')).to_have_value(str(system))
             for argument in ["-n","120","127.0.0.1"]:
                 page.get_by_role("button",name="+ Argument").click()
                 page.locator("[data-arg]").last.fill(argument)

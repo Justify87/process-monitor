@@ -152,7 +152,18 @@ function addEditor(p={id:crypto.randomUUID(),name:'',program:'',cwd:'',args:[],a
   const name=field(item,'Display name',p.name); name.dataset.key='name'; name.required=true;
   const program=field(item,'Executable or batch file (absolute path)',p.program); program.dataset.key='program'; program.required=true;
   const cwd=field(item,'Working directory',p.cwd); cwd.dataset.key='cwd'; cwd.required=true;
-  program.addEventListener('change',()=>{program.value=unquote(program.value.trim());if(!cwd.value){const end=program.value.lastIndexOf('\\'); if(end>1) cwd.value=program.value.slice(0,end);}});
+  // Update suggestions on program input, not on blur into the working-directory
+  // field; otherwise focus and typing can race with the automatic value.
+  let suggestedCwd=null;
+  program.addEventListener('input',()=>{
+    const path=unquote(program.value.trim());
+    const end=Math.max(path.lastIndexOf('\\'),path.lastIndexOf('/'));
+    if(end>1 && (!cwd.value || cwd.value===suggestedCwd)){
+      suggestedCwd=path.slice(0,end);cwd.value=suggestedCwd;
+    }
+  });
+  program.addEventListener('change',()=>{program.value=unquote(program.value.trim());});
+  cwd.addEventListener('input',()=>{suggestedCwd=null;});
   const args=el('div',undefined,'arguments'); args.append(el('p','Arguments (EXE only; one field per argument)','muted'));
   function arg(value='') {
     const row=el('div',undefined,'arg-row'); const input=el('input'); input.value=value; input.dataset.arg='1'; input.setAttribute('aria-label','Argument');
