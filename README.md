@@ -11,7 +11,7 @@ A small native Windows 10/11 x64 process supervisor. One EXE, embedded browser i
 
 The first run creates a randomly authenticated local configuration in `%LOCALAPPDATA%\ProcessMonitor\config.toml`, plus `monitor.log` and per-process logs. The default port is 8787; if already occupied on first launch, a free loopback port is selected and saved. Changes to dashboard port and autostart apply on the next monitor start. Closing the browser does not stop applications; use **Exit monitor** to stop the supervisor and its managed trees. Double-click the EXE again to reopen the running dashboard. Do not copy tokens or configuration to public locations. Existing configuration is never replaced on parse failure.
 
-The browser receives an access token in the URL fragment (not a server request), removes it from the visible URL, and keeps it in tab session storage. The API requires the token and checks local Host/Origin. This is a local tool, not a remote administrator; malware under the same user account is outside the threat model.
+The browser receives a random per-run access token in the URL fragment (not a server request), removes it from the visible URL, and keeps it in tab session storage. This automatic credential expires when the monitor stops; the configuration token is only needed for explicit/manual authentication. The active endpoint is recorded in the user-protected lock file while running. The API requires the token and checks local Host/Origin. This is a local tool, not a remote administrator; malware under the same user account is outside the threat model.
 
 ## Diagnostics
 
@@ -21,7 +21,7 @@ Open **Diagnostics** in the UI for recent monitor events, including startup, con
 
 Normal desktop operation requires no administrator rights. Service mode remains explicit because Windows services run in Session 0 under a different account. Advanced users can register the same EXE from an elevated command prompt using `process-monitor.exe install-service C:\ProtectedDirectory\config.toml`, then grant LocalService read/execute access to the EXE and application paths, read/write access to the protected configuration and log directory, and start it in Windows Services. Keep executable/config/application paths writable only by trusted operators and the required service account. The installer uses LocalService, not LocalSystem, and registers manual startup. Use `process-monitor.exe open C:\ProtectedDirectory\config.toml` as an authorized user to open its running dashboard; `process-monitor.exe uninstall-service` stops and removes the registration. It retains data. Service mode does not launch a browser or expose UI quit. GPU access, network drives, batch pauses and application data integrity must be verified under the real service account.
 
-Explicit foreground operation: `process-monitor.exe run C:\absolute\config.toml`. A missing config is created. Version: `process-monitor.exe --version`.
+Explicit foreground operation: `process-monitor.exe run C:\absolute\config.toml`. A missing config is created. Version: `process-monitor.exe --version`. For headless use only, set PM_NO_BROWSER=1 before no-argument launch.
 
 ## Behavior and limitations
 
@@ -29,4 +29,4 @@ Native Windows Job Objects own complete launched process trees. Start/stop/resta
 
 ## Development
 
-Windows Rust stable: cargo test --locked, cargo build --release --locked. CI uses Python standard-library smoke tests and packaging; Python is not shipped with or required by the app. Release procedure: [Release guide](https://github.com/Justify87/process-monitor/blob/main/docs/RELEASING.md).
+Windows Rust stable: cargo test --locked, cargo build --release --locked. CI uses Python standard-library smoke tests and packaging, plus a pinned Playwright Chromium browser test; Python is not shipped with or required by the app. Release procedure: [Release guide](https://github.com/Justify87/process-monitor/blob/main/docs/RELEASING.md).

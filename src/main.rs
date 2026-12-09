@@ -46,9 +46,7 @@ fn run(interactive: bool) -> anyhow::Result<()> {
             match config::acquire(&config) {
                 Ok(_) => anyhow::bail!("Monitor is not running. Start it first."),
                 Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| matches!(e.raw_os_error(), Some(32 | 33))) => {
-                    let port = config::existing_port(&config)?;
-                    let c = config::Config::load(&config)?;
-                    desktop::open_browser(&format!("http://127.0.0.1:{port}/#{}", c.token))
+                    desktop::open_browser(&config::existing_url(&config)?)
                 }
                 Err(e) => Err(e),
             }
@@ -57,9 +55,7 @@ fn run(interactive: bool) -> anyhow::Result<()> {
             let mut lock = match config::acquire(&config) {
                 Ok(lock) => lock,
                 Err(e) if interactive && e.downcast_ref::<std::io::Error>().is_some_and(|e| matches!(e.raw_os_error(), Some(32 | 33))) => {
-                    let port = config::existing_port(&config)?;
-                    let saved = config::Config::load(&config)?;
-                    return desktop::open_browser(&format!("http://127.0.0.1:{port}/#{}", saved.token));
+                    return open_interactive(&config::existing_url(&config)?);
                 }
                 Err(e) => return Err(e),
             };
@@ -67,16 +63,23 @@ fn run(interactive: bool) -> anyhow::Result<()> {
             let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
             runtime.block_on(web::run(&config, async {
                 let _ = tokio::signal::ctrl_c().await;
-            }, |url, port| {
-                config::record_port(&mut lock, port)?;
+            }, |url| {
+                config::record_url(&mut lock, url)?;
                 println!("Process Monitor is ready.");
-                if interactive { desktop::open_browser(url)?; desktop::hide_private_console(); }
+                if interactive { open_interactive(url)?; desktop::hide_private_console(); }
                 Ok(())
             }, || Ok(()), true))?;
             Ok(())
         }
         _ => anyhow::bail!("unknown command"),
     }
+}
+
+#[cfg(windows)]
+fn open_interactive(url: &str) -> anyhow::Result<()> {
+    // Documented opt-out for headless use; tests exercise the real no-args startup.
+    if std::env::var("PM_NO_BROWSER").as_deref() == Ok("1") { return Ok(()); }
+    desktop::open_browser(url)
 }
 
 #[cfg(not(windows))]

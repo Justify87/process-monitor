@@ -58,8 +58,8 @@ fn run_service() -> Result<()> {
         let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
         let result = runtime.block_on(crate::web::run(&path, async move {
             if !*rx.borrow() { let _ = rx.changed().await; }
-        }, |_, port| {
-            crate::config::record_port(&mut lock, port)?;
+        }, |url| {
+            crate::config::record_url(&mut lock, url)?;
             handle.set_service_status(status(ServiceState::Running, 0))?;
             Ok(())
         }, || {

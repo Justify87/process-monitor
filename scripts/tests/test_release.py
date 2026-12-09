@@ -146,6 +146,8 @@ class ReleaseTests(unittest.TestCase):
                 pm.version(bad)
         with self.assertRaises(pm.ReleaseError):
             pm.identity("0.1.0", SHA, "1234", False)
+        with self.assertRaises(pm.ReleaseError):
+            pm.identity("0.2.0", SHA, "1234", False)
 
     def test_cargo_lock_mismatch(self):
         (self.root / "Cargo.lock").write_text('[[package]]\nname="process-monitor"\nversion="0.0.0"\n')

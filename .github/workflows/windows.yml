@@ -26,7 +26,10 @@ jobs:
         run: python3 -m unittest discover -s scripts/tests -v
   windows:
     runs-on: windows-2025
-    timeout-minutes: 15
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: cmd
     outputs:
       version: ${{ steps.package.outputs.version }}
     steps:
@@ -45,6 +48,19 @@ jobs:
       - name: Native Windows service smoke
         shell: cmd
         run: python scripts/smoke_test.py target/release/process-monitor.exe --service
+      - name: Install browser test tooling (CI only)
+        run: |
+          python -m pip install playwright==1.65.3
+          python -m playwright install chromium --only-shell
+      - name: No-argument startup and real browser UI
+        run: python scripts/browser_smoke.py target/release/process-monitor.exe
+      - name: Browser evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: desktop-ui-evidence
+          path: desktop-smoke.png
+          if-no-files-found: warn
       - name: Package and verify release assets
         id: package
         shell: cmd

@@ -1,0 +1,86 @@
+"""Real Chromium UI test against the release EXE's no-argument startup."""
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+import urllib.request
+from playwright.sync_api import sync_playwright, expect
+from smoke_test import wait
+
+exe=Path(sys.argv[1]).resolve()
+with tempfile.TemporaryDirectory(prefix="pm-desktop-") as directory:
+    env={**os.environ,"LOCALAPPDATA":directory,"PM_NO_BROWSER":"1"}
+    root=Path(directory)/"ProcessMonitor"
+    blocker=socket.socket()
+    blocker.bind(("127.0.0.1",8787))
+    blocker.listen()
+    proc=subprocess.Popen([str(exe)],env=env)
+    try:
+        path=root/"config.toml"
+        lock=root/"monitor.lock"
+        def ready():
+            if proc.poll() is not None: raise AssertionError(f"No-argument startup exited: {proc.returncode}")
+            if not path.is_file() or not lock.is_file(): return None
+            url=lock.read_text(encoding="utf-8")
+            if "/#" not in url: return None
+            try:
+                with urllib.request.urlopen(url.split("#")[0],timeout=1) as response:
+                    if response.status==200: return url
+            except OSError: return None
+        url=wait(ready)
+        config=tomllib.loads(path.read_text(encoding="utf-8"))
+        assert config["port"]!=8787 and len(config["token"])==64 and config.get("process",[])==[]
+        assert url.split("#")[1]!=config["token"],"browser token must not be persistent config token"
+        # Second invocation must not replace the first monitor or its configuration.
+        assert subprocess.run([str(exe)],env=env,timeout=10).returncode==0
+        assert proc.poll() is None
+        with sync_playwright() as pw:
+            browser=pw.chromium.launch(headless=True)
+            page=browser.new_page(viewport={"width":1100,"height":800})
+            errors=[]
+            page.on("pageerror",lambda e: errors.append(str(e)))
+            page.goto(url)
+            expect(page.locator("#dashboard")).to_be_visible(timeout=15000)
+            expect(page.locator("#total")).to_have_text("0")
+            assert "#" not in page.url
+            page.get_by_role("button",name="+ Add application").click()
+            page.locator('[data-key="name"]').fill("Ping from UI")
+            system=Path(os.environ["SystemRoot"])/"System32"
+            page.locator('[data-key="program"]').fill(str(system/"PING.EXE"))
+            page.locator('[data-key="cwd"]').fill(str(system))
+            for argument in ["-n","120","127.0.0.1"]:
+                page.get_by_role("button",name="+ Argument").click()
+                page.locator("[data-arg]").last.fill(argument)
+            page.get_by_role("button",name="Save settings").click()
+            expect(page.get_by_role("heading",name="Ping from UI")).to_be_visible(timeout=10000)
+            page.get_by_role("button",name="Start",exact=True).click()
+            expect(page.locator("#running")).to_have_text("1",timeout=10000)
+            page.reload()
+            expect(page.locator("#running")).to_have_text("1",timeout=10000)
+            page.get_by_role("button",name="Stop",exact=True).click()
+            expect(page.locator("#running")).to_have_text("0",timeout=10000)
+            page.get_by_role("button",name="Diagnostics",exact=True).click()
+            expect(page.locator("#diagnostic-log")).to_contain_text("settings saved")
+            page.get_by_role("button",name="Settings",exact=True).click()
+            expect(page.locator('[data-key="name"]')).to_have_value("Ping from UI")
+            page.get_by_role("button",name="Remove application").click()
+            page.get_by_role("button",name="Save settings").click()
+            expect(page.locator("#total")).to_have_text("0",timeout=10000)
+            assert tomllib.loads(path.read_text(encoding="utf-8")).get("process",[])==[]
+            assert not errors, errors
+            # Don't record the secret URL in screenshots or console output.
+            page.screenshot(path="desktop-smoke.png",full_page=True)
+            page.once("dialog",lambda dialog:dialog.accept())
+            page.get_by_role("button",name="Exit monitor").click()
+            browser.close()
+        assert proc.wait(timeout=15)==0
+        print("No-argument startup, port fallback, reopened instance and real browser CRUD passed")
+    finally:
+        blocker.close()
+        if proc.poll() is None: proc.kill(); proc.wait(timeout=10)
+        if (root/"monitor.log").exists():
+            print((root/"monitor.log").read_text(encoding="utf-8",errors="replace")[-2000:])

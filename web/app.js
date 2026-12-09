@@ -21,6 +21,7 @@ function lock() {
   clearTimeout(timer);
   $('token').value = '';
   $('processes').replaceChildren();
+  $('edit-processes').replaceChildren(); $('diagnostic-log').textContent=''; revision=null; dirty=false; showPanel('process');
   $('login').hidden = false;
   $('dashboard').hidden = true;
   $('logout').hidden = true;
@@ -135,6 +136,7 @@ function field(parent, label, value, type='text') {
   if(type==='checkbox') input.checked=!!value; else input.value=value??'';
   wrapper.append(input); parent.append(wrapper); return input;
 }
+function unquote(s){return s.length>=2 && s.startsWith('"') && s.endsWith('"') ? s.slice(1,-1) : s;}
 function addEditor(p={id:crypto.randomUUID(),name:'',program:'',cwd:'',args:[],autostart:false,autorestart:false}) {
   const item=el('fieldset',undefined,'edit-item');
   item.dataset.id=p.id;
@@ -142,7 +144,7 @@ function addEditor(p={id:crypto.randomUUID(),name:'',program:'',cwd:'',args:[],a
   const name=field(item,'Display name',p.name); name.dataset.key='name'; name.required=true;
   const program=field(item,'Executable or batch file (absolute path)',p.program); program.dataset.key='program'; program.required=true;
   const cwd=field(item,'Working directory',p.cwd); cwd.dataset.key='cwd'; cwd.required=true;
-  program.addEventListener('change',()=>{if(!cwd.value){const end=program.value.lastIndexOf('\\'); if(end>1) cwd.value=program.value.slice(0,end);}});
+  program.addEventListener('change',()=>{program.value=unquote(program.value.trim());if(!cwd.value){const end=program.value.lastIndexOf('\\'); if(end>1) cwd.value=program.value.slice(0,end);}});
   const args=el('div',undefined,'arguments'); args.append(el('p','Arguments (EXE only; one field per argument)','muted'));
   function arg(value='') {
     const row=el('div',undefined,'arg-row'); const input=el('input'); input.value=value; input.dataset.arg='1'; input.setAttribute('aria-label','Argument');
@@ -179,7 +181,7 @@ $('settings-form').onsubmit=async e=>{
   e.preventDefault();
   const process=Array.from($('edit-processes').children,item=>{
     const value={id:item.dataset.id,args:Array.from(item.querySelectorAll('[data-arg]'),x=>x.value)};
-    for(const input of item.querySelectorAll('[data-key]')) value[input.dataset.key]=input.type==='checkbox'?input.checked:input.value.trim();
+    for(const input of item.querySelectorAll('[data-key]')) value[input.dataset.key]=input.type==='checkbox'?input.checked: (['program','cwd'].includes(input.dataset.key)?unquote(input.value.trim()):input.value.trim());
     return value;
   });
   const button=e.submitter; if(button)button.disabled=true;

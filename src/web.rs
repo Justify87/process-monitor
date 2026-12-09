@@ -13,6 +13,7 @@ use std::{future::Future, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::Durat
 
 struct App {
     token: String,
+    session_token: String,
     host: String,
     localhost: String,
     state: Mutex<Option<SettingsState>>,
@@ -58,7 +59,7 @@ async fn guard(State(app): State<Shared>, req: Request, next: Next) -> Response 
         (StatusCode::FORBIDDEN, "local origin required").into_response()
     } else if req.uri().path().starts_with("/api/") &&
         !req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "))
-            .is_some_and(|v| same_token(v.as_bytes(), app.token.as_bytes()))
+            .is_some_and(|v| same_token(v.as_bytes(), app.token.as_bytes()) || same_token(v.as_bytes(), app.session_token.as_bytes()))
     {
         (StatusCode::UNAUTHORIZED, "invalid or missing token").into_response()
     } else {
@@ -145,6 +146,10 @@ fn apply_settings(state: &mut SettingsState, update: SettingsUpdate, path: &Path
 async fn save_settings(State(app): State<Shared>, Json(update): Json<SettingsUpdate>) -> Response {
     let Ok(mut guard) = app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
     let Some(state) = guard.as_mut() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
+    if update.port != state.config.port && update.port != config_port(&app.host)
+        && std::net::TcpListener::bind(("127.0.0.1", update.port)).is_err() {
+        return (StatusCode::BAD_REQUEST, "The selected port is already in use. Choose another.").into_response();
+    }
     if let Err(e) = apply_settings(state, update, &app.config_path, &app.logs) {
         return (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response();
     }
@@ -174,7 +179,7 @@ async fn quit(State(app): State<Shared>) -> Response {
     } else { (StatusCode::CONFLICT, "Stop the Windows service through Services.").into_response() }
 }
 
-pub async fn run(config_path: &Path, shutdown: impl Future<Output = ()>, ready: impl FnOnce(&str, u16) -> Result<()>, stopping: impl FnOnce() -> Result<()>, interactive: bool) -> Result<()> {
+pub async fn run(config_path: &Path, shutdown: impl Future<Output = ()>, ready: impl FnOnce(&str) -> Result<()>, stopping: impl FnOnce() -> Result<()>, interactive: bool) -> Result<()> {
     let (mut config, first) = match std::fs::metadata(config_path) {
         Ok(_) => (Config::load(config_path)?, false),
         Err(e) if interactive && e.kind() == std::io::ErrorKind::NotFound => (Config::initial()?, true),
@@ -195,10 +200,13 @@ pub async fn run(config_path: &Path, shutdown: impl Future<Output = ()>, ready: 
     }
     let host = format!("127.0.0.1:{}", config.port);
     let (quit_tx, mut quit_rx) = tokio::sync::watch::channel(false);
-    let url = format!("http://{host}/#{}", config.token);
+    // The automatic browser credential expires with this monitor instance.
+    let session_token = crate::config::random_token()?;
+    let url = format!("http://{host}/#{session_token}");
     let entries = config.process.iter().cloned().map(|p| Entry::new(p, &logs)).collect();
     let app = Arc::new(App {
         token: config.token.clone(),
+        session_token,
         host,
         localhost: format!("localhost:{}", config.port),
         state: Mutex::new(Some(SettingsState { config, revision: 0, entries })),
@@ -218,7 +226,7 @@ pub async fn run(config_path: &Path, shutdown: impl Future<Output = ()>, ready: 
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app.clone());
     tracing::info!(host = %app.host, "dashboard ready");
-    ready(&url, config_port(&app.host))?;
+    ready(&url)?;
     let mut interval = tokio::time::interval(Duration::from_millis(500));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let server = async { axum::serve(listener, router).await };

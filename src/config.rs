@@ -99,20 +99,23 @@ impl Config {
     }
 }
 
-pub fn existing_port(path: &Path) -> Result<u16> {
+pub fn existing_url(path: &Path) -> Result<String> {
     use std::{io::Read, os::windows::fs::OpenOptionsExt};
     let dir = path.parent().context("missing configuration directory")?;
     let mut file = std::fs::OpenOptions::new().read(true).share_mode(3).open(dir.join("monitor.lock"))?;
-    let mut port = String::new();
-    file.by_ref().take(6).read_to_string(&mut port)?;
-    port.trim().parse::<u16>().ok().filter(|p| *p != 0).context("Monitor is starting or shutting down. Try opening it again.")
+    let mut url = String::new();
+    file.by_ref().take(256).read_to_string(&mut url)?;
+    let (port, token) = url.strip_prefix("http://127.0.0.1:").and_then(|s| s.split_once("/#"))
+        .context("Monitor is starting or shutting down. Try opening it again.")?;
+    ensure!(port.parse::<u16>().is_ok_and(|p| p != 0) && token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()), "Invalid monitor endpoint");
+    Ok(url)
 }
 
-pub fn record_port(lock: &mut std::fs::File, port: u16) -> Result<()> {
+pub fn record_url(lock: &mut std::fs::File, url: &str) -> Result<()> {
     use std::io::{Write, Seek, SeekFrom};
     lock.set_len(0)?;
     lock.seek(SeekFrom::Start(0))?;
-    write!(lock, "{port}")?;
+    write!(lock, "{url}")?;
     lock.flush()?;
     Ok(())
 }

@@ -116,7 +116,7 @@ def identity(value, sha, run_id, preview):
     version(value)
     require(re.fullmatch(r"[a-f0-9]{40}", sha), "Invalid source commit")
     require(re.fullmatch(r"[0-9]+", run_id), "Invalid workflow run ID")
-    require(value != "0.1.0" or preview, "v0.1.0 is a preview until target-PC acceptance")
+    require(value not in ("0.1.0", "0.2.0") or preview, "v0.1.0 and v0.2.0 are previews until target-PC acceptance")
     return {"version": value, "sha": sha, "run": run_id, "prerelease": preview}
 
 
