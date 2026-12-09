@@ -9,5 +9,5 @@ Semantics: IDs immutable; states PLANNED / IMPLEMENTED / VERIFIED / BLOCKED. Rev
 | M05 | M04 | [Reliability hardening](M05.md), T14–T20 | G05 | IMPLEMENTED; CI/local gates pending |
 | M06 | M05 | [Release automation](M06.md), T21–T24 | R06 | IMPLEMENTED; validation pending |
 | M07 | M06 | [Release reliability](M07.md), T25–T30 | G07 | IMPLEMENTED; CI/live gates pending |
-| M08 | M07 | [Standalone app](M08.md), T31–T35 | G08 | IMPLEMENTED; Windows verification pending |
+| M08 | M07 | [Standalone app](M08.md), T31–T35 | G08 | IMPLEMENTED; final CI and target-PC verification pending |
 Release gate: Windows CI must pass, lockfile committed, and the actual three local apps must pass manual smoke in foreground and service modes. Do not mark READY solely on static reviews.

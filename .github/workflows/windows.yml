@@ -59,7 +59,9 @@ jobs:
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: desktop-ui-evidence
-          path: desktop-smoke.png
+          path: |
+            desktop-smoke.png
+            desktop-settings.png
           if-no-files-found: warn
       - name: Package and verify release assets
         id: package

@@ -137,6 +137,42 @@ cwd = 'C:\Apps'
 "#, "ab".repeat(32))).unwrap()
     }
     #[test]
+    fn config_roundtrip_and_failed_validation_preserve_disk() {
+        let dir = std::env::temp_dir().join(format!("pm-config-{}", random_token().unwrap()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let mut c = Config::initial().unwrap();
+        assert_ne!(c.token, Config::initial().unwrap().token);
+        c.save(&path).unwrap();
+        c.debug = true;
+        c.port = 12345;
+        c.save(&path).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let loaded = Config::load(&path).unwrap();
+        assert!(loaded.debug);
+        assert_eq!(loaded.port, 12345);
+        assert_eq!(loaded.token, c.token);
+        c.port = 0;
+        assert!(c.save(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn directory_lock_excludes_writers_but_allows_endpoint_read() {
+        let dir = std::env::temp_dir().join(format!("pm-lock-{}", random_token().unwrap()));
+        let path = dir.join("config.toml");
+        let mut lock = acquire(&path).unwrap();
+        let endpoint = format!("http://127.0.0.1:8787/#{}", random_token().unwrap());
+        record_url(&mut lock, &endpoint).unwrap();
+        assert!(acquire(&path).is_err());
+        assert_eq!(existing_url(&path).unwrap(), endpoint);
+        drop(lock);
+        let lock = acquire(&path).unwrap();
+        assert!(existing_url(&path).is_err());
+        drop(lock);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
     fn validates_and_rejects_duplicate_ids() {
         let mut c = config();
         assert!(c.validate().is_ok());

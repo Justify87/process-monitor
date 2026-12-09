@@ -16,6 +16,7 @@ with tempfile.TemporaryDirectory(prefix="pm-desktop-") as directory:
     env={**os.environ,"LOCALAPPDATA":directory,"PM_NO_BROWSER":"1"}
     root=Path(directory)/"ProcessMonitor"
     blocker=socket.socket()
+    blocker.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1)
     blocker.bind(("127.0.0.1",8787))
     blocker.listen()
     proc=subprocess.Popen([str(exe)],env=env)
@@ -55,10 +56,12 @@ with tempfile.TemporaryDirectory(prefix="pm-desktop-") as directory:
             for argument in ["-n","120","127.0.0.1"]:
                 page.get_by_role("button",name="+ Argument").click()
                 page.locator("[data-arg]").last.fill(argument)
+            page.screenshot(path="desktop-settings.png",full_page=True)
             page.get_by_role("button",name="Save settings").click()
             expect(page.get_by_role("heading",name="Ping from UI")).to_be_visible(timeout=10000)
             page.get_by_role("button",name="Start",exact=True).click()
             expect(page.locator("#running")).to_have_text("1",timeout=10000)
+            page.screenshot(path="desktop-smoke.png",full_page=True)
             page.reload()
             expect(page.locator("#running")).to_have_text("1",timeout=10000)
             page.get_by_role("button",name="Stop",exact=True).click()
@@ -77,7 +80,6 @@ with tempfile.TemporaryDirectory(prefix="pm-desktop-") as directory:
             assert persisted.get("process",[])==[] and persisted["debug"] is True
             assert not errors, errors
             # Don't record the secret URL in screenshots or console output.
-            page.screenshot(path="desktop-smoke.png",full_page=True)
             page.once("dialog",lambda dialog:dialog.accept())
             page.get_by_role("button",name="Exit monitor").click()
             browser.close()

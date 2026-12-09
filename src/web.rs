@@ -14,6 +14,7 @@ use std::{future::Future, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::Durat
 struct App {
     token: String,
     session_token: String,
+    active_port: u16,
     host: String,
     localhost: String,
     state: Mutex<Option<SettingsState>>,
@@ -102,11 +103,9 @@ async fn action(State(app): State<Shared>, RoutePath((id, action)): RoutePath<(S
     Json(e.snapshot()).into_response()
 }
 
-fn config_port(host: &str) -> u16 { host.rsplit(':').next().and_then(|p| p.parse().ok()).expect("bound port") }
-
 fn settings_view(app: &App, state: &SettingsState) -> Settings {
     Settings { revision: state.revision, port: state.config.port, config_path: app.config_path.clone(),
-        log_path: app.config_path.with_file_name("monitor.log"), active_port: config_port(&app.host), debug: state.config.debug, process: state.config.process.clone(),
+        log_path: app.config_path.with_file_name("monitor.log"), active_port: app.active_port, debug: state.config.debug, process: state.config.process.clone(),
         can_quit: app.shutdown.is_some() }
 }
 
@@ -149,7 +148,7 @@ fn apply_settings(state: &mut SettingsState, update: SettingsUpdate, path: &Path
 async fn save_settings(State(app): State<Shared>, Json(update): Json<SettingsUpdate>) -> Response {
     let Ok(mut guard) = app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
     let Some(state) = guard.as_mut() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
-    if update.port != state.config.port && update.port != config_port(&app.host)
+    if update.port != state.config.port && update.port != app.active_port
         && std::net::TcpListener::bind(("127.0.0.1", update.port)).is_err() {
         return (StatusCode::BAD_REQUEST, "The selected port is already in use. Choose another.").into_response();
     }
@@ -226,6 +225,7 @@ pub async fn run(config_path: &Path, shutdown: impl Future<Output = ()>, ready: 
     let app = Arc::new(App {
         token: config.token.clone(),
         session_token,
+        active_port: config.port,
         host,
         localhost: format!("localhost:{}", config.port),
         state: Mutex::new(Some(SettingsState { config, revision: 0, entries })),

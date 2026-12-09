@@ -22,7 +22,7 @@ function lock() {
   clearTimeout(timer);
   $('token').value = '';
   $('processes').replaceChildren();
-  $('edit-processes').replaceChildren(); $('diagnostic-log').textContent=''; revision=null; dirty=false; showPanel('process');
+  $('edit-processes').replaceChildren(); $('diagnostic-log').textContent=''; revision=null; dirty=false; selectedLog=null; showPanel('process');
   $('login').hidden = false;
   $('dashboard').hidden = true;
   $('logout').hidden = true;
@@ -104,7 +104,7 @@ async function act(id, action) {
   const g = ++generation;
   busy = true;
   clearTimeout(timer);
-  document.querySelectorAll('.controls button').forEach(b => b.disabled = true);
+  $('processes').querySelectorAll('button').forEach(b => b.disabled = true);
   let error;
   try { await request('/api/processes/' + encodeURIComponent(id) + '/' + action, 'POST'); }
   catch(e) { error = e.message; }
@@ -123,7 +123,7 @@ $('login-form').addEventListener('submit', e => {
   try { sessionStorage.setItem('pm-token', token); } catch {}
   $('token').value = '';
   generation++;
-  refresh();
+  refresh(); request('/api/settings').then(s=>{$('quit').hidden=!s.can_quit;}).catch(()=>{});
 });
 $('logout').addEventListener('click', () => { lock(); message(''); });
 
@@ -195,7 +195,7 @@ $('settings-form').onsubmit=async e=>{
   const button=e.submitter; if(button)button.disabled=true;
   try{
     const s=await request('/api/settings','PUT',{revision,port:Number($('port').value),debug:$('debug').checked,process});
-    revision=s.revision;dirty=false;message('Settings saved. Port and autostart changes apply on the next monitor start.');showPanel('process');await refresh();
+    revision=s.revision;dirty=false;message('Settings saved. Port, autostart and verbose diagnostics changes apply on the next monitor start.');showPanel('process');await refresh();
   }catch(e){message(e.message);}finally{if(button)button.disabled=false;}
 };
 async function diagnostics(id=null){
