@@ -53,7 +53,7 @@ fn run(interactive: bool) -> anyhow::Result<()> {
                 let _ = tokio::signal::ctrl_c().await;
             }, |url| {
                 println!("Process Monitor is ready.");
-                if interactive { desktop::open_browser(url)?; }
+                if interactive { desktop::open_browser(url)?; desktop::hide_private_console(); }
                 Ok(())
             }, || Ok(()), true))?;
             Ok(())

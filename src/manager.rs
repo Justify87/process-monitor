@@ -82,7 +82,7 @@ impl Entry {
                 self.job = Some(job);
                 self.started = Some(Instant::now());
                 self.phase = Phase::Running;
-                tracing::info!(process = %self.config.id, pid = self.pid, "process started");
+                tracing::info!(process = %self.config.id, pid = ?self.pid, "process started");
             }
             Err(e) => {
                 tracing::warn!(process = %self.config.id, error = %e, "launch failed");

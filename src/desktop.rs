@@ -48,3 +48,15 @@ pub fn diagnostics(path: &Path) -> Result<()> {
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "monitor starting");
     Ok(())
 }
+
+pub fn hide_private_console() {
+    use windows_sys::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+    let mut processes = [0u32; 2];
+    unsafe {
+        if GetConsoleProcessList(processes.as_mut_ptr(), 2) == 1 {
+            let window = GetConsoleWindow();
+            if !window.is_null() { ShowWindow(window, SW_HIDE); }
+        }
+    }
+}

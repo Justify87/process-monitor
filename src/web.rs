@@ -31,6 +31,7 @@ struct Settings {
     port: u16,
     config_path: PathBuf,
     log_path: PathBuf,
+    active_port: u16,
     process: Vec<ProcessConfig>,
     can_quit: bool,
 }
@@ -89,7 +90,7 @@ async fn list(State(app): State<Shared>) -> Response {
 
 async fn action(State(app): State<Shared>, RoutePath((id, action)): RoutePath<(String, String)>) -> Response {
     let Ok(mut guard) = app.state.lock() else { return (StatusCode::INTERNAL_SERVER_ERROR, "manager unavailable").into_response(); };
-    let Some(entries) = guard.as_mut() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
+    let Some(state) = guard.as_mut() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
     let Some(e) = state.entries.iter_mut().find(|e| e.id() == id) else { return StatusCode::NOT_FOUND.into_response(); };
     if let Err(message) = e.action(&action) {
         return (StatusCode::CONFLICT, message).into_response();
@@ -99,7 +100,7 @@ async fn action(State(app): State<Shared>, RoutePath((id, action)): RoutePath<(S
 
 fn settings_view(app: &App, state: &SettingsState) -> Settings {
     Settings { revision: state.revision, port: state.config.port, config_path: app.config_path.clone(),
-        log_path: app.config_path.with_file_name("monitor.log"), process: state.config.process.clone(),
+        log_path: app.config_path.with_file_name("monitor.log"), active_port: app.host.rsplit(':').next().and_then(|p| p.parse().ok()).unwrap_or(state.config.port), process: state.config.process.clone(),
         can_quit: app.shutdown.is_some() }
 }
 
@@ -113,6 +114,12 @@ fn apply_settings(state: &mut SettingsState, update: SettingsUpdate, path: &Path
     anyhow::ensure!(update.revision == state.revision, "Settings changed in another tab. Reload and try again.");
     let candidate = Config { port: update.port, token: state.config.token.clone(), process: update.process };
     candidate.validate()?;
+    for p in &candidate.process {
+        if !state.config.process.iter().any(|old| old == p) {
+            anyhow::ensure!(p.program.is_file(), "{}: application file not found.", p.name);
+            anyhow::ensure!(p.cwd.is_dir(), "{}: working directory not found.", p.name);
+        }
+    }
     for entry in &mut state.entries {
         entry.observe();
         if !candidate.process.iter().any(|p| p == entry.config()) {

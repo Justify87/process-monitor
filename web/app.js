@@ -15,7 +15,7 @@ function message(text) {
 function lock() {
   generation++;
   token = '';
-  sessionStorage.removeItem('pm-token');
+  try { sessionStorage.removeItem('pm-token'); } catch {}
   busy = false;
   clearTimeout(timer);
   $('token').value = '';
@@ -110,7 +110,7 @@ $('login-form').addEventListener('submit', e => {
   e.preventDefault();
   clearTimeout(timer);
   token = $('token').value.trim();
-  sessionStorage.setItem('pm-token', token);
+  try { sessionStorage.setItem('pm-token', token); } catch {}
   $('token').value = '';
   generation++;
   refresh();
@@ -158,6 +158,7 @@ async function loadSettings() {
   $('port').value=s.port; $('config-location').textContent='Configuration: '+s.config_path;
   $('log-location').textContent=s.log_path; $('quit').hidden=!s.can_quit;
   $('edit-processes').replaceChildren(); for(const p of s.process) addEditor(p);
+  $('port').title = 'Current listening port: '+s.active_port;
 }
 async function settings(add=false) {
   if(panel==='settings'){if(add)addEditor().focus();return;}
@@ -191,6 +192,6 @@ $('quit').onclick=async()=>{if(!confirm('Exit Process Monitor and stop all manag
 };
 const fragment=location.hash.slice(1);
 if(/^[0-9a-f]{64}$/i.test(fragment)){
-  token=fragment;history.replaceState(null,'',location.pathname);sessionStorage.setItem('pm-token',token);
-}else{token=sessionStorage.getItem('pm-token')||'';}
+  token=fragment;history.replaceState(null,'',location.pathname);try { sessionStorage.setItem('pm-token',token); } catch {}
+}else{try { token=sessionStorage.getItem('pm-token')||''; } catch {}}
 if(token){refresh();request('/api/settings').then(s=>{$('quit').hidden=!s.can_quit;}).catch(()=>{});}
