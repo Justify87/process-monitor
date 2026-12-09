@@ -55,7 +55,7 @@ fn run(interactive: bool) -> anyhow::Result<()> {
                 println!("Process Monitor is ready.");
                 if interactive { desktop::open_browser(url)?; }
                 Ok(())
-            }, || Ok(()), interactive))?;
+            }, || Ok(()), true))?;
             Ok(())
         }
         _ => anyhow::bail!("unknown command"),

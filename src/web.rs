@@ -1,4 +1,5 @@
-use crate::{config::Config, manager::Entry};
+use crate::{config::{Config, ProcessConfig}, manager::Entry};
+use serde::{Deserialize, Serialize};
 use anyhow::{Context, Result};
 use axum::{
     Router, Json,
@@ -8,13 +9,37 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
-use std::{future::Future, path::Path, sync::{Arc, Mutex}, time::Duration};
+use std::{future::Future, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::Duration};
 
 struct App {
     token: String,
     host: String,
     localhost: String,
-    entries: Mutex<Option<Vec<Entry>>>,
+    state: Mutex<Option<SettingsState>>,
+    config_path: PathBuf,
+    logs: PathBuf,
+    shutdown: Option<tokio::sync::watch::Sender<bool>>,
+}
+struct SettingsState {
+    config: Config,
+    revision: u64,
+    entries: Vec<Entry>,
+}
+#[derive(Serialize)]
+struct Settings {
+    revision: u64,
+    port: u16,
+    config_path: PathBuf,
+    log_path: PathBuf,
+    process: Vec<ProcessConfig>,
+    can_quit: bool,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SettingsUpdate {
+    revision: u64,
+    port: u16,
+    process: Vec<ProcessConfig>,
 }
 type Shared = Arc<App>;
 
@@ -52,47 +77,125 @@ async fn js() -> impl IntoResponse { ([(header::CONTENT_TYPE, "text/javascript; 
 async fn css() -> impl IntoResponse { ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], include_str!("../web/style.css")) }
 
 async fn list(State(app): State<Shared>) -> Response {
-    match app.entries.lock() {
+    match app.state.lock() {
         Ok(mut guard) => {
-            let Some(entries) = guard.as_mut() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
-            for e in entries.iter_mut() { e.observe(); }
-            Json(entries.iter().map(Entry::snapshot).collect::<Vec<_>>()).into_response()
+            let Some(state) = guard.as_mut() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
+            for e in state.entries.iter_mut() { e.observe(); }
+            Json(state.entries.iter().map(Entry::snapshot).collect::<Vec<_>>()).into_response()
         }
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "manager unavailable").into_response(),
     }
 }
 
 async fn action(State(app): State<Shared>, RoutePath((id, action)): RoutePath<(String, String)>) -> Response {
-    let Ok(mut guard) = app.entries.lock() else { return (StatusCode::INTERNAL_SERVER_ERROR, "manager unavailable").into_response(); };
+    let Ok(mut guard) = app.state.lock() else { return (StatusCode::INTERNAL_SERVER_ERROR, "manager unavailable").into_response(); };
     let Some(entries) = guard.as_mut() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
-    let Some(e) = entries.iter_mut().find(|e| e.id() == id) else { return StatusCode::NOT_FOUND.into_response(); };
+    let Some(e) = state.entries.iter_mut().find(|e| e.id() == id) else { return StatusCode::NOT_FOUND.into_response(); };
     if let Err(message) = e.action(&action) {
         return (StatusCode::CONFLICT, message).into_response();
     }
     Json(e.snapshot()).into_response()
 }
 
-pub async fn run(config_path: &Path, shutdown: impl Future<Output = ()>, ready: impl FnOnce() -> Result<()>, stopping: impl FnOnce() -> Result<()>) -> Result<()> {
-    let config = Config::load(config_path)?;
+fn settings_view(app: &App, state: &SettingsState) -> Settings {
+    Settings { revision: state.revision, port: state.config.port, config_path: app.config_path.clone(),
+        log_path: app.config_path.with_file_name("monitor.log"), process: state.config.process.clone(),
+        can_quit: app.shutdown.is_some() }
+}
+
+async fn get_settings(State(app): State<Shared>) -> Response {
+    let Ok(guard) = app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
+    let Some(state) = guard.as_ref() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
+    Json(settings_view(&app, state)).into_response()
+}
+
+fn apply_settings(state: &mut SettingsState, update: SettingsUpdate, path: &Path, logs: &Path) -> Result<()> {
+    anyhow::ensure!(update.revision == state.revision, "Settings changed in another tab. Reload and try again.");
+    let candidate = Config { port: update.port, token: state.config.token.clone(), process: update.process };
+    candidate.validate()?;
+    for entry in &mut state.entries {
+        entry.observe();
+        if !candidate.process.iter().any(|p| p == entry.config()) {
+            anyhow::ensure!(entry.editable(), "Stop {} before changing or removing it.", entry.id());
+        }
+    }
+    // Persist first. A failed write does not modify the active configuration.
+    candidate.save(path)?;
+    let mut previous = std::mem::take(&mut state.entries);
+    state.entries = candidate.process.iter().map(|p| {
+        if let Some(i) = previous.iter().position(|e| e.config() == p) {
+            previous.swap_remove(i)
+        } else { Entry::new_idle(p.clone(), logs) }
+    }).collect();
+    state.config = candidate;
+    state.revision += 1;
+    tracing::info!(revision = state.revision, count = state.entries.len(), "settings saved");
+    Ok(())
+}
+
+async fn save_settings(State(app): State<Shared>, Json(update): Json<SettingsUpdate>) -> Response {
+    let Ok(mut guard) = app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
+    let Some(state) = guard.as_mut() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
+    if let Err(e) = apply_settings(state, update, &app.config_path, &app.logs) {
+        return (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response();
+    }
+    Json(settings_view(&app, state)).into_response()
+}
+
+async fn diagnostic_log(State(app): State<Shared>) -> Response {
+    use std::io::{Read, Seek, SeekFrom};
+    let read = || -> Result<String> {
+        let mut file = std::fs::File::open(app.config_path.with_file_name("monitor.log"))?;
+        let size = file.metadata()?.len();
+        file.seek(SeekFrom::Start(size.saturating_sub(32768)))?;
+        let mut bytes = Vec::new();
+        file.take(32768).read_to_end(&mut bytes)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    };
+    match read() {
+        Ok(log) => Json(log).into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, "Diagnostic log is unavailable").into_response(),
+    }
+}
+
+async fn quit(State(app): State<Shared>) -> Response {
+    if let Some(tx) = &app.shutdown {
+        let _ = tx.send(true);
+        Json(true).into_response()
+    } else { (StatusCode::CONFLICT, "Stop the Windows service through Services.").into_response() }
+}
+
+pub async fn run(config_path: &Path, shutdown: impl Future<Output = ()>, ready: impl FnOnce(&str) -> Result<()>, stopping: impl FnOnce() -> Result<()>, interactive: bool) -> Result<()> {
+    let config = if interactive { Config::load_or_create(config_path)? } else { Config::load(config_path)? };
     let logs = config_path.parent().context("configuration directory")?.join("logs");
     std::fs::create_dir_all(&logs).context("create logs directory")?;
     let host = format!("127.0.0.1:{}", config.port);
     let listener = tokio::net::TcpListener::bind(&host).await.context("bind loopback listener")?;
+    let (quit_tx, mut quit_rx) = tokio::sync::watch::channel(false);
+    let url = format!("http://{host}/#{}", config.token);
+    let entries = config.process.iter().cloned().map(|p| Entry::new(p, &logs)).collect();
     let app = Arc::new(App {
-        token: config.token,
+        token: config.token.clone(),
         host,
         localhost: format!("localhost:{}", config.port),
-        entries: Mutex::new(Some(config.process.into_iter().map(|p| Entry::new(p, &logs)).collect())),
+        state: Mutex::new(Some(SettingsState { config, revision: 0, entries })),
+        config_path: config_path.to_owned(),
+        logs,
+        shutdown: interactive.then_some(quit_tx.clone()),
     });
     let router = Router::new()
         .route("/", get(index))
         .route("/app.js", get(js))
         .route("/style.css", get(css))
         .route("/api/processes", get(list))
+        .route("/api/settings", get(get_settings).put(save_settings))
+        .route("/api/diagnostics", get(diagnostic_log))
+        .route("/api/quit", post(quit))
         .route("/api/processes/{id}/{action}", post(action))
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app.clone());
-    ready()?;
+    tracing::info!(host = %app.host, "dashboard ready");
+    ready(&url)?;
     let mut interval = tokio::time::interval(Duration::from_millis(500));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let server = async { axum::serve(listener, router).await };
@@ -102,21 +205,23 @@ pub async fn run(config_path: &Path, shutdown: impl Future<Output = ()>, ready: 
         tokio::select! {
             biased;
             _ = &mut shutdown => break Ok(()),
+            _ = quit_rx.changed() => break Ok(()),
             result = &mut server => break result.context("HTTP server"),
             _ = interval.tick() => {
-                let mut guard = match app.entries.lock() {
+                let mut guard = match app.state.lock() {
                     Ok(guard) => guard,
                     Err(_) => break Err(anyhow::anyhow!("manager lock poisoned")),
                 };
-                if let Some(entries) = guard.as_mut() {
-                    for e in entries.iter_mut() { e.tick(); }
+                if let Some(state) = guard.as_mut() {
+                    for e in state.entries.iter_mut() { e.tick(); }
                 }
             }
         }
     };
     // Close the action gate atomically, then move ownership out of the mutex.
     // The accept loop is no longer polled; existing requests see 503.
-    let mut entries = app.entries.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    let mut entries = app.state.lock().unwrap_or_else(|e| e.into_inner()).take().map(|s| s.entries).unwrap_or_default();
+    tracing::info!("monitor stopping");
     let status_result = stopping();
     let cleanup = shutdown_entries(&mut entries).await;
     // Kill-on-close remains the fallback if a job cannot be verified in time.

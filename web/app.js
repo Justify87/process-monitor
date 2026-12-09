@@ -1,6 +1,8 @@
 'use strict';
 const $ = id => document.getElementById(id);
 let token = '';
+let revision = null;
+let panel = 'process';
 let generation = 0;
 let busy = false;
 let timer;
@@ -13,6 +15,7 @@ function message(text) {
 function lock() {
   generation++;
   token = '';
+  sessionStorage.removeItem('pm-token');
   busy = false;
   clearTimeout(timer);
   $('token').value = '';
@@ -22,8 +25,8 @@ function lock() {
   $('logout').hidden = true;
   $('connection').textContent = 'Not connected';
 }
-async function request(path, method = 'GET') {
-  const response = await fetch(path, {method, headers:{Authorization:'Bearer ' + token}, cache:'no-store', credentials:'omit', signal:AbortSignal.timeout(8000)});
+async function request(path, method = 'GET', body) {
+  const response = await fetch(path, {method, headers:{Authorization:'Bearer ' + token, ...(body ? {'Content-Type':'application/json'} : {})}, body: body ? JSON.stringify(body) : undefined, cache:'no-store', credentials:'omit', signal:AbortSignal.timeout(8000)});
   if (response.status === 401) throw new Error('Invalid token');
   if (!response.ok) throw new Error((await response.text()) || 'HTTP ' + response.status);
   return response.json();
@@ -63,7 +66,7 @@ function render(items) {
     row.append(info,controls);
     return row;
   });
-  $('processes').replaceChildren(...(rows.length ? rows : [el('p','No processes configured. Edit config.toml and restart the monitor.','muted')]));
+  $('processes').replaceChildren(...(rows.length ? rows : [el('p','No applications yet. Click Add application to get started.','muted')]));
 }
 async function refresh(g = generation) {
   if (!token || busy || g !== generation) return;
@@ -72,7 +75,6 @@ async function refresh(g = generation) {
     if (g !== generation || busy) return;
     render(data);
     $('connection').textContent = 'Connected';
-    message('');
     $('login').hidden = true;
     $('dashboard').hidden = false;
     $('logout').hidden = false;
@@ -108,8 +110,87 @@ $('login-form').addEventListener('submit', e => {
   e.preventDefault();
   clearTimeout(timer);
   token = $('token').value.trim();
+  sessionStorage.setItem('pm-token', token);
   $('token').value = '';
   generation++;
   refresh();
 });
 $('logout').addEventListener('click', () => { lock(); message(''); });
+
+function showPanel(name) {
+  panel = name;
+  for (const p of ['process','settings','diagnostics']) {
+    $(p+'-panel').hidden = p !== name;
+    $('show-'+(p === 'process' ? 'processes' : p)).classList.toggle('selected', p === name);
+  }
+}
+function field(parent, label, value, type='text') {
+  const wrapper = el('label',label,'field');
+  const input = el('input');
+  input.type=type;
+  if(type==='checkbox') input.checked=!!value; else input.value=value??'';
+  wrapper.append(input); parent.append(wrapper); return input;
+}
+function addEditor(p={id:crypto.randomUUID(),name:'',program:'',cwd:'',args:[],autostart:false,autorestart:false}) {
+  const item=el('fieldset',undefined,'edit-item');
+  item.dataset.id=p.id;
+  item.append(el('legend',p.name||'New application'));
+  const name=field(item,'Display name',p.name); name.dataset.key='name'; name.required=true;
+  const program=field(item,'Executable or batch file (absolute path)',p.program); program.dataset.key='program'; program.required=true;
+  const cwd=field(item,'Working directory',p.cwd); cwd.dataset.key='cwd'; cwd.required=true;
+  program.addEventListener('change',()=>{if(!cwd.value){const end=program.value.lastIndexOf('\\'); if(end>1) cwd.value=program.value.slice(0,end);}});
+  const args=el('div',undefined,'arguments'); args.append(el('p','Arguments (EXE only; one field per argument)','muted'));
+  function arg(value='') {
+    const row=el('div',undefined,'arg-row'); const input=el('input'); input.value=value; input.dataset.arg='1'; input.setAttribute('aria-label','Argument');
+    const remove=el('button','Remove'); remove.type='button'; remove.addEventListener('click',()=>row.remove());
+    row.append(input,remove); args.insertBefore(row,add);
+  }
+  const add=el('button','+ Argument'); add.type='button'; add.addEventListener('click',()=>arg()); args.append(add);
+  for(const a of p.args) arg(a);
+  item.append(args);
+  field(item,'Start when monitor starts',p.autostart,'checkbox').dataset.key='autostart';
+  field(item,'Restart after exit',p.autorestart,'checkbox').dataset.key='autorestart';
+  const remove=el('button','Remove application'); remove.type='button'; remove.addEventListener('click',()=>item.remove()); item.append(remove);
+  $('edit-processes').append(item); return name;
+}
+async function loadSettings() {
+  const s=await request('/api/settings'); revision=s.revision;
+  $('port').value=s.port; $('config-location').textContent='Configuration: '+s.config_path;
+  $('log-location').textContent=s.log_path; $('quit').hidden=!s.can_quit;
+  $('edit-processes').replaceChildren(); for(const p of s.process) addEditor(p);
+}
+async function settings(add=false) {
+  if(panel==='settings'){if(add)addEditor().focus();return;}
+  try{await loadSettings(); showPanel('settings'); if(add)addEditor().focus();}catch(e){message(e.message);}
+}
+$('show-processes').onclick=()=>showPanel('process');
+$('show-settings').onclick=()=>settings();
+$('add-process').onclick=()=>settings(true);
+$('append-process').onclick=()=>addEditor().focus();
+$('reload-settings').onclick=async()=>{if(!confirm('Discard unsaved changes?'))return;try{await loadSettings();message('Settings reloaded.');}catch(e){message(e.message);}};
+$('settings-form').onsubmit=async e=>{
+  e.preventDefault();
+  const process=Array.from($('edit-processes').children,item=>{
+    const value={id:item.dataset.id,args:Array.from(item.querySelectorAll('[data-arg]'),x=>x.value)};
+    for(const input of item.querySelectorAll('[data-key]')) value[input.dataset.key]=input.type==='checkbox'?input.checked:input.value.trim();
+    return value;
+  });
+  const button=e.submitter; if(button)button.disabled=true;
+  try{
+    const s=await request('/api/settings','PUT',{revision,port:Number($('port').value),process});
+    revision=s.revision;message('Settings saved. Port and autostart changes apply on the next monitor start.');showPanel('process');await refresh();
+  }catch(e){message(e.message);}finally{if(button)button.disabled=false;}
+};
+async function diagnostics(){
+  try{const s=await request('/api/settings');$('log-location').textContent=s.log_path;$('diagnostic-log').textContent=await request('/api/diagnostics');showPanel('diagnostics');}
+  catch(e){message(e.message);}
+}
+$('show-diagnostics').onclick=diagnostics;$('refresh-log').onclick=diagnostics;
+$('quit').onclick=async()=>{if(!confirm('Exit Process Monitor and stop all managed applications?'))return;
+  try{await request('/api/quit','POST');lock();message('Monitor stopped. Open the EXE to start it again.');}catch(e){message(e.message);}
+};
+const fragment=location.hash.slice(1);
+if(/^[0-9a-f]{64}$/i.test(fragment)){
+  token=fragment;history.replaceState(null,'',location.pathname);sessionStorage.setItem('pm-token',token);
+}else{token=sessionStorage.getItem('pm-token')||'';}
+if(token){refresh();request('/api/settings').then(s=>{$('quit').hidden=!s.can_quit;}).catch(()=>{});}
