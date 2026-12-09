@@ -80,7 +80,7 @@ pub fn install(path: &Path) -> Result<()> {
         service_manager::{ServiceManager, ServiceManagerAccess}};
     // Require a preconfigured protected location and a deliberately elevated caller.
     // The service runs as LocalService, never LocalSystem.
-    crate::config::Config::load(path)?;
+    crate::config::Config::load(path)?.validate_service_port()?;
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)
         .context("install-service requires an elevated administrator terminal")?;
     let info = ServiceInfo {

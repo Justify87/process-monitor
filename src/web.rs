@@ -148,7 +148,10 @@ fn apply_settings(state: &mut SettingsState, update: SettingsUpdate, path: &Path
 async fn save_settings(State(app): State<Shared>, Json(update): Json<SettingsUpdate>) -> Response {
     let Ok(mut guard) = app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
     let Some(state) = guard.as_mut() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
-    if update.port != state.config.port && update.port != app.active_port
+    if app.shutdown.is_none() && update.port == 0 {
+        return (StatusCode::BAD_REQUEST, "Windows service requires a fixed nonzero dashboard port.").into_response();
+    }
+    if update.port != 0 && update.port != state.config.port && update.port != app.active_port
         && std::net::TcpListener::bind(("127.0.0.1", update.port)).is_err() {
         return (StatusCode::BAD_REQUEST, "The selected port is already in use. Choose another.").into_response();
     }
@@ -198,25 +201,30 @@ async fn quit(State(app): State<Shared>) -> Response {
 }
 
 pub async fn run(config_path: &Path, shutdown: impl Future<Output = ()>, ready: impl FnOnce(&str) -> Result<()>, stopping: impl FnOnce() -> Result<()>, interactive: bool) -> Result<()> {
-    let (mut config, first) = match std::fs::metadata(config_path) {
+    let (config, first) = match std::fs::metadata(config_path) {
         Ok(_) => (Config::load(config_path)?, false),
         Err(e) if interactive && e.kind() == std::io::ErrorKind::NotFound => (Config::initial()?, true),
         Err(e) => return Err(e).context("read configuration"),
     };
     let logs = config_path.parent().context("configuration directory")?.join("logs");
     std::fs::create_dir_all(&logs).context("create logs directory")?;
+    if !interactive { config.validate_service_port()?; }
     let listener = match tokio::net::TcpListener::bind(("127.0.0.1", config.port)).await {
         Ok(listener) => listener,
-        Err(e) if first && e.kind() == std::io::ErrorKind::AddrInUse =>
-            tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.context("find available local port")?,
+        // Windows exclusive/reserved port conflicts may appear as WSAEACCES.
+        // Only a desktop preference can fall back; never rewrite it on disk.
+        Err(e) if interactive && config.port != 0 && (e.kind() == std::io::ErrorKind::AddrInUse || e.raw_os_error() == Some(10013)) => {
+            tracing::warn!(preferred_port = config.port, error = %e, "preferred dashboard port unavailable; using automatic port for this session");
+            tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.context("find available local port")?
+        }
         Err(e) => return Err(e).with_context(|| format!("Dashboard port {} is unavailable", config.port)),
     };
+    let active_port = listener.local_addr()?.port();
     if first {
-        config.port = listener.local_addr()?.port();
         config.save(config_path)?;
         tracing::info!("created initial configuration");
     }
-    let host = format!("127.0.0.1:{}", config.port);
+    let host = format!("127.0.0.1:{active_port}");
     let (quit_tx, mut quit_rx) = tokio::sync::watch::channel(false);
     // The automatic browser credential expires with this monitor instance.
     let session_token = crate::config::random_token()?;
@@ -225,9 +233,9 @@ pub async fn run(config_path: &Path, shutdown: impl Future<Output = ()>, ready: 
     let app = Arc::new(App {
         token: config.token.clone(),
         session_token,
-        active_port: config.port,
+        active_port,
         host,
-        localhost: format!("localhost:{}", config.port),
+        localhost: format!("localhost:{active_port}"),
         state: Mutex::new(Some(SettingsState { config, revision: 0, entries })),
         config_path: config_path.to_owned(),
         logs,

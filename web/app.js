@@ -183,7 +183,9 @@ async function loadSettings() {
   $('port').value=s.port; $('debug').checked=s.debug; $('config-location').textContent='Configuration: '+s.config_path;
   $('log-location').textContent=s.log_path; $('quit').hidden=!s.can_quit;
   $('edit-processes').replaceChildren(); for(const p of s.process) addEditor(p);
-  $('port').title = 'Current listening port: '+s.active_port; dirty=false;
+  $('port').min=s.can_quit?'0':'1';
+  $('port-status').textContent='Active endpoint: http://127.0.0.1:'+s.active_port+' · '+(s.port===0?'Automatic port':s.port===s.active_port?'Fixed port':'Preferred port '+s.port+' unavailable at startup; using an automatic port for this session.');
+  dirty=false;
 }
 async function settings(add=false,id=null) {
   if(panel==='settings'){if(add){addEditor().focus();dirty=true;}return;}

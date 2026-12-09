@@ -8,6 +8,7 @@ import tempfile
 import time
 import tomllib
 import urllib.request
+import urllib.parse
 from playwright.sync_api import sync_playwright, expect
 from smoke_test import wait
 
@@ -34,7 +35,8 @@ with tempfile.TemporaryDirectory(prefix="pm-desktop-") as directory:
             except OSError: return None
         url=wait(ready)
         config=tomllib.loads(path.read_text(encoding="utf-8"))
-        assert config["port"]!=8787 and len(config["token"])==64 and config.get("process",[])==[]
+        assert config["port"]==0 and len(config["token"])==64 and config.get("process",[])==[]
+        assert urllib.parse.urlsplit(url).port not in (0,8787)
         assert url.split("#")[1]!=config["token"],"browser token must not be persistent config token"
         # Second invocation must not replace the first monitor or its configuration.
         assert subprocess.run([str(exe)],env=env,timeout=10).returncode==0
@@ -84,9 +86,27 @@ with tempfile.TemporaryDirectory(prefix="pm-desktop-") as directory:
             # Don't record the secret URL in screenshots or console output.
             page.once("dialog",lambda dialog:dialog.accept())
             page.get_by_role("button",name="Exit monitor").click()
+            assert proc.wait(timeout=15)==0
+            # A previously configured preferred port must not strand the desktop
+            # when it is occupied, nor be silently rewritten during recovery.
+            previous=path.read_text(encoding="utf-8").replace("port = 0", "port = 8787", 1)
+            assert tomllib.loads(previous)["port"]==8787
+            path.write_text(previous,encoding="utf-8")
+            original=path.read_bytes()
+            proc=subprocess.Popen([str(exe)],env=env)
+            recovered_url=wait(ready)
+            assert urllib.parse.urlsplit(recovered_url).port not in (0,8787)
+            assert path.read_bytes()==original
+            page.goto(recovered_url)
+            expect(page.locator("#dashboard")).to_be_visible(timeout=15000)
+            page.get_by_role("button",name="Settings",exact=True).click()
+            expect(page.locator("#port")).to_have_value("8787")
+            expect(page.locator("#port-status")).to_contain_text("unavailable at startup")
+            page.once("dialog",lambda dialog:dialog.accept())
+            page.get_by_role("button",name="Exit monitor").click()
+            assert proc.wait(timeout=15)==0
             browser.close()
-        assert proc.wait(timeout=15)==0
-        print("No-argument startup, port fallback, reopened instance and real browser CRUD passed")
+        print("No-argument startup, automatic and occupied preferred ports, reopened instance and real browser CRUD passed")
     finally:
         blocker.close()
         if proc.poll() is None: proc.kill(); proc.wait(timeout=10)

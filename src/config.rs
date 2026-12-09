@@ -50,7 +50,7 @@ pub fn acquire(path: &Path) -> Result<std::fs::File> {
 
 impl Config {
     pub fn initial() -> Result<Self> {
-        Ok(Self { port: 8787, token: random_token()?, debug: false, process: vec![] })
+        Ok(Self { port: 0, token: random_token()?, debug: false, process: vec![] })
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -79,8 +79,13 @@ impl Config {
         Ok(config)
     }
 
+    // Services need a predictable endpoint; desktop port zero means OS-assigned.
+    pub fn validate_service_port(&self) -> Result<()> {
+        ensure!(self.port != 0, "Windows service requires a fixed nonzero dashboard port");
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<()> {
-        ensure!(self.port > 0, "port must be nonzero");
         ensure!(self.token.len() == 64 && self.token.bytes().all(|b| b.is_ascii_hexdigit()) && self.token != "0".repeat(64), "token must be a randomly generated 64-character hexadecimal string");
         let mut ids = HashSet::new();
         for p in &self.process {
@@ -142,6 +147,7 @@ cwd = 'C:\Apps'
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");
         let mut c = Config::initial().unwrap();
+        assert_eq!(c.port, 0);
         assert_ne!(c.token, Config::initial().unwrap().token);
         c.save(&path).unwrap();
         c.debug = true;
@@ -153,6 +159,9 @@ cwd = 'C:\Apps'
         assert_eq!(loaded.port, 12345);
         assert_eq!(loaded.token, c.token);
         c.port = 0;
+        assert!(c.validate().is_ok());
+        assert!(c.validate_service_port().is_err());
+        c.token.clear();
         assert!(c.save(&path).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), original);
         std::fs::remove_dir_all(dir).unwrap();
