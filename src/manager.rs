@@ -50,6 +50,15 @@ impl Entry {
         e
     }
     pub fn id(&self) -> &str { &self.config.id }
+    pub fn config(&self) -> &ProcessConfig { &self.config }
+    pub fn editable(&self) -> bool { self.job.is_none() && self.pending.is_none() }
+    pub fn new_idle(config: ProcessConfig, logs: &std::path::Path) -> Self {
+        let mut entry = Self::new(config, logs);
+        entry.pending = None;
+        entry.desired = false;
+        entry.phase = Phase::Stopped;
+        entry
+    }
     fn retry(&mut self, now: Instant) {
         self.pending = None;
         if self.desired && self.config.autorestart && self.retries < MAX_RETRIES {
@@ -73,8 +82,10 @@ impl Entry {
                 self.job = Some(job);
                 self.started = Some(Instant::now());
                 self.phase = Phase::Running;
+                tracing::info!(process = %self.config.id, pid = self.pid, "process started");
             }
             Err(e) => {
+                tracing::warn!(process = %self.config.id, error = %e, "launch failed");
                 self.error = Some(format!("{e:#}"));
                 self.phase = Phase::Failed;
                 self.retry(Instant::now());
@@ -92,6 +103,7 @@ impl Entry {
                     self.pid = pid;
                     if n == 0 && pid.is_none() {
                         self.exit = job.exit_code().ok();
+                        tracing::info!(process = %self.config.id, exit = ?self.exit, "process tree ended");
                         self.reset_retry_budget(now);
                         self.job = None;
                         self.started = None;
@@ -112,6 +124,7 @@ impl Entry {
                     self.phase = Phase::Unknown;
                     self.active = None;
                     self.pid = None;
+                    if self.observation_error.is_none() { tracing::warn!(process = %self.config.id, "job observation failed"); }
                     self.observation_error = Some(format!("job query failed: {a:?}, {b:?}"));
                     // Retain ownership; never launch another tree when status is uncertain.
                 }

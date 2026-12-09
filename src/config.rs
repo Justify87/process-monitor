@@ -1,8 +1,8 @@
 use anyhow::{Result, ensure, Context};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, path::{Path, PathBuf}};
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub port: u16,
@@ -11,7 +11,7 @@ pub struct Config {
     pub process: Vec<ProcessConfig>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ProcessConfig {
     pub id: String,
@@ -26,7 +26,54 @@ pub struct ProcessConfig {
     pub autorestart: bool,
 }
 
+pub fn random_token() -> Result<String> {
+    use windows_sys::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
+    let mut bytes = [0u8; 32];
+    let status = unsafe { BCryptGenRandom(std::ptr::null_mut(), bytes.as_mut_ptr(), bytes.len() as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+    ensure!(status == 0, "Windows random generator failed");
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+// Exclusive lock for a configuration directory, held for the life of the monitor.
+pub fn acquire(path: &Path) -> Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = path.parent().context("missing configuration directory")?;
+    std::fs::create_dir_all(dir).context("create configuration directory")?;
+    std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .share_mode(0).open(dir.join("monitor.lock"))
+        .context("configuration is already in use or the directory is not writable")
+}
+
 impl Config {
+    pub fn load_or_create(path: &Path) -> Result<Self> {
+        match std::fs::metadata(path) {
+            Ok(_) => Self::load(path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let config = Self { port: 8787, token: random_token()?, process: vec![] };
+                config.save(path)?;
+                Ok(config)
+            }
+            Err(e) => Err(e).context("read configuration metadata"),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        use std::io::Write;
+        self.validate()?;
+        let text = toml::to_string_pretty(self).context("serialize configuration")?;
+        let temp = path.with_extension(format!("{}.tmp", random_token()?));
+        let result = (|| -> Result<()> {
+            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            // Same-directory rename replaces the target atomically on Windows.
+            std::fs::rename(&temp, path).context("replace configuration")?;
+            Ok(())
+        })();
+        if result.is_err() { let _ = std::fs::remove_file(&temp); }
+        result
+    }
     pub fn load(path: &Path) -> Result<Self> {
         ensure!(path.is_absolute(), "configuration path must be absolute");
         let text = std::fs::read_to_string(path).context("read configuration")?;
@@ -36,7 +83,7 @@ impl Config {
         Ok(config)
     }
 
-    fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         ensure!(self.port > 0, "port must be nonzero");
         ensure!(self.token.len() == 64 && self.token.bytes().all(|b| b.is_ascii_hexdigit()) && self.token != "0".repeat(64), "token must be a randomly generated 64-character hexadecimal string");
         let mut ids = HashSet::new();
