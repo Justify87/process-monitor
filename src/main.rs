@@ -42,16 +42,33 @@ fn run(interactive: bool) -> anyhow::Result<()> {
         Some("service") => service::dispatch(),
         Some("install-service") => service::install(&config),
         Some("open") => {
-            let c = config::Config::load(&config)?;
-            desktop::open_browser(&format!("http://127.0.0.1:{}/#{}", c.port, c.token))
+            // Only open a monitor which actually owns this configuration lock.
+            match config::acquire(&config) {
+                Ok(_) => anyhow::bail!("Monitor is not running. Start it first."),
+                Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| matches!(e.raw_os_error(), Some(32 | 33))) => {
+                    let port = config::existing_port(&config)?;
+                    let c = config::Config::load(&config)?;
+                    desktop::open_browser(&format!("http://127.0.0.1:{port}/#{}", c.token))
+                }
+                Err(e) => Err(e),
+            }
         }
         None | Some("run") => {
-            let _lock = config::acquire(&config)?;
+            let mut lock = match config::acquire(&config) {
+                Ok(lock) => lock,
+                Err(e) if interactive && e.downcast_ref::<std::io::Error>().is_some_and(|e| matches!(e.raw_os_error(), Some(32 | 33))) => {
+                    let port = config::existing_port(&config)?;
+                    let saved = config::Config::load(&config)?;
+                    return desktop::open_browser(&format!("http://127.0.0.1:{port}/#{}", saved.token));
+                }
+                Err(e) => return Err(e),
+            };
             desktop::diagnostics(&config)?;
             let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
             runtime.block_on(web::run(&config, async {
                 let _ = tokio::signal::ctrl_c().await;
-            }, |url| {
+            }, |url, port| {
+                config::record_port(&mut lock, port)?;
                 println!("Process Monitor is ready.");
                 if interactive { desktop::open_browser(url)?; desktop::hide_private_console(); }
                 Ok(())

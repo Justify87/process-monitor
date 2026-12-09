@@ -3,6 +3,7 @@ const $ = id => document.getElementById(id);
 let token = '';
 let revision = null;
 let panel = 'process';
+let dirty = false;
 let generation = 0;
 let busy = false;
 let timer;
@@ -118,11 +119,14 @@ $('login-form').addEventListener('submit', e => {
 $('logout').addEventListener('click', () => { lock(); message(''); });
 
 function showPanel(name) {
+  if(panel==='settings' && name!=='settings' && dirty && !confirm('Discard unsaved settings?'))return false;
+  if(name!=='settings') dirty=false;
   panel = name;
   for (const p of ['process','settings','diagnostics']) {
     $(p+'-panel').hidden = p !== name;
     $('show-'+(p === 'process' ? 'processes' : p)).classList.toggle('selected', p === name);
   }
+  return true;
 }
 function field(parent, label, value, type='text') {
   const wrapper = el('label',label,'field');
@@ -158,16 +162,18 @@ async function loadSettings() {
   $('port').value=s.port; $('config-location').textContent='Configuration: '+s.config_path;
   $('log-location').textContent=s.log_path; $('quit').hidden=!s.can_quit;
   $('edit-processes').replaceChildren(); for(const p of s.process) addEditor(p);
-  $('port').title = 'Current listening port: '+s.active_port;
+  $('port').title = 'Current listening port: '+s.active_port; dirty=false;
 }
 async function settings(add=false) {
-  if(panel==='settings'){if(add)addEditor().focus();return;}
-  try{await loadSettings(); showPanel('settings'); if(add)addEditor().focus();}catch(e){message(e.message);}
+  if(panel==='settings'){if(add){addEditor().focus();dirty=true;}return;}
+  try{await loadSettings(); showPanel('settings'); if(add){addEditor().focus();dirty=true;}}catch(e){message(e.message);}
 }
 $('show-processes').onclick=()=>showPanel('process');
 $('show-settings').onclick=()=>settings();
 $('add-process').onclick=()=>settings(true);
-$('append-process').onclick=()=>addEditor().focus();
+$('append-process').onclick=()=>{addEditor().focus();dirty=true;};
+$('settings-form').addEventListener('input',()=>{dirty=true;});
+$('settings-form').addEventListener('click',e=>{if(e.target.type==='button' && !['reload-settings'].includes(e.target.id))dirty=true;});
 $('reload-settings').onclick=async()=>{if(!confirm('Discard unsaved changes?'))return;try{await loadSettings();message('Settings reloaded.');}catch(e){message(e.message);}};
 $('settings-form').onsubmit=async e=>{
   e.preventDefault();
@@ -179,10 +185,12 @@ $('settings-form').onsubmit=async e=>{
   const button=e.submitter; if(button)button.disabled=true;
   try{
     const s=await request('/api/settings','PUT',{revision,port:Number($('port').value),process});
-    revision=s.revision;message('Settings saved. Port and autostart changes apply on the next monitor start.');showPanel('process');await refresh();
+    revision=s.revision;dirty=false;message('Settings saved. Port and autostart changes apply on the next monitor start.');showPanel('process');await refresh();
   }catch(e){message(e.message);}finally{if(button)button.disabled=false;}
 };
 async function diagnostics(){
+  if(panel==='settings' && dirty && !confirm('Discard unsaved settings?'))return;
+  dirty=false;
   try{const s=await request('/api/settings');$('log-location').textContent=s.log_path;$('diagnostic-log').textContent=await request('/api/diagnostics');showPanel('diagnostics');}
   catch(e){message(e.message);}
 }

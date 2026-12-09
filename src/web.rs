@@ -98,9 +98,11 @@ async fn action(State(app): State<Shared>, RoutePath((id, action)): RoutePath<(S
     Json(e.snapshot()).into_response()
 }
 
+fn config_port(host: &str) -> u16 { host.rsplit(':').next().and_then(|p| p.parse().ok()).expect("bound port") }
+
 fn settings_view(app: &App, state: &SettingsState) -> Settings {
     Settings { revision: state.revision, port: state.config.port, config_path: app.config_path.clone(),
-        log_path: app.config_path.with_file_name("monitor.log"), active_port: app.host.rsplit(':').next().and_then(|p| p.parse().ok()).unwrap_or(state.config.port), process: state.config.process.clone(),
+        log_path: app.config_path.with_file_name("monitor.log"), active_port: config_port(&app.host), process: state.config.process.clone(),
         can_quit: app.shutdown.is_some() }
 }
 
@@ -172,12 +174,26 @@ async fn quit(State(app): State<Shared>) -> Response {
     } else { (StatusCode::CONFLICT, "Stop the Windows service through Services.").into_response() }
 }
 
-pub async fn run(config_path: &Path, shutdown: impl Future<Output = ()>, ready: impl FnOnce(&str) -> Result<()>, stopping: impl FnOnce() -> Result<()>, interactive: bool) -> Result<()> {
-    let config = if interactive { Config::load_or_create(config_path)? } else { Config::load(config_path)? };
+pub async fn run(config_path: &Path, shutdown: impl Future<Output = ()>, ready: impl FnOnce(&str, u16) -> Result<()>, stopping: impl FnOnce() -> Result<()>, interactive: bool) -> Result<()> {
+    let (mut config, first) = match std::fs::metadata(config_path) {
+        Ok(_) => (Config::load(config_path)?, false),
+        Err(e) if interactive && e.kind() == std::io::ErrorKind::NotFound => (Config::initial()?, true),
+        Err(e) => return Err(e).context("read configuration"),
+    };
     let logs = config_path.parent().context("configuration directory")?.join("logs");
     std::fs::create_dir_all(&logs).context("create logs directory")?;
+    let listener = match tokio::net::TcpListener::bind(("127.0.0.1", config.port)).await {
+        Ok(listener) => listener,
+        Err(e) if first && e.kind() == std::io::ErrorKind::AddrInUse =>
+            tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.context("find available local port")?,
+        Err(e) => return Err(e).with_context(|| format!("Dashboard port {} is unavailable", config.port)),
+    };
+    if first {
+        config.port = listener.local_addr()?.port();
+        config.save(config_path)?;
+        tracing::info!("created initial configuration");
+    }
     let host = format!("127.0.0.1:{}", config.port);
-    let listener = tokio::net::TcpListener::bind(&host).await.context("bind loopback listener")?;
     let (quit_tx, mut quit_rx) = tokio::sync::watch::channel(false);
     let url = format!("http://{host}/#{}", config.token);
     let entries = config.process.iter().cloned().map(|p| Entry::new(p, &logs)).collect();
@@ -202,7 +218,7 @@ pub async fn run(config_path: &Path, shutdown: impl Future<Output = ()>, ready: 
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app.clone());
     tracing::info!(host = %app.host, "dashboard ready");
-    ready(&url)?;
+    ready(&url, config_port(&app.host))?;
     let mut interval = tokio::time::interval(Duration::from_millis(500));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let server = async { axum::serve(listener, router).await };

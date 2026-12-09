@@ -39,22 +39,16 @@ pub fn acquire(path: &Path) -> Result<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
     let dir = path.parent().context("missing configuration directory")?;
     std::fs::create_dir_all(dir).context("create configuration directory")?;
-    std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
-        .share_mode(0).open(dir.join("monitor.lock"))
-        .context("configuration is already in use or the directory is not writable")
+    let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .share_mode(1).open(dir.join("monitor.lock"))
+        .context("configuration is already in use or the directory is not writable")?;
+    file.set_len(0)?;
+    Ok(file)
 }
 
 impl Config {
-    pub fn load_or_create(path: &Path) -> Result<Self> {
-        match std::fs::metadata(path) {
-            Ok(_) => Self::load(path),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let config = Self { port: 8787, token: random_token()?, process: vec![] };
-                config.save(path)?;
-                Ok(config)
-            }
-            Err(e) => Err(e).context("read configuration metadata"),
-        }
+    pub fn initial() -> Result<Self> {
+        Ok(Self { port: 8787, token: random_token()?, process: vec![] })
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -103,6 +97,24 @@ impl Config {
         }
         Ok(())
     }
+}
+
+pub fn existing_port(path: &Path) -> Result<u16> {
+    use std::{io::Read, os::windows::fs::OpenOptionsExt};
+    let dir = path.parent().context("missing configuration directory")?;
+    let mut file = std::fs::OpenOptions::new().read(true).share_mode(3).open(dir.join("monitor.lock"))?;
+    let mut port = String::new();
+    file.by_ref().take(6).read_to_string(&mut port)?;
+    port.trim().parse::<u16>().ok().filter(|p| *p != 0).context("Monitor is starting or shutting down. Try opening it again.")
+}
+
+pub fn record_port(lock: &mut std::fs::File, port: u16) -> Result<()> {
+    use std::io::{Write, Seek, SeekFrom};
+    lock.set_len(0)?;
+    lock.seek(SeekFrom::Start(0))?;
+    write!(lock, "{port}")?;
+    lock.flush()?;
+    Ok(())
 }
 
 #[cfg(test)]
