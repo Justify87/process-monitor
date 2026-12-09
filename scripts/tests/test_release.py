@@ -125,9 +125,9 @@ class ReleaseTests(unittest.TestCase):
         self.expected = pm.identity(version, SHA, "1234", preview)
         (self.root / "Cargo.toml").write_text(f'[package]\nname = "process-monitor"\nversion = "{version}"\n')
         (self.root / "Cargo.lock").write_text(f'[[package]]\nname = "process-monitor"\nversion = "{version}"\n')
-        self.name = f"process-monitor-{version}-windows-x64.zip"
+        self.name = f"process-monitor-{version}-windows-x64.exe"
         self.zip = self.dist / self.name
-        self.zip.write_bytes(b"tested zip")
+        self.zip.write_bytes(b"tested exe")
         self.checksum()
         (self.dist / "build-info.json").write_text(json.dumps({
             "sha": SHA, "arch": "X64", "os": "Windows", "rustc": "rustc 1.99.0 (test)"}))
@@ -227,7 +227,7 @@ class ReleaseTests(unittest.TestCase):
         self.checksum()
         with self.assertRaisesRegex(pm.ReleaseError, "different artifact bytes"):
             self.publish()
-        self.zip.write_bytes(b"tested zip")
+        self.zip.write_bytes(b"tested exe")
         self.checksum()
         self.publish()
         self.assertFalse(self.api.releases[1]["draft"])

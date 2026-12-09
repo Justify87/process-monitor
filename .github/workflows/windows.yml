@@ -40,17 +40,17 @@ jobs:
       - name: Release build
         run: cargo +stable build --release --locked
       - name: HTTP and crash cleanup smoke
-        shell: pwsh
-        run: ./scripts/Smoke-Test.ps1 -Executable ./target/release/process-monitor.exe
+        shell: cmd
+        run: python scripts/smoke_test.py target/release/process-monitor.exe
       - name: Native Windows service smoke
-        shell: pwsh
-        run: ./scripts/Smoke-Test.ps1 -Executable ./target/release/process-monitor.exe -ServiceMode
+        shell: cmd
+        run: python scripts/smoke_test.py target/release/process-monitor.exe --service
       - name: Package and verify release assets
         id: package
-        shell: pwsh
+        shell: cmd
         env:
           EXPECTED_VERSION: ${{ inputs.expected_version }}
-        run: ./scripts/Package-Release.ps1 -ExpectedVersion $env:EXPECTED_VERSION
+        run: python scripts/package_release.py
       - name: Upload verified package
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:

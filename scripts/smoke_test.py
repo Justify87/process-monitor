@@ -1,0 +1,178 @@
+"""Real Windows smoke tests for the standalone executable; no PowerShell."""
+import argparse
+import ctypes
+from ctypes import wintypes
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+kernel.OpenProcess.restype = wintypes.HANDLE
+kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+kernel.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+
+def check(condition, message):
+    if not condition: raise AssertionError(message)
+
+def wait(fn, timeout=30):
+    deadline = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < deadline:
+        try:
+            result = fn()
+            if result: return result
+        except (OSError, urllib.error.URLError, KeyError) as e:
+            last = e
+        time.sleep(.15)
+    raise AssertionError(f"Timed out: {last}")
+
+def alive(pid):
+    h = kernel.OpenProcess(0x100000, False, pid)
+    if not h:
+        if ctypes.get_last_error() == 87: return False
+        raise ctypes.WinError(ctypes.get_last_error())
+    try: return kernel.WaitForSingleObject(h, 0) == 258
+    finally: kernel.CloseHandle(h)
+
+def kill(pid):
+    h = kernel.OpenProcess(1, False, pid)
+    if not h: raise ctypes.WinError(ctypes.get_last_error())
+    try: check(kernel.TerminateProcess(h, 1), "terminate failed")
+    finally: kernel.CloseHandle(h)
+
+def port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+def command(*args):
+    return subprocess.check_output(args, stderr=subprocess.STDOUT, text=True, timeout=40)
+
+def service_state():
+    result = command("sc.exe", "query", "ProcessMonitor")
+    match = re.search(r"STATE\s*:\s*(\d+)", result)
+    return int(match.group(1)) if match else None
+
+def smoke(exe, service):
+    with tempfile.TemporaryDirectory(prefix="pm-smoke-") as directory:
+        root = Path(directory)
+        config = root / "config.toml"
+        p, listener_port = port(), port()
+        while listener_port == p: listener_port = port()
+        token = secrets.token_hex(32)
+        system = Path(os.environ["SystemRoot"]) / "System32"
+        script = root / "listener.py"
+        script.write_text("import socket,time,sys\ns=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1);s.bind(('127.0.0.1',int(sys.argv[1])));s.listen();time.sleep(180)\n")
+        def app(id, program, cwd, args, retry):
+            return dict(id=id, name=id, program=str(program), cwd=str(cwd), args=args, autostart=True, autorestart=retry)
+        entries = [app("ping", system/"PING.EXE", system, ["-n","120","127.0.0.1"], True),
+                   app("listener", sys.executable, root, [str(script), str(listener_port)], False)]
+        rows = [f"port={p}", f'token="{token}"']
+        for entry in entries:
+            rows.append("[[process]]")
+            for k,v in entry.items(): rows.append(f"{k}={json.dumps(v,ensure_ascii=False)}")
+        config.write_text("\n".join(rows)+"\n", encoding="utf-8")
+        base=f"http://127.0.0.1:{p}"
+        def api(path, method="GET", body=None, auth=True, origin=None):
+            headers={"Authorization":"Bearer "+token} if auth else {}
+            if origin: headers["Origin"]=origin
+            if body is not None: headers["Content-Type"]="application/json"
+            req=urllib.request.Request(base+path,data=None if body is None else json.dumps(body).encode(),headers=headers,method=method)
+            with urllib.request.urlopen(req,timeout=4) as response:
+                return json.load(response)
+        def denied(path, method, status, **kw):
+            try: api(path,method,**kw)
+            except urllib.error.HTTPError as e: check(e.code==status,f"Expected HTTP {status}, got {e.code}"); return
+            raise AssertionError("Unexpected successful request")
+        def find(id): return next((e for e in api("/api/processes") if e["id"]==id),{})
+        def running(id, previous=None):
+            def ready():
+                e=find(id)
+                return e if e.get("phase")=="running" and e.get("root_pid") and e["root_pid"]!=previous else None
+            return wait(ready)
+        def listener_ready():
+            with socket.create_connection(("127.0.0.1",listener_port),timeout=.5): return True
+        def act(action,id="ping"): return api(f"/api/processes/{id}/{action}","POST")
+        proc=None
+        installed=False
+        try:
+            if service:
+                command("icacls",str(root),"/grant","*S-1-5-19:(OI)(CI)M")
+                command("icacls",str(exe),"/grant","*S-1-5-19:RX")
+                command(str(exe),"install-service",str(config))
+                installed=True
+                command("sc.exe","start","ProcessMonitor")
+                wait(lambda: service_state()==4)
+            else:
+                proc=subprocess.Popen([str(exe),"run",str(config)])
+            first=running("ping"); listener=running("listener"); wait(listener_ready)
+            denied("/api/settings","GET",401,auth=False)
+            denied("/api/settings","GET",403,origin="http://example.org")
+            denied("/api/settings","PUT",401,auth=False,body={})
+            with urllib.request.urlopen(base+"/",timeout=3) as response: check(b"Process Monitor" in response.read(),"dashboard missing")
+            settings=api("/api/settings")
+            check("token" not in settings,"token leaked")
+            bad={k:settings[k] for k in ("revision","port","process")}
+            bad["process"]=json.loads(json.dumps(bad["process"]))
+            bad["process"][0]["name"]="changed while running"
+            denied("/api/settings","PUT",400,body=bad)
+            check(api("/api/settings")["revision"]==settings["revision"],"failed edit changed revision")
+            check(act("start")["root_pid"]==first["root_pid"],"duplicate start")
+            kill(first["root_pid"])
+            second=running("ping",first["root_pid"]); check(second["retries"]==1,"auto retry count")
+            act("restart")
+            third=running("ping",second["root_pid"]); check(not alive(second["root_pid"]),"old root survived restart")
+            act("stop"); wait(lambda:find("ping").get("phase")=="stopped")
+            time.sleep(6); check(find("ping")["phase"]=="stopped","stop triggered retry")
+            update={k:settings[k] for k in ("revision","port","process")}
+            update["process"]=json.loads(json.dumps(update["process"]))
+            update["process"][0]["name"]="Ping edited"
+            saved=api("/api/settings","PUT",update)
+            check(saved["revision"]==settings["revision"]+1,"revision not incremented")
+            check(find("listener")["root_pid"]==listener["root_pid"],"unchanged process replaced")
+            check(find("ping")["phase"]=="stopped","edit unexpectedly started process")
+            denied("/api/settings","PUT",400,body=update)
+            check("Ping edited" in config.read_text(encoding="utf-8"),"edit not persisted")
+            check("settings saved" in api("/api/diagnostics"),"diagnostic event missing")
+            act("start"); fourth=running("ping")
+            if service:
+                command("sc.exe","stop","ProcessMonitor"); wait(lambda:service_state()==1)
+                check(not alive(fourth["root_pid"]) and not alive(listener["root_pid"]),"child survived SCM stop")
+                command("sc.exe","start","ProcessMonitor"); wait(lambda:service_state()==4)
+                fourth=running("ping",fourth["root_pid"]); listener=running("listener",listener["root_pid"]); wait(listener_ready)
+                check(find("ping")["name"]=="Ping edited","saved settings not restored")
+                command(str(exe),"uninstall-service"); installed=False
+                check(not alive(fourth["root_pid"]) and not alive(listener["root_pid"]),"child survived uninstall")
+            else:
+                proc.kill(); proc.wait(timeout=10)
+                wait(lambda:not alive(fourth["root_pid"]) and not alive(listener["root_pid"]))
+                proc=subprocess.Popen([str(exe),"run",str(config)])
+                fourth=running("ping"); listener=running("listener"); wait(listener_ready)
+                check(find("ping")["name"]=="Ping edited","saved settings not restored")
+                try: api("/api/quit","POST")
+                except OSError: pass
+                check(proc.wait(timeout=15)==0,"UI exit failed")
+                check(not alive(fourth["root_pid"]) and not alive(listener["root_pid"]),"child survived UI exit")
+            print("Smoke passed:", "LocalService" if service else "foreground")
+        finally:
+            if installed:
+                subprocess.run([str(exe),"uninstall-service"],timeout=40,check=False)
+            if proc and proc.poll() is None: proc.kill(); proc.wait(timeout=10)
+            for log in root.glob("*.log"):
+                print(log.name, log.read_text(encoding="utf-8",errors="replace")[-2000:])
+
+if __name__=="__main__":
+    parser=argparse.ArgumentParser()
+    parser.add_argument("executable",type=Path); parser.add_argument("--service",action="store_true")
+    args=parser.parse_args(); smoke(args.executable.resolve(),args.service)
