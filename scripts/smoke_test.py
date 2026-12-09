@@ -123,7 +123,10 @@ def smoke(exe, service):
             with urllib.request.urlopen(base+"/",timeout=3) as response: check(b"Process Monitor" in response.read(),"dashboard missing")
             settings=api("/api/settings")
             check("token" not in settings,"token leaked")
-            bad={k:settings[k] for k in ("revision","port","process")}
+            denied("/api/processes/unknown/log","GET",404)
+            denied("/api/processes/ping/log","GET",401,auth=False)
+            check(isinstance(api("/api/processes/ping/log"),str),"process log not readable")
+            bad={k:settings[k] for k in ("revision","port","debug","process")}
             bad["process"]=json.loads(json.dumps(bad["process"]))
             bad["process"][0]["name"]="changed while running"
             denied("/api/settings","PUT",400,body=bad)

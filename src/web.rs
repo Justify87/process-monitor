@@ -33,6 +33,7 @@ struct Settings {
     config_path: PathBuf,
     log_path: PathBuf,
     active_port: u16,
+    debug: bool,
     process: Vec<ProcessConfig>,
     can_quit: bool,
 }
@@ -41,6 +42,8 @@ struct Settings {
 struct SettingsUpdate {
     revision: u64,
     port: u16,
+    #[serde(default)]
+    debug: bool,
     process: Vec<ProcessConfig>,
 }
 type Shared = Arc<App>;
@@ -103,7 +106,7 @@ fn config_port(host: &str) -> u16 { host.rsplit(':').next().and_then(|p| p.parse
 
 fn settings_view(app: &App, state: &SettingsState) -> Settings {
     Settings { revision: state.revision, port: state.config.port, config_path: app.config_path.clone(),
-        log_path: app.config_path.with_file_name("monitor.log"), active_port: config_port(&app.host), process: state.config.process.clone(),
+        log_path: app.config_path.with_file_name("monitor.log"), active_port: config_port(&app.host), debug: state.config.debug, process: state.config.process.clone(),
         can_quit: app.shutdown.is_some() }
 }
 
@@ -115,7 +118,7 @@ async fn get_settings(State(app): State<Shared>) -> Response {
 
 fn apply_settings(state: &mut SettingsState, update: SettingsUpdate, path: &Path, logs: &Path) -> Result<()> {
     anyhow::ensure!(update.revision == state.revision, "Settings changed in another tab. Reload and try again.");
-    let candidate = Config { port: update.port, token: state.config.token.clone(), process: update.process };
+    let candidate = Config { port: update.port, token: state.config.token.clone(), debug: update.debug, process: update.process };
     candidate.validate()?;
     for p in &candidate.process {
         if !state.config.process.iter().any(|old| old == p) {
@@ -156,10 +159,10 @@ async fn save_settings(State(app): State<Shared>, Json(update): Json<SettingsUpd
     Json(settings_view(&app, state)).into_response()
 }
 
-async fn diagnostic_log(State(app): State<Shared>) -> Response {
+fn tail_log(path: &Path) -> Response {
     use std::io::{Read, Seek, SeekFrom};
     let read = || -> Result<String> {
-        let mut file = std::fs::File::open(app.config_path.with_file_name("monitor.log"))?;
+        let mut file = std::fs::File::open(path)?;
         let size = file.metadata()?.len();
         file.seek(SeekFrom::Start(size.saturating_sub(32768)))?;
         let mut bytes = Vec::new();
@@ -168,8 +171,24 @@ async fn diagnostic_log(State(app): State<Shared>) -> Response {
     };
     match read() {
         Ok(log) => Json(log).into_response(),
-        Err(_) => (StatusCode::NOT_FOUND, "Diagnostic log is unavailable").into_response(),
+        Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            Json("No log entries yet.").into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Diagnostic log is unavailable").into_response(),
     }
+}
+
+async fn diagnostic_log(State(app): State<Shared>) -> Response {
+    tail_log(&app.config_path.with_file_name("monitor.log"))
+}
+
+async fn process_log(State(app): State<Shared>, RoutePath(id): RoutePath<String>) -> Response {
+    {
+        let Ok(guard) = app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
+        let Some(state) = guard.as_ref() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
+        // A log path is derived only from a validated, configured identifier.
+        if !state.entries.iter().any(|e| e.id() == id) { return StatusCode::NOT_FOUND.into_response(); }
+    }
+    tail_log(&app.logs.join(format!("process-{id}.log")))
 }
 
 async fn quit(State(app): State<Shared>) -> Response {
@@ -221,6 +240,7 @@ pub async fn run(config_path: &Path, shutdown: impl Future<Output = ()>, ready: 
         .route("/api/processes", get(list))
         .route("/api/settings", get(get_settings).put(save_settings))
         .route("/api/diagnostics", get(diagnostic_log))
+        .route("/api/processes/{id}/log", get(process_log))
         .route("/api/quit", post(quit))
         .route("/api/processes/{id}/{action}", post(action))
         .layer(middleware::from_fn_with_state(app.clone(), guard))

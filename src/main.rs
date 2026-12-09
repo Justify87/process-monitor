@@ -66,7 +66,15 @@ fn run(interactive: bool) -> anyhow::Result<()> {
             }, |url| {
                 config::record_url(&mut lock, url)?;
                 println!("Process Monitor is ready.");
-                if interactive { open_interactive(url)?; desktop::hide_private_console(); }
+                if interactive {
+                    match open_interactive(url) {
+                        Ok(()) => desktop::hide_private_console(),
+                        Err(e) => {
+                            tracing::warn!(error = %e, "automatic browser launch failed");
+                            desktop::show_error(&format!("The monitor is ready, but Windows could not open your browser.\n\nOpen this address manually after closing this dialog:\n{url}"));
+                        }
+                    }
+                }
                 Ok(())
             }, || Ok(()), true))?;
             Ok(())

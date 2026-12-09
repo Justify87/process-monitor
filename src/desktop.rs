@@ -36,6 +36,7 @@ pub fn diagnostics(path: &Path) -> Result<()> {
     let level = match std::env::var("PM_LOG").as_deref() {
         Ok("debug") => tracing::Level::DEBUG,
         Ok("trace") => tracing::Level::TRACE,
+        _ if crate::config::Config::load(path).is_ok_and(|config| config.debug) => tracing::Level::DEBUG,
         _ => tracing::Level::INFO,
     };
     tracing_subscriber::fmt().with_ansi(false).with_target(false)

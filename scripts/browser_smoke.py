@@ -63,14 +63,18 @@ with tempfile.TemporaryDirectory(prefix="pm-desktop-") as directory:
             expect(page.locator("#running")).to_have_text("1",timeout=10000)
             page.get_by_role("button",name="Stop",exact=True).click()
             expect(page.locator("#running")).to_have_text("0",timeout=10000)
-            page.get_by_role("button",name="Diagnostics",exact=True).click()
+            page.get_by_role("button",name="Logs",exact=True).click()
+            expect(page.locator("#log-title")).to_contain_text("Ping from UI")
+            page.get_by_role("button",name="Monitor log",exact=True).click()
             expect(page.locator("#diagnostic-log")).to_contain_text("settings saved")
             page.get_by_role("button",name="Settings",exact=True).click()
             expect(page.locator('[data-key="name"]')).to_have_value("Ping from UI")
+            page.locator("#debug").check()
             page.get_by_role("button",name="Remove application").click()
             page.get_by_role("button",name="Save settings").click()
             expect(page.locator("#total")).to_have_text("0",timeout=10000)
-            assert tomllib.loads(path.read_text(encoding="utf-8")).get("process",[])==[]
+            persisted=tomllib.loads(path.read_text(encoding="utf-8"))
+            assert persisted.get("process",[])==[] and persisted["debug"] is True
             assert not errors, errors
             # Don't record the secret URL in screenshots or console output.
             page.screenshot(path="desktop-smoke.png",full_page=True)

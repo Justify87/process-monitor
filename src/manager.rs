@@ -65,6 +65,7 @@ impl Entry {
             self.retries += 1;
             self.pending = Some(now + RETRY_DELAY);
             self.phase = Phase::RestartWait;
+            tracing::debug!(process = %self.config.id, retry = self.retries, "automatic restart scheduled");
         } else {
             self.desired = false;
         }
@@ -141,6 +142,7 @@ impl Entry {
         }
     }
     pub fn action(&mut self, action: &str) -> Result<(), String> {
+        tracing::debug!(process = %self.config.id, action, "process action");
         match action {
             "start" => {
                 self.observe();
@@ -164,6 +166,7 @@ impl Entry {
                 if let Some(job) = &self.job {
                     if !self.stopping {
                         if let Err(e) = job.stop() {
+                            tracing::warn!(process = %self.config.id, error = %e, "stop failed");
                             self.error = Some(format!("stop failed: {e}"));
                             self.desired = false;
                             return Err(self.error.clone().unwrap_or_default());

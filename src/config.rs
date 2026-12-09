@@ -8,6 +8,8 @@ pub struct Config {
     pub port: u16,
     pub token: String,
     #[serde(default)]
+    pub debug: bool,
+    #[serde(default)]
     pub process: Vec<ProcessConfig>,
 }
 
@@ -48,7 +50,7 @@ pub fn acquire(path: &Path) -> Result<std::fs::File> {
 
 impl Config {
     pub fn initial() -> Result<Self> {
-        Ok(Self { port: 8787, token: random_token()?, process: vec![] })
+        Ok(Self { port: 8787, token: random_token()?, debug: false, process: vec![] })
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {

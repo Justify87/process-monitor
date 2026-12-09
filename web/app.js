@@ -4,6 +4,7 @@ let token = '';
 let revision = null;
 let panel = 'process';
 let dirty = false;
+let selectedLog = null;
 let generation = 0;
 let busy = false;
 let timer;
@@ -47,6 +48,8 @@ function render(items) {
   $('running').textContent = items.filter(p => p.phase === 'running').length;
   $('total').textContent = items.length;
   $('attention').textContent = items.filter(p => ['failed','unknown','restart_wait'].includes(p.phase)).length;
+  const focused=document.activeElement?.dataset;
+  const focusKey=focused?.controlKey;
   const rows = items.map(p => {
     const row = el('article', undefined, 'process');
     const info = el('div', undefined, 'info');
@@ -62,13 +65,18 @@ function render(items) {
       const b = el('button',label);
       b.disabled = busy || (action === 'start' && ['running','stopping','unknown'].includes(p.phase)) ||
         (action === 'stop' && ['stopped','exited'].includes(p.phase));
+      b.dataset.controlKey=p.id+':'+action;
       b.addEventListener('click', () => act(p.id, action));
       controls.append(b);
+    }
+    for (const [action,label,handler] of [['edit','Edit',()=>settings(false,p.id)],['logs','Logs',()=>diagnostics(p.id)]]) {
+      const b=el('button',label); b.dataset.controlKey=p.id+':'+action; b.addEventListener('click',handler); controls.append(b);
     }
     row.append(info,controls);
     return row;
   });
   $('processes').replaceChildren(...(rows.length ? rows : [el('p','No applications yet. Click Add application to get started.','muted')]));
+  if(focusKey)Array.from($('processes').querySelectorAll('[data-control-key]')).find(b=>b.dataset.controlKey===focusKey)?.focus({preventScroll:true});
 }
 async function refresh(g = generation) {
   if (!token || busy || g !== generation) return;
@@ -161,14 +169,14 @@ function addEditor(p={id:crypto.randomUUID(),name:'',program:'',cwd:'',args:[],a
 }
 async function loadSettings() {
   const s=await request('/api/settings'); revision=s.revision;
-  $('port').value=s.port; $('config-location').textContent='Configuration: '+s.config_path;
+  $('port').value=s.port; $('debug').checked=s.debug; $('config-location').textContent='Configuration: '+s.config_path;
   $('log-location').textContent=s.log_path; $('quit').hidden=!s.can_quit;
   $('edit-processes').replaceChildren(); for(const p of s.process) addEditor(p);
   $('port').title = 'Current listening port: '+s.active_port; dirty=false;
 }
-async function settings(add=false) {
+async function settings(add=false,id=null) {
   if(panel==='settings'){if(add){addEditor().focus();dirty=true;}return;}
-  try{await loadSettings(); showPanel('settings'); if(add){addEditor().focus();dirty=true;}}catch(e){message(e.message);}
+  try{await loadSettings(); showPanel('settings'); if(add){addEditor().focus();dirty=true;}else if(id){Array.from($('edit-processes').children).find(x=>x.dataset.id===id)?.querySelector('input')?.focus();}}catch(e){message(e.message);}
 }
 $('show-processes').onclick=()=>showPanel('process');
 $('show-settings').onclick=()=>settings();
@@ -186,17 +194,25 @@ $('settings-form').onsubmit=async e=>{
   });
   const button=e.submitter; if(button)button.disabled=true;
   try{
-    const s=await request('/api/settings','PUT',{revision,port:Number($('port').value),process});
+    const s=await request('/api/settings','PUT',{revision,port:Number($('port').value),debug:$('debug').checked,process});
     revision=s.revision;dirty=false;message('Settings saved. Port and autostart changes apply on the next monitor start.');showPanel('process');await refresh();
   }catch(e){message(e.message);}finally{if(button)button.disabled=false;}
 };
-async function diagnostics(){
+async function diagnostics(id=null){
   if(panel==='settings' && dirty && !confirm('Discard unsaved settings?'))return;
-  dirty=false;
-  try{const s=await request('/api/settings');$('log-location').textContent=s.log_path;$('diagnostic-log').textContent=await request('/api/diagnostics');showPanel('diagnostics');}
-  catch(e){message(e.message);}
+  try {
+    const s=await request('/api/settings');
+    const entry=id?s.process.find(p=>p.id===id):null;
+    if(id&&!entry)throw new Error('Application no longer exists.');
+    const log=await request(id?'/api/processes/'+encodeURIComponent(id)+'/log':'/api/diagnostics');
+    selectedLog=id; dirty=false;
+    $('log-title').textContent=entry?entry.name+' — application log':'Diagnostics';
+    $('log-location').textContent=entry?s.log_path.replace(/monitor\.log$/,'logs\\process-'+id+'.log'):s.log_path;
+    $('diagnostic-log').textContent=log;
+    showPanel('diagnostics');
+  }catch(e){message(e.message);}
 }
-$('show-diagnostics').onclick=diagnostics;$('refresh-log').onclick=diagnostics;
+$('show-diagnostics').onclick=()=>diagnostics();$('monitor-log').onclick=()=>diagnostics();$('refresh-log').onclick=()=>diagnostics(selectedLog);
 $('quit').onclick=async()=>{if(!confirm('Exit Process Monitor and stop all managed applications?'))return;
   try{await request('/api/quit','POST');lock();message('Monitor stopped. Open the EXE to start it again.');}catch(e){message(e.message);}
 };
