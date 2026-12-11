@@ -12,7 +12,7 @@ import urllib.request
 import urllib.parse
 from playwright.sync_api import sync_playwright, expect
 from smoke_test import wait, desktop_root, protected_object
-from m09_native_surfaces import choose_picker, service_consent
+from native_surfaces import choose_picker, service_consent
 
 exe=Path(sys.argv[1]).resolve()
 def main():

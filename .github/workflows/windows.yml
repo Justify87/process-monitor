@@ -68,7 +68,7 @@ jobs:
       - name: Native desktop preconditions
         env:
           WINAPP_CLI_TELEMETRY_OPTOUT: '1'
-        run: python scripts/m09_desktop_probe.py
+        run: python scripts/native_desktop.py
       - name: No-argument startup and real browser UI
         env:
           WINAPP_CLI_TELEMETRY_OPTOUT: '1'
@@ -92,13 +92,13 @@ jobs:
       - name: Native shell and tray product validation
         env:
           WINAPP_CLI_TELEMETRY_OPTOUT: '1'
-        run: python scripts/m09_native_surfaces.py target/release/process-monitor.exe
+        run: python scripts/native_surfaces.py target/release/process-monitor.exe
       - name: Native desktop evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: native-desktop-probe
-          path: native-desktop-probe/
+          name: native-desktop-evidence
+          path: native-desktop-evidence/
           if-no-files-found: warn
       - name: Package and verify release assets
         id: package

@@ -8,5 +8,5 @@
 
 __pycache__/
 
-/desktop-smoke.png
-/desktop-settings.png
+/desktop-*.png
+/native-desktop-evidence/

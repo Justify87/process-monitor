@@ -13,7 +13,7 @@ U = C.WinDLL("user32", use_last_error=True)
 K = C.WinDLL("kernel32", use_last_error=True)
 A = C.WinDLL("advapi32", use_last_error=True)
 S = C.WinDLL("shlwapi", use_last_error=True)
-EVIDENCE = Path("native-desktop-probe")
+EVIDENCE = Path("native-desktop-evidence")
 
 
 def bind(dll, name, result, *args):

@@ -14,7 +14,7 @@ import urllib.request
 import tomllib
 
 from smoke_test import desktop_root
-from m09_desktop_probe import (U, K, EVIDENCE, bind, require, window_identity,
+from native_desktop import (U, K, EVIDENCE, bind, require, window_identity,
                                find_window, visible, cli, browser_executable,
                                close_handle, session_id)
 
