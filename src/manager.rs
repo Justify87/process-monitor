@@ -22,6 +22,7 @@ pub struct Snapshot {
     error: Option<String>,
     autorestart: bool,
     retries: u8,
+    editable: bool,
 }
 
 pub struct Entry {
@@ -39,16 +40,18 @@ pub struct Entry {
     observation_error: Option<String>,
     active: Option<u32>,
     pid: Option<u32>,
+    service: bool,
 }
 
 impl Entry {
     pub fn new(config: ProcessConfig, logs: &std::path::Path) -> Self {
         let log = logs.join(format!("process-{}.log", config.id));
         let desired = config.autostart;
-        let mut e = Self { config, log, job:None, phase:Phase::Stopped, started:None, pending:None, desired, stopping:false, retries:0, exit:None, error:None, observation_error:None, active:Some(0), pid:None };
+        let mut e = Self { config, log, job:None, phase:Phase::Stopped, started:None, pending:None, desired, stopping:false, retries:0, exit:None, error:None, observation_error:None, active:Some(0), pid:None, service:false };
         if desired { e.pending = Some(Instant::now()); e.phase = Phase::RestartWait; }
         e
     }
+    pub fn for_service(mut self, service: bool) -> Self { self.service = service; self }
     pub fn id(&self) -> &str { &self.config.id }
     pub fn config(&self) -> &ProcessConfig { &self.config }
     pub fn editable(&self) -> bool { self.job.is_none() && self.pending.is_none() }
@@ -76,7 +79,9 @@ impl Entry {
         self.stopping = false;
         self.error = None;
         self.observation_error = None;
-        match Job::launch(&self.config, &self.log) {
+        let result = if self.service { crate::service_security::workload(&self.config) } else { Ok(Vec::new()) }
+            .and_then(|_guards| Job::launch(&self.config, &self.log));
+        match result {
             Ok(job) => {
                 self.pid = Some(job.pid);
                 self.active = None;
@@ -190,7 +195,7 @@ impl Entry {
             root_pid:self.pid, active_processes:self.active,
             uptime_seconds:self.started.map(|s| s.elapsed().as_secs()),
             last_exit:self.exit, error:self.observation_error.clone().or_else(|| self.error.clone()), autorestart:self.config.autorestart,
-            retries:self.retries,
+            retries:self.retries, editable:self.editable(),
         }
     }
 }

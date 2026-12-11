@@ -1,0 +1,572 @@
+"""Native Windows product validation. Playwright owns the browser side of pickers."""
+import ctypes as C
+from ctypes import wintypes as W
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+import tomllib
+
+from smoke_test import desktop_root
+from native_desktop import (U, K, EVIDENCE, bind, require, window_identity,
+                               find_window, visible, cli, browser_executable,
+                               close_handle, session_id)
+
+ENUMPROC = C.WINFUNCTYPE(W.BOOL, W.HWND, W.LPARAM)
+enum_windows = bind(U, "EnumWindows", W.BOOL, ENUMPROC, W.LPARAM)
+get_class = bind(U, "GetClassNameW", C.c_int, W.HWND, W.LPWSTR, C.c_int)
+get_title = bind(U, "GetWindowTextW", C.c_int, W.HWND, W.LPWSTR, C.c_int)
+post = bind(U, "PostMessageW", W.BOOL, W.HWND, W.UINT, W.WPARAM, W.LPARAM)
+open_process = bind(K, "OpenProcess", W.HANDLE, W.DWORD, W.BOOL, W.DWORD)
+process_image = bind(K, "QueryFullProcessImageNameW", W.BOOL, W.HANDLE, W.DWORD,
+                     W.LPWSTR, C.POINTER(W.DWORD))
+
+
+def windows(pid=None):
+    result = []
+    @ENUMPROC
+    def callback(hwnd, _):
+        if visible(hwnd):
+            identity = window_identity(hwnd)
+            if identity and (pid is None or identity["pid"] == pid):
+                cls, title = C.create_unicode_buffer(256), C.create_unicode_buffer(512)
+                get_class(hwnd, cls, len(cls))
+                get_title(hwnd, title, len(title))
+                result.append({**identity, "class": cls.value, "title": title.value})
+        return True
+    require(enum_windows(callback, 0), "EnumWindows failed")
+    return result
+
+
+def until(function, description, seconds=20):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        value = function()
+        if value is not None and value is not False:
+            return value
+        time.sleep(0.25)
+    raise RuntimeError(description)
+
+
+def capture(label, hwnd):
+    image = EVIDENCE / (label + ".png")
+    cli(label + "-capture", "ui", "screenshot", "-w", str(hwnd),
+        "--output", str(image), "--json")
+    require(image.is_file() and image.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"),
+            "invalid native capture")
+
+
+def search_icon(hwnd, name, label):
+    executable = shutil.which("winapp")
+    p = subprocess.run([executable, "ui", "search", name, "-w", str(hwnd),
+                        "--type", "Button", "--json"], capture_output=True,
+                       encoding="utf-8", errors="replace", timeout=20)
+    (EVIDENCE / (label + ".txt")).write_text(p.stdout + "\n" + p.stderr, encoding="utf-8")
+    result = json.loads(p.stdout)
+    count = result.get("matchCount")
+    if p.returncode == 1 and count == 0:
+        return None
+    require(p.returncode == 0 and count == 1, "tray icon query failed or was ambiguous")
+    match = result["matches"][0]
+    return None if match.get("isOffscreen") else match
+
+
+def current_tray(label, still_running):
+    name = "Process Monitor"
+
+    def ready_taskbar():
+        require(still_running(), "actual desktop owner exited")
+        hwnd = find_window("Shell_TrayWnd", None)
+        if not hwnd or not visible(hwnd):
+            return None
+        if search_icon(hwnd, name, label + "-direct"):
+            return hwnd, None
+        toggle = search_icon(hwnd, "Show Hidden Icons", label + "-overflow-button")
+        return (hwnd, toggle) if toggle else None
+
+    taskbar, toggle = until(ready_taskbar, "replacement taskbar controls unavailable")
+    if toggle is None:
+        return taskbar
+    shell_pid = window_identity(taskbar)["pid"]
+
+    def overflow():
+        require(still_running(), "actual desktop owner exited")
+        for item in windows(shell_pid):
+            if "overflow" in item["class"].lower():
+                if search_icon(item["hwnd"], name, label + "-overflow-search"):
+                    return item["hwnd"]
+        return None
+
+    # An open overflow can survive the preceding owner. Its Win32 window
+    # visibility is not the toggle state. Reuse an actual visible icon, or
+    # open the closed surface once; never force an unrelated close/reopen.
+    if toggle["name"].endswith("Hide"):
+        return until(overflow, "actual product tray icon missing from open overflow")
+    cli(label + "-overflow-open", "ui", "click", toggle["selector"],
+        "-w", str(taskbar), "--json")
+    return until(lambda: overflow() or
+                 (taskbar if search_icon(taskbar, name, label + "-taskbar-search") else None),
+                 "actual product tray icon not found")
+
+
+def restart_explorer():
+    # A real shell restart is destructive to a desktop session. Only the
+    # disposable standard GitHub-hosted CI VM is authorized for this test.
+    require(os.environ.get("GITHUB_ACTIONS") == "true" and
+            os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted",
+            "Explorer restart is restricted to the disposable hosted CI runner")
+    taskbar = find_window("Shell_TrayWnd", None)
+    identity = window_identity(taskbar)
+    pid = identity["pid"]
+    require(identity["session"] == session_id(os.getpid()) and image_name(pid) == "explorer.exe",
+            "taskbar does not belong to current interactive Explorer")
+    handle = open_process(0x100001, False, pid)  # SYNCHRONIZE | PROCESS_TERMINATE
+    require(handle, "open current Explorer")
+    wait = bind(K, "WaitForSingleObject", W.DWORD, W.HANDLE, W.DWORD)
+    terminate = bind(K, "TerminateProcess", W.BOOL, W.HANDLE, W.UINT)
+    try:
+        require(window_identity(taskbar) == identity, "Explorer identity changed before restart")
+        require(terminate(handle, 0), "terminate current Explorer")
+        require(wait(handle, 10000) == 0, "old Explorer did not terminate")
+    finally:
+        close_handle(handle)
+    def replacement():
+        hwnd = find_window("Shell_TrayWnd", None)
+        if not hwnd or not visible(hwnd):
+            return None
+        new = window_identity(hwnd)
+        if new["pid"] != pid and new["session"] == identity["session"] and image_name(new["pid"]) == "explorer.exe":
+            return new
+        return None
+    # Explorer usually restarts itself. If no replacement appears, launch
+    # the inbox Explorer once in this same interactive session.
+    try:
+        new = until(replacement, "Explorer did not automatically restart", 8)
+    except RuntimeError:
+        subprocess.Popen([str(Path(os.environ["WINDIR"]) / "explorer.exe")])
+        new = until(replacement, "replacement Explorer taskbar unavailable", 20)
+    (EVIDENCE/"explorer-restart.json").write_text(json.dumps({"before":identity,"after":new},indent=2),encoding="utf-8")
+    print("Real Explorer restart verified with different shell PID", flush=True)
+
+
+def tray_action(process_pid, still_running, label, action):
+    name = "Process Monitor"
+    target = current_tray(label, still_running)
+    capture(label+"-surface", target)
+    cli(label + "-open", "ui", "click", name, "-w", str(target),
+        "--type", "Button", "--right", "--json")
+    def menu_window():
+        found = [w for w in windows(process_pid) if w["class"] == "#32768"]
+        require(len(found) <= 1, "ambiguous product tray menu")
+        return found[0]["hwnd"] if found else None
+    hwnd = until(menu_window, "actual product tray context menu missing")
+    raw = cli(label + "-inspect", "ui", "inspect", "-w", str(hwnd), "--json")
+    for item in ("Open dashboard", "Settings", "Diagnostics", "Exit Process Monitor"):
+        require(item in raw, "missing product tray action: " + item)
+    capture(label, hwnd)
+    cli(label + "-action", "ui", "invoke", action, "-w", str(hwnd), "--json")
+    until(lambda: not visible(hwnd), "native tray menu did not dismiss")
+
+
+def product_tray_exit(process_pid, browser_window, close_control, still_running, wait_exit, observe_browser):
+    name = "Process Monitor"
+    def menu(label, action):
+        tray_action(process_pid, still_running, label, action)
+    def confirm():
+        hwnd = find_window("#32770", "Process Monitor")
+        if hwnd and visible(hwnd) and window_identity(hwnd)["pid"] == process_pid:
+            return hwnd
+        return None
+    def close_browser(window, control):
+        require(window_identity(window["hwnd"]) == {k: window[k] for k in ("hwnd", "pid", "session")},
+                "browser window identity changed")
+        cli("product-browser-close-"+str(window["hwnd"]), "ui", "click", control,
+            "-w", str(window["hwnd"]), "--type", "Button", "--json")
+        until(lambda: not visible(window["hwnd"]), "actual browser window did not close")
+        require(still_running(), "closing browser stopped the desktop owner")
+    menu("product-tray-menu","Exit Process Monitor")
+    dialog = until(confirm, "actual exit confirmation not shown")
+    capture("product-tray-confirm", dialog)
+    cli("product-tray-cancel", "ui", "click", "No", "-w", str(dialog), "--type", "Button", "--json")
+    until(lambda: not visible(dialog), "native exit cancellation did not dismiss confirmation")
+    require(still_running(), "cancelled native exit stopped monitor")
+    close_browser(browser_window,close_control)
+    target=current_tray("product-tray-keyboard",still_running)
+    # UIA focuses the actual button; SendInput delivers genuine Enter.
+    cli("product-tray-keyboard-enter","ui","send-keys","enter","--target",name,
+        "-w",str(target),"--via","send-input","--json")
+    opened,control=observe_browser("")
+    close_browser(opened,control)
+    print("Actual native keyboard activation verified",flush=True)
+    restart_explorer()
+    require(still_running(), "Explorer restart stopped monitor")
+    # Prove the replacement shell can interact with the real re-registered
+    # icon, not merely that the new Explorer process exists.
+    for view,action in (("settings","Settings"),("diagnostics","Diagnostics")):
+        menu("product-tray-"+view,action)
+        opened,control=observe_browser(view)
+        close_browser(opened,control)
+        print("Re-registered native tray opened",view,flush=True)
+    menu("product-tray-menu-confirm","Exit Process Monitor")
+    dialog=until(confirm,"actual exit confirmation not shown")
+    cli("product-tray-accept","ui","click","Yes","-w",str(dialog),"--type","Button","--json")
+    require(wait_exit(),"actual product did not complete native exit")
+    print("Actual product tray menu, Explorer restart, keyboard and confirmed exit verified",flush=True)
+
+
+def recovery_case(exe):
+    root=desktop_root()
+    require(not root.exists(),"refusing to alter existing desktop data")
+    root.mkdir()
+    config=root/"config.toml"
+    original=b"# deliberately invalid synthetic configuration\nport = 'broken'\n"
+    config.write_bytes(original)
+    env={**os.environ,"PM_NO_BROWSER":"1"}
+    process=None
+    title="Process Monitor — configuration recovery"
+    def dialog(label,prompt=title):
+        def find():
+            require(process.poll() is None,"recovery process exited before native dialog")
+            hwnd=find_window("#32770",prompt)
+            if hwnd and visible(hwnd) and window_identity(hwnd)["pid"]==process.pid:
+                return hwnd
+            return None
+        hwnd=until(find,"native recovery dialog missing")
+        capture(label,hwnd)
+        return hwnd
+    def choose(label,hwnd,button):
+        cli(label,"ui","click",button,"-w",str(hwnd),"--type","Button","--json")
+        until(lambda:not visible(hwnd),"recovery dialog did not dismiss")
+    def launch():
+        return subprocess.Popen([str(exe),"--login"],env=env)
+    try:
+        process=launch()
+        choose("recovery-cancel",dialog("recovery-original"),"Cancel")
+        require(process.wait(timeout=15)==0 and config.read_bytes()==original and not list(root.glob("config.invalid-*.toml")),
+                "cancelled recovery changed configuration")
+        # A handle that denies DELETE prevents atomic replacement while still
+        # permitting read and backup. A failure must retain original and backup.
+        create_file=bind(K,"CreateFileW",W.HANDLE,W.LPCWSTR,W.DWORD,W.DWORD,C.c_void_p,W.DWORD,W.DWORD,W.HANDLE)
+        blocked=create_file(str(config),0x80000000,3,None,3,0x80,None)
+        require(blocked and blocked!=C.c_void_p(-1).value,"open config replacement blocker")
+        try:
+            process=launch()
+            choose("recovery-blocked-reset",dialog("recovery-blocked"),"Yes")
+            error=dialog("recovery-replacement-error","Process Monitor")
+            choose("recovery-error-dismiss",error,"OK")
+            require(process.wait(timeout=15)!=0,"blocked replacement falsely succeeded")
+            require(config.read_bytes()==original,"blocked replacement changed original")
+            backups=list(root.glob("config.invalid-*.toml"))
+            require(len(backups)==1 and backups[0].read_bytes()==original,"exact backup missing after failed replacement")
+        finally:
+            close_handle(blocked)
+        process=launch()
+        choose("recovery-confirm-reset",dialog("recovery-confirm"),"Yes")
+        def ready():
+            require(process.poll() is None,"reset monitor exited")
+            lock=root/"monitor.lock"
+            if not lock.is_file():return None
+            record=lock.read_text(encoding="utf-8").splitlines()
+            if len(record)!=3 or int(record[1])!=process.pid:return None
+            return record[0].split("#")[0].rstrip("/")
+        endpoint=until(ready,"recovered monitor endpoint unavailable")
+        current=tomllib.loads(config.read_text(encoding="utf-8"))
+        require(current["port"]==0 and len(current["token"])==64 and not current.get("process"),
+                "recovery did not create clean configuration")
+        backups=list(root.glob("config.invalid-*.toml"))
+        require(len(backups)==2 and all(b.read_bytes()==original for b in backups),"backup data changed")
+        # A concurrent accepted web shutdown must also unwind an already
+        # visible native confirmation; do not click Yes/No after requesting it.
+        tray_action(process.pid,lambda:process.poll() is None,"shutdown-modal","Exit Process Monitor")
+        modal=dialog("shutdown-modal-before","Process Monitor")
+        req=urllib.request.Request(endpoint+"/api/quit",method="POST",
+            headers={"Authorization":"Bearer "+current["token"]})
+        with urllib.request.urlopen(req,timeout=4) as response:
+            require(response.status==202,"recovered monitor rejected shutdown")
+        require(process.wait(timeout=15)==0,"recovered monitor shutdown blocked by native modal")
+        require(not visible(modal),"native confirmation survived owner exit")
+        print("Actual native recovery and concurrent HTTP shutdown during native confirmation passed",flush=True)
+    finally:
+        if process and process.poll() is None:
+            process.kill();process.wait(timeout=10)
+        shutil.rmtree(root)
+
+
+def flatten(items):
+    for item in items:
+        yield item
+        yield from flatten(item.get("children", []))
+
+
+def choose_picker(pid, kind, selection=None):
+    """Drive the actual IFileDialog opened by the running Rust product."""
+    EVIDENCE.mkdir(exist_ok=True)
+    label = f"product-picker-{kind}-{'select' if selection else 'cancel'}"
+    title = "Process Monitor - select " + ("application" if kind == "file" else "working directory")
+    def locate():
+        hwnd = find_window("#32770", title)
+        if hwnd and visible(hwnd):
+            require(window_identity(hwnd)["pid"] == pid, "foreign native picker")
+            return hwnd
+        return None
+    hwnd = until(locate, "actual native picker not visible")
+    target = ("-w", str(hwnd))
+    raw = cli(label + "-inspect", "ui", "inspect", *target, "--depth", "12", "--json")
+    capture(label, hwnd)
+    if selection:
+        elements = list(flatten([e for w in json.loads(raw)["windows"] for e in w["elements"]]))
+        edits = [e for e in elements if e.get("type") == "Edit" and
+                 e.get("isEnabled") and not e.get("isOffscreen") and
+                 ("path:" in e.get("name", "").lower() or e.get("automationId") == "1001")]
+        require(len(edits) == 1 and edits[0].get("selector"),
+                "native picker path edit not uniquely resolved")
+        cli(label + "-path", "ui", "set-value", edits[0]["selector"], str(selection), *target, "--json")
+        cli(label + "-select", "ui", "click", "Select", *target, "--type", "Button", "--json")
+    else:
+        cli(label + "-cancel", "ui", "click", "Cancel", *target, "--type", "Button", "--json")
+    until(lambda: not visible(hwnd), "native picker did not close")
+    print(label, "actual native interaction completed", flush=True)
+
+
+class ShellExecuteInfo(C.Structure):
+    _fields_ = [("cbSize", W.DWORD), ("fMask", W.ULONG), ("hwnd", W.HWND),
+                ("lpVerb", W.LPCWSTR), ("lpFile", W.LPCWSTR), ("lpParameters", W.LPCWSTR),
+                ("lpDirectory", W.LPCWSTR), ("nShow", C.c_int), ("hInstApp", W.HANDLE),
+                ("lpIDList", C.c_void_p), ("lpClass", W.LPCWSTR), ("hkeyClass", W.HANDLE),
+                ("dwHotKey", W.DWORD), ("hIcon", W.HANDLE), ("hProcess", W.HANDLE)]
+
+
+def image_path(pid):
+    handle = open_process(0x1000, False, pid)
+    if not handle:
+        return None
+    try:
+        size = W.DWORD(32768)
+        path = C.create_unicode_buffer(size.value)
+        if process_image(handle, 0, path, C.byref(size)):
+            return Path(path.value)
+        return None
+    finally:
+        close_handle(handle)
+
+
+def image_name(pid):
+    path = image_path(pid)
+    return path.name.lower() if path else None
+
+
+def service_consent(images, label, choice, credential_cancel=False):
+    """Drive the real elevated helper's native confirmation/credential dialog.
+    The Playwright caller owns the browser event and refreshed state.
+    No password or credential value is inspected or recorded.
+    """
+    allowed = {str(p).casefold() for p in images}
+    def locate(title, pid=None):
+        def find():
+            found = []
+            for w in windows(pid):
+                if w["title"] != title:
+                    continue
+                actual = image_path(w["pid"])
+                if actual and str(actual).casefold() in allowed:
+                    found.append(w)
+            require(len(found) <= 1, "ambiguous product service dialog")
+            return found[0] if found else None
+        return until(find,"actual native service dialog missing: "+title)
+    confirmation = locate("Process Monitor — Windows service")
+    hwnd = confirmation["hwnd"]
+    capture(label+"-confirm", hwnd)
+    cli(label+"-decision","ui","click",choice,"-w",str(hwnd),"--type","Button","--json")
+    until(lambda:not visible(hwnd),"native service consent did not dismiss")
+    if credential_cancel:
+        credentials = locate("Process Monitor — dedicated service account",confirmation["pid"])
+        hwnd = credentials["hwnd"]
+        capture(label+"-credentials",hwnd)
+        cli(label+"-credential-cancel","ui","click","Cancel","-w",str(hwnd),"--type","Button","--json")
+        until(lambda:not visible(hwnd),"native credential cancellation did not dismiss")
+
+
+def shell_case(exe):
+    # Existing product already supplies shell launch. Do not substitute a fixture.
+    root = desktop_root()
+    require(not root.exists(), "refusing to alter a pre-existing default monitor directory")
+    require(os.environ.get("PM_NO_BROWSER") != "1", "headless opt-out unexpectedly set")
+    browser = browser_executable("http")
+    require(browser and browser.is_file(), "missing HTTP browser executable")
+    expected_browser = browser.name.lower()
+    before = {w["hwnd"]: w["pid"] for w in windows()}
+    # No browser priming or policy modification: test the actual cold product launch.
+    shell = C.WinDLL("shell32", use_last_error=True)
+    execute = bind(shell, "ShellExecuteExW", W.BOOL, C.POINTER(ShellExecuteInfo))
+    wait = bind(K, "WaitForSingleObject", W.DWORD, W.HANDLE, W.DWORD)
+    terminate = bind(K, "TerminateProcess", W.BOOL, W.HANDLE, W.UINT)
+    pid_of = bind(K, "GetProcessId", W.DWORD, W.HANDLE)
+    exit_code = bind(K, "GetExitCodeProcess", W.BOOL, W.HANDLE, C.POINTER(W.DWORD))
+    request = ShellExecuteInfo()
+    request.cbSize = C.sizeof(request)
+    request.fMask = 0x140  # SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC
+    request.lpVerb, request.lpFile, request.lpDirectory = "open", str(exe), str(exe.parent)
+    request.nShow = 1
+    require(execute(C.byref(request)) and request.hProcess, "actual shell EXE launch failed")
+    owned_browser = None
+    observed = {}
+    summary = {"browser": expected_browser, "endpoint_ready": False,
+               "navigation_verified": False}
+    # Titles/selector diagnostics are useful, but never store raw URL, token or
+    # whole browser UI tree. The fragment may be visible during first navigation.
+    def redact(value):
+        return re.sub(r"(?i)[0-9a-f]{64}", "[redacted]", str(value))[:200]
+
+    def chrome_elements(items):
+        for item in items:
+            if item.get("type") == "Document":
+                continue
+            yield item
+            yield from chrome_elements(item.get("children", []))
+
+    def native_query(hwnd, *args):
+        try:
+            result = subprocess.run([shutil.which("winapp"), "ui", *args,
+                                     "-w", str(hwnd), "--json"], capture_output=True,
+                                    encoding="utf-8", errors="replace", timeout=10)
+            try:
+                payload = json.loads(result.stdout)
+            except ValueError:
+                return None, {"exit": result.returncode, "json": False}
+            return (payload if result.returncode == 0 else None,
+                    {"exit": result.returncode,
+                     "error": redact(payload.get("errorCode", payload.get("code", "")))})
+        except subprocess.TimeoutExpired:
+            return None, {"timeout": True}
+
+    try:
+        pid = pid_of(request.hProcess)
+        require(pid and session_id(pid) == session_id(os.getpid()), "unexpected launched EXE session")
+        summary["product_pid"] = pid
+        def ready():
+            require(wait(request.hProcess, 0) == 258, "actual shell-started EXE exited")
+            lock = root / "monitor.lock"
+            if not lock.is_file():
+                return None
+            try:
+                record = lock.read_text(encoding="utf-8")
+                if not record.endswith("\n") or len(record.splitlines()) != 3:
+                    return None
+                url = urllib.parse.urlsplit(record.splitlines()[0])
+                if url.hostname != "127.0.0.1" or not url.port or not url.fragment:
+                    return None
+                with urllib.request.urlopen(f"http://127.0.0.1:{url.port}/", timeout=1) as resp:
+                    return url.port if resp.status == 200 else None
+            except (OSError, ValueError):
+                return None
+        port = until(ready, "actual product endpoint not ready", 30)
+        summary.update(endpoint_ready=True, endpoint_port=port)
+        def observe(view=''):
+            for window in windows():
+                if window["pid"] == pid:
+                    if window["class"] == "#32770":
+                        summary["product_modal"] = True
+                    continue
+                if image_name(window["pid"]) != expected_browser:
+                    continue
+                hwnd = window["hwnd"]
+                if window["session"] != session_id(os.getpid()):
+                    continue
+                record = {"hwnd": hwnd, "pid": window["pid"], "class": window["class"],
+                          "title": redact(window["title"]), "new_window": before.get(hwnd) != window["pid"]}
+                observed[str(hwnd)] = record
+                # Accept reused browser windows too: the new unique loopback
+                # origin and actual product title, not a new HWND, prove navigation.
+                payload, status = native_query(hwnd, "inspect", "--depth", "12")
+                record["inspect"] = status
+                if not payload:
+                    continue
+                elements = list(chrome_elements([e for w in payload.get("windows", [])
+                                                 for e in w.get("elements", [])]))
+                # Record only native chrome labels for diagnosis, never UIA Values.
+                record["chrome"] = [{"type": e.get("type"), "name": redact(e.get("name", "")),
+                                     "id": redact(e.get("automationId", ""))}
+                                    for e in elements if e.get("type") in ("Edit", "Button", "Window")
+                                    and not e.get("isOffscreen")][:40]
+                edits = [e for e in elements if e.get("type") == "Edit" and
+                         not e.get("isOffscreen") and
+                         (e.get("automationId", "").lower() == "addresseditbox" or
+                          "address" in e.get("name", "").lower())]
+                record["address_candidates"] = len(edits)
+                for edit in edits:
+                    if not edit.get("selector"):
+                        continue
+                    value, status = native_query(hwnd, "get-value", edit["selector"])
+                    record["address_query"] = status
+                    if not value:
+                        continue
+                    raw = value.get("text", "").strip()
+                    try:
+                        address = urllib.parse.urlsplit(raw if "://" in raw else "http://" + raw)
+                        matched = (address.scheme == "http" and address.hostname == "127.0.0.1"
+                                   and address.port == port and address.path in ("", "/")
+                                   and address.query == ("view="+view if view else ""))
+                    except ValueError:
+                        matched = False
+                        address = None
+                    record["target_origin"] = matched
+                    record["fragment_absent"] = bool(address is not None and not address.fragment)
+                    if matched and not address.fragment and "Process Monitor" in window["title"]:
+                        return window
+            return None
+        owned_browser = until(observe, "default browser did not show actual product endpoint", 45)
+        summary.update(navigation_verified=True, browser_pid=owned_browser["pid"],
+                       browser_hwnd=owned_browser["hwnd"], fragment_absent=True)
+        print("Actual default-browser navigation matched shell-started EXE endpoint", flush=True)
+        def wait_exit():
+            value = W.DWORD()
+            return wait(request.hProcess, 15000) == 0 and exit_code(request.hProcess, C.byref(value)) and value.value == 0
+        def close_selector(window):
+            chrome=observed[str(window["hwnd"])]["chrome"]
+            closes=[e["id"] for e in chrome if e["type"]=="Button" and e["name"]=="Close" and e["id"]]
+            require(len(closes)==1,"actual browser title-bar Close control not uniquely resolved")
+            return closes[0]
+        def observe_browser(view):
+            window=until(lambda:observe(view),"default browser did not open expected tray view",45)
+            return window,close_selector(window)
+        product_tray_exit(pid,owned_browser,close_selector(owned_browser),
+                          lambda:wait(request.hProcess,0)==258,wait_exit,observe_browser)
+        summary["product_tray_exit_verified"] = True
+    finally:
+        log = root / "monitor.log"
+        if log.is_file():
+            summary["product_reported_shell_failure"] = "automatic browser launch failed" in log.read_text(
+                encoding="utf-8", errors="replace")
+        summary["observed_browser_windows"] = list(observed.values())
+        (EVIDENCE / "actual-shell-launch.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        print("Shell launch observation (redacted):", json.dumps(summary, ensure_ascii=True), flush=True)
+        # Close only a window created by this invocation with confirmed PID.
+        if owned_browser and not summary.get("product_tray_exit_verified") and visible(owned_browser["hwnd"]) and before.get(owned_browser["hwnd"]) != owned_browser["pid"]:
+            if window_identity(owned_browser["hwnd"]) == {
+                    k: owned_browser[k] for k in ("hwnd", "pid", "session")}:
+                post(owned_browser["hwnd"], 0x0010, 0, 0)
+        if wait(request.hProcess, 0) == 258:
+            require(terminate(request.hProcess, 0), "shell-started product termination failed")
+            require(wait(request.hProcess, 10000) == 0, "shell-started EXE did not exit")
+        close_handle(request.hProcess)
+        if root.exists():
+            shutil.rmtree(root)
+
+
+def main():
+    sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="backslashreplace")
+    EVIDENCE.mkdir(exist_ok=True)
+    exe=Path(sys.argv[1]).resolve()
+    shell_case(exe)
+    recovery_case(exe)
+
+
+if __name__ == "__main__":
+    main()

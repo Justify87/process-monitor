@@ -73,8 +73,12 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         ensure!(path.is_absolute(), "configuration path must be absolute");
         let text = std::fs::read_to_string(path).context("read configuration")?;
+        Self::parse(&text)
+    }
+
+    pub fn parse(text: &str) -> Result<Self> {
         // Do not include parse errors with source snippets: they may contain the token.
-        let config: Self = toml::from_str(&text).map_err(|_| anyhow::anyhow!("invalid TOML configuration or unknown/missing field"))?;
+        let config: Self = toml::from_str(text).map_err(|_| anyhow::anyhow!("invalid TOML configuration or unknown/missing field"))?;
         config.validate()?;
         Ok(config)
     }
@@ -106,23 +110,104 @@ impl Config {
     }
 }
 
-pub fn existing_url(path: &Path) -> Result<String> {
-    use std::{io::Read, os::windows::fs::OpenOptionsExt};
-    let dir = path.parent().context("missing configuration directory")?;
-    let mut file = std::fs::OpenOptions::new().read(true).share_mode(3).open(dir.join("monitor.lock"))?;
-    let mut url = String::new();
-    file.by_ref().take(256).read_to_string(&mut url)?;
-    let (port, token) = url.strip_prefix("http://127.0.0.1:").and_then(|s| s.split_once("/#"))
-        .context("Monitor is starting or shutting down. Try opening it again.")?;
-    ensure!(port.parse::<u16>().is_ok_and(|p| p != 0) && token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()), "Invalid monitor endpoint");
-    Ok(url)
+// The lock record contains an endpoint only after an authenticated readiness
+// exchange. Check the actual listener owner and process creation identity before
+// allowing the temporary browser credential to leave this process.
+fn process_creation(handle: windows_sys::Win32::Foundation::HANDLE) -> Result<u64> {
+    use windows_sys::Win32::{Foundation::FILETIME, System::Threading::GetProcessTimes};
+    let mut created: FILETIME = unsafe { std::mem::zeroed() };
+    let mut exit = created;
+    let mut kernel = created;
+    let mut user = created;
+    ensure!(unsafe { GetProcessTimes(handle, &mut created, &mut exit, &mut kernel, &mut user) } != 0,
+        "query monitor process identity");
+    Ok((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
 }
 
-pub fn record_url(lock: &mut std::fs::File, url: &str) -> Result<()> {
+fn listener_owned(port: u16, pid: u32) -> Result<bool> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{GetExtendedTcpTable,
+        TCP_TABLE_OWNER_PID_LISTENER, MIB_TCPROW_OWNER_PID};
+    use windows_sys::Win32::Networking::WinSock::AF_INET;
+    let mut size = 0u32;
+    let mut buffer: Vec<u32> = Vec::new();
+    for _ in 0..4 {
+        let code = unsafe { GetExtendedTcpTable(
+            if buffer.is_empty() { std::ptr::null_mut() } else { buffer.as_mut_ptr().cast() },
+            &mut size, 0, AF_INET as u32, TCP_TABLE_OWNER_PID_LISTENER, 0) };
+        if code == 122 { // ERROR_INSUFFICIENT_BUFFER; table may change between calls
+            ensure!(size <= 16 * 1024 * 1024, "TCP listener table unexpectedly large");
+            buffer.resize((size as usize).div_ceil(4), 0);
+            continue;
+        }
+        ensure!(code == 0 && !buffer.is_empty(), "query TCP listener ownership ({code})");
+        let count = buffer[0] as usize;
+        ensure!(count <= (buffer.len() * 4 - 4) / std::mem::size_of::<MIB_TCPROW_OWNER_PID>(),
+            "invalid TCP listener table");
+        let rows = unsafe { std::slice::from_raw_parts(buffer.as_ptr().add(1).cast::<MIB_TCPROW_OWNER_PID>(), count) };
+        let matching = rows.iter().filter(|row| {
+            u16::from_be(row.dwLocalPort as u16) == port
+                && (row.dwLocalAddr.to_ne_bytes() == [127, 0, 0, 1] || row.dwLocalAddr == 0)
+        }).collect::<Vec<_>>();
+        return Ok(matching.len() == 1 && matching[0].dwOwningPid == pid
+            && matching[0].dwLocalAddr.to_ne_bytes() == [127, 0, 0, 1]);
+    }
+    anyhow::bail!("TCP listener table changed during verification")
+}
+
+fn read_owned_endpoint(path: &Path) -> Result<String> {
+    use std::{io::Read, os::windows::{fs::OpenOptionsExt, io::{AsRawHandle, FromRawHandle, OwnedHandle}}};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    let dir = path.parent().context("missing configuration directory")?;
+    let lock = dir.join("monitor.lock");
+    let file = std::fs::OpenOptions::new().read(true).share_mode(3).open(&lock)?;
+    let mut record = String::new();
+    file.take(512).read_to_string(&mut record)?;
+    ensure!(record.ends_with('\n'), "monitor endpoint is not published yet");
+    let mut lines = record.lines();
+    let url = lines.next().context("missing monitor endpoint")?;
+    let pid: u32 = lines.next().context("missing monitor PID")?.parse()?;
+    let created: u64 = lines.next().context("missing monitor identity")?.parse()?;
+    ensure!(lines.next().is_none(), "invalid monitor endpoint record");
+    let (port, token) = url.strip_prefix("http://127.0.0.1:").and_then(|s| s.split_once("/#"))
+        .context("invalid monitor endpoint")?;
+    let port: u16 = port.parse()?;
+    ensure!(port != 0 && token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()), "invalid monitor endpoint");
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    ensure!(!handle.is_null(), "monitor owner is no longer available");
+    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+    ensure!(process_creation(handle.as_raw_handle())? == created && listener_owned(port, pid)?,
+        "published monitor endpoint no longer belongs to its owner");
+    // The writer must still hold the exclusive config-directory lock. Do not
+    // use acquire(), which would truncate the record if the former owner left.
+    match std::fs::OpenOptions::new().write(true).share_mode(3).open(&lock) {
+        Ok(_) => anyhow::bail!("monitor is no longer running"),
+        Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) => {}
+        Err(e) => return Err(e).context("verify monitor ownership"),
+    }
+    Ok(url.to_owned())
+}
+
+pub fn existing_url(path: &Path) -> Result<String> {
+    // Only on explicit repeat activation: bounded coordination with the initial
+    // owner, not a background polling mechanism.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match read_owned_endpoint(path) {
+            Ok(url) => return Ok(url),
+            Err(_) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(_) => anyhow::bail!("Monitor is starting, stopping, or its endpoint cannot be verified. Try opening it again."),
+        }
+    }
+}
+
+pub fn record_url(mut lock: &std::fs::File, url: &str) -> Result<()> {
     use std::io::{Write, Seek, SeekFrom};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let created = process_creation(unsafe { GetCurrentProcess() })?;
+    let record = format!("{url}\n{}\n{created}\n", std::process::id());
     lock.set_len(0)?;
     lock.seek(SeekFrom::Start(0))?;
-    write!(lock, "{url}")?;
+    lock.write_all(record.as_bytes())?;
     lock.flush()?;
     Ok(())
 }
@@ -171,13 +256,14 @@ cwd = 'C:\Apps'
         let dir = std::env::temp_dir().join(format!("pm-lock-{}", random_token().unwrap()));
         let path = dir.join("config.toml");
         let mut lock = acquire(&path).unwrap();
-        let endpoint = format!("http://127.0.0.1:8787/#{}", random_token().unwrap());
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let endpoint = format!("http://127.0.0.1:{}/#{}", listener.local_addr().unwrap().port(), random_token().unwrap());
         record_url(&mut lock, &endpoint).unwrap();
         assert!(acquire(&path).is_err());
         assert_eq!(existing_url(&path).unwrap(), endpoint);
         drop(lock);
         let lock = acquire(&path).unwrap();
-        assert!(existing_url(&path).is_err());
+        assert!(read_owned_endpoint(&path).is_err());
         drop(lock);
         std::fs::remove_dir_all(dir).unwrap();
     }

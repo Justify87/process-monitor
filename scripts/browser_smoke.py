@@ -1,39 +1,53 @@
 """Real Chromium UI test against the release EXE's no-argument startup."""
 import os
+import uuid
 from pathlib import Path
 import socket
 import subprocess
 import sys
-import tempfile
+import shutil
 import time
 import tomllib
 import urllib.request
 import urllib.parse
 from playwright.sync_api import sync_playwright, expect
-from smoke_test import wait
+from smoke_test import wait, desktop_root, protected_object
+from native_surfaces import choose_picker, service_consent
 
 exe=Path(sys.argv[1]).resolve()
-with tempfile.TemporaryDirectory(prefix="pm-desktop-") as directory:
-    env={**os.environ,"LOCALAPPDATA":directory,"PM_NO_BROWSER":"1"}
-    root=Path(directory)/"ProcessMonitor"
+def main():
+    sys.stdout.reconfigure(encoding="utf-8",errors="backslashreplace")
+    sys.stderr.reconfigure(encoding="utf-8",errors="backslashreplace")
+    env={**os.environ,"PM_NO_BROWSER":"1"}
+    root=desktop_root()
+    assert not root.exists(), "refusing to alter pre-existing desktop configuration"
     blocker=socket.socket()
     blocker.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1)
     blocker.bind(("127.0.0.1",8787))
     blocker.listen()
     proc=subprocess.Popen([str(exe)],env=env)
+    # Concurrent first activation: only one owner, second call must wait for a
+    # verified published endpoint even with browser opening suppressed.
+    contender=subprocess.Popen([str(exe)],env=env)
     try:
         path=root/"config.toml"
         lock=root/"monitor.lock"
         def ready():
-            if proc.poll() is not None: raise AssertionError(f"No-argument startup exited: {proc.returncode}")
+            if proc.poll() is not None and contender.poll() is not None: raise AssertionError("both startup contenders exited")
             if not path.is_file() or not lock.is_file(): return None
-            url=lock.read_text(encoding="utf-8")
+            record=lock.read_text(encoding="utf-8")
+            if not record.endswith("\n") or len(record.splitlines()) != 3: return None
+            url=record.splitlines()[0]
             if "/#" not in url: return None
             try:
                 with urllib.request.urlopen(url.split("#")[0],timeout=1) as response:
                     if response.status==200: return url
             except OSError: return None
         url=wait(ready)
+        owner_pid=int(lock.read_text(encoding="utf-8").splitlines()[1])
+        if owner_pid==contender.pid: proc,contender=contender,proc
+        assert owner_pid==proc.pid and contender.wait(timeout=10)==0, "concurrent activation failed"
+        assert proc.poll() is None
         config=tomllib.loads(path.read_text(encoding="utf-8"))
         assert config["port"]==0 and len(config["token"])==64 and config.get("process",[])==[]
         assert urllib.parse.urlsplit(url).port not in (0,8787)
@@ -53,6 +67,30 @@ with tempfile.TemporaryDirectory(prefix="pm-desktop-") as directory:
             page.get_by_role("button",name="+ Add application").click()
             page.locator('[data-key="name"]').fill("Ping from UI")
             system=Path(os.environ["SystemRoot"])/"System32"
+            # Actual product cross-layer native path selection and cancellation.
+            # Fixture files are normal synthetic workloads, not a UI fixture.
+            appdir=(root/"Application ü 雪").resolve()
+            appdir.mkdir()
+            selected=appdir/"Ping ü 雪.exe"
+            shutil.copyfile(system/"PING.EXE",selected)
+            workdir=(root/"Working ü 雪").resolve()
+            workdir.mkdir()
+            program=page.locator('[data-key="program"]')
+            cwd=page.locator('[data-key="cwd"]')
+            page.get_by_role("button",name="Browse application…").click()
+            choose_picker(proc.pid,"file",selected)
+            expect(program).to_have_value(str(selected))
+            expect(cwd).to_have_value(str(appdir))
+            page.get_by_role("button",name="Browse application…").click()
+            choose_picker(proc.pid,"file")
+            expect(program).to_have_value(str(selected))
+            page.get_by_role("button",name="Browse folder…").click()
+            choose_picker(proc.pid,"folder",workdir)
+            expect(cwd).to_have_value(str(workdir))
+            page.get_by_role("button",name="Browse folder…").click()
+            choose_picker(proc.pid,"folder")
+            expect(cwd).to_have_value(str(workdir))
+            cwd.fill("")
             page.locator('[data-key="program"]').fill(str(system/"PING.EXE"))
             expect(page.locator('[data-key="cwd"]')).to_have_value(str(system))
             page.locator('[data-key="cwd"]').fill(str(system))
@@ -61,28 +99,109 @@ with tempfile.TemporaryDirectory(prefix="pm-desktop-") as directory:
                 page.get_by_role("button",name="+ Argument").click()
                 page.locator("[data-arg]").last.fill(argument)
             page.screenshot(path="desktop-settings.png",full_page=True)
-            page.get_by_role("button",name="Save settings").click()
+            page.get_by_role("button",name="Save application").click()
             expect(page.get_by_role("heading",name="Ping from UI")).to_be_visible(timeout=10000)
             page.get_by_role("button",name="Start",exact=True).click()
             expect(page.locator("#running")).to_have_text("1",timeout=10000)
             page.screenshot(path="desktop-smoke.png",full_page=True)
             page.reload()
             expect(page.locator("#running")).to_have_text("1",timeout=10000)
+            page.once("dialog",lambda dialog:dialog.accept())
             page.get_by_role("button",name="Stop",exact=True).click()
             expect(page.locator("#running")).to_have_text("0",timeout=10000)
             page.get_by_role("button",name="Logs",exact=True).click()
             expect(page.locator("#log-title")).to_contain_text("Ping from UI")
             page.get_by_role("button",name="Monitor log",exact=True).click()
             expect(page.locator("#diagnostic-log")).to_contain_text("settings saved")
-            page.get_by_role("button",name="Settings",exact=True).click()
+            page.locator("#show-about").click()
+            expect(page.locator("#about-version")).to_contain_text("Version ")
+            expect(page.locator("#about-license")).to_contain_text("MIT License")
+            expect(page.locator("#about-dependencies")).to_contain_text("matchit")
+            page.screenshot(path="desktop-about.png",full_page=True)
+            page.locator("#show-diagnostics").click()
+            expect(page.locator("#diagnostics-panel")).to_be_visible()
+            expect(page.locator("#log-title")).to_have_text("Diagnostics")
+            expect(page.locator("#diagnostic-log")).to_contain_text("settings saved")
+            page.screenshot(path="desktop-diagnostics.png",full_page=True)
+            page.get_by_role("button",name="Applications",exact=True).click()
+            page.get_by_role("button",name="Edit",exact=True).click()
             expect(page.locator('[data-key="name"]')).to_have_value("Ping from UI")
+            # Delayed failed navigation must preserve the editor and its draft.
+            page.locator('[data-key="name"]').fill("Unsaved draft")
+            def fail_navigation(route):
+                if route.request.method=="GET":
+                    route.fulfill(status=503,body="temporary load failure")
+                else: route.continue_()
+            page.route("**/api/settings",fail_navigation)
+            page.once("dialog",lambda dialog:dialog.accept())
+            page.get_by_role("button",name="Settings",exact=True).click()
+            expect(page.locator("#message")).to_have_text("temporary load failure")
+            expect(page.locator('[data-key="name"]')).to_have_value("Unsaved draft")
+            expect(page.locator("#editor-draft")).to_contain_text("Unsaved")
+            page.unroute("**/api/settings",fail_navigation)
+            # Another tab writes a competing revision. The original form must
+            # retain its draft on 409; no silent overwrite or implicit reload.
+            second=browser.new_page(viewport={"width":1100,"height":800})
+            second.goto(url)
+            expect(second.locator("#dashboard")).to_be_visible(timeout=15000)
+            second.get_by_role("button",name="Edit",exact=True).click()
+            second.locator('[data-key="name"]').fill("Changed in second tab")
+            second.get_by_role("button",name="Save application").click()
+            expect(second.get_by_role("heading",name="Changed in second tab")).to_be_visible()
+            page.get_by_role("button",name="Save application").click()
+            expect(page.locator("#message")).to_contain_text("Settings changed")
+            expect(page.locator('[data-key="name"]')).to_have_value("Unsaved draft")
+            page.once("dialog",lambda dialog:dialog.accept())
+            page.get_by_role("button",name="Discard / reload").click()
+            expect(page.locator('[data-key="name"]')).to_have_value("Changed in second tab")
+            # Delayed save leaves the full editor inert, not just the submit
+            # button. Inspect the real DOM while the HTTP response is held.
+            delayed=[]
+            def delay_save(route):
+                if route.request.method=="PUT": delayed.append(route)
+                else: route.continue_()
+            page.route("**/api/settings",delay_save)
+            page.locator('[data-key="name"]').fill("Ping from UI")
+            page.get_by_role("button",name="Save application").click()
+            expect(page.locator("#dashboard")).to_have_attribute("inert","")
+            expect(page.locator("#operation")).to_contain_text("Saving application")
+            expect(page.locator("#dashboard")).to_have_attribute("inert","")
+            # Playwright dispatches route callbacks on its owning thread.
+            assert delayed, "PUT was not intercepted"
+            assert len(delayed)==1
+            delayed[0].continue_()
+            expect(page.get_by_role("heading",name="Ping from UI")).to_be_visible()
+            page.unroute("**/api/settings",delay_save)
+            second.close()
+            page.get_by_role("button",name="Settings",exact=True).click()
             page.locator("#debug").check()
-            page.get_by_role("button",name="Remove application").click()
             page.get_by_role("button",name="Save settings").click()
+            expect(page.locator("#general-draft")).to_have_text("No unsaved changes")
+            page.screenshot(path="desktop-general.png",full_page=True)
+            page.get_by_role("button",name="Applications",exact=True).click()
+            page.once("dialog",lambda dialog:dialog.accept())
+            page.get_by_role("button",name="Remove",exact=True).click()
             expect(page.locator("#total")).to_have_text("0",timeout=10000)
             persisted=tomllib.loads(path.read_text(encoding="utf-8"))
             assert persisted.get("process",[])==[] and persisted["debug"] is True
             assert not errors, errors
+            # A narrow, dark dashboard/editor must stay within the viewport.
+            page.get_by_role("button",name="Windows Service",exact=True).click()
+            expect(page.locator("#service-state")).to_have_text("Not installed")
+            expect(page.get_by_role("button",name="Install with LocalService")).to_be_disabled()
+            expect(page.locator("#service-source")).to_contain_text("Administrators/SYSTEM")
+            expect(page.locator("#service-source")).to_contain_text("No service will be installed from the current location.")
+            page.screenshot(path="desktop-service-untrusted.png",full_page=True)
+            page.get_by_role("button",name="Applications",exact=True).click()
+            page.set_viewport_size({"width":390,"height":844})
+            page.emulate_media(color_scheme="dark")
+            page.get_by_role("button",name="+ Add application").click()
+            expect(page.locator("#editor-panel")).to_be_visible()
+            assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+            page.screenshot(path="desktop-narrow-dark.png",full_page=True)
+            page.get_by_role("button",name="Back to applications").click()
+            page.set_viewport_size({"width":1100,"height":800})
+            page.emulate_media(color_scheme="light")
             # Don't record the secret URL in screenshots or console output.
             page.once("dialog",lambda dialog:dialog.accept())
             page.get_by_role("button",name="Exit monitor").click()
@@ -105,10 +224,67 @@ with tempfile.TemporaryDirectory(prefix="pm-desktop-") as directory:
             page.once("dialog",lambda dialog:dialog.accept())
             page.get_by_role("button",name="Exit monitor").click()
             assert proc.wait(timeout=15)==0
+            # Actual service consent wiring needs a trusted operator-staged
+            # copy of the exact tested EXE. The service-specific OS contracts
+            # are independently owned by the native integration tests.
+            assert os.environ.get("GITHUB_ACTIONS")=="true" and os.environ.get("RUNNER_ENVIRONMENT")=="github-hosted"
+            program_files=Path(os.environ["ProgramFiles"])
+            product=program_files/"ProcessMonitor.Service"
+            stage=program_files/("pm-ui-"+uuid.uuid4().hex)
+            image=stage/"process-monitor.exe"
+            assert not product.exists()
+            assert subprocess.run(["sc.exe","query","ProcessMonitor"],capture_output=True).returncode==1060
+            protected_object(stage)
+            try:
+                protected_object(image,exe.read_bytes())
+                proc=subprocess.Popen([str(image)],env=env)
+                page.goto(wait(ready))
+                expect(page.locator("#dashboard")).to_be_visible(timeout=15000)
+                page.get_by_role("button",name="Windows Service",exact=True).click()
+                expect(page.locator("#service-state")).to_have_text("Not installed")
+                local=page.get_by_role("button",name="Install with LocalService")
+                dedicated=page.get_by_role("button",name="Use dedicated account")
+                expect(local).to_be_enabled()
+                expect(dedicated).to_be_enabled()
+                page.screenshot(path="desktop-service-trusted.png",full_page=True)
+                def act(button,label,choice,credential_cancel=False):
+                    button.click()
+                    expect(page.locator("#operation")).to_contain_text("Waiting for native")
+                    service_consent([image,product/"process-monitor.exe"],label,choice,credential_cancel)
+                    expect(page.locator("#message")).to_contain_text("Native operation cancelled" if choice=="No" or credential_cancel else "Native operation completed",timeout=30000)
+                act(local,"service-install-cancel","No")
+                expect(page.locator("#service-state")).to_have_text("Not installed")
+                act(dedicated,"service-dedicated-cancel","Yes",True)
+                expect(page.locator("#service-state")).to_have_text("Not installed")
+                act(local,"service-install-local","Yes")
+                expect(page.locator("#service-state")).to_have_text("Stopped")
+                expect(page.locator("#service-account")).to_contain_text("LocalService",ignore_case=True)
+                expect(page.locator("#service-start-type")).to_contain_text("manual")
+                expect(page.get_by_role("button",name="Start service")).to_be_enabled()
+                expect(page.get_by_role("button",name="Stop service")).to_be_disabled()
+                page.screenshot(path="desktop-service-installed.png",full_page=True)
+                act(page.get_by_role("button",name="Remove service"),"service-remove","Yes")
+                expect(page.locator("#service-state")).to_have_text("Not installed")
+                page.once("dialog",lambda dialog:dialog.accept())
+                page.get_by_role("button",name="Exit monitor").click()
+                assert proc.wait(timeout=15)==0
+                print("Browser-triggered native service consent, credential cancellation, installation and removal verified",flush=True)
+            finally:
+                if proc.poll() is None: proc.kill();proc.wait(timeout=10)
+                if product.exists():
+                    if subprocess.run(["sc.exe","query","ProcessMonitor"],capture_output=True).returncode!=1060:
+                        subprocess.run([str(image),"uninstall-service"],check=True,timeout=40)
+                    shutil.rmtree(product)
+                shutil.rmtree(stage)
             browser.close()
         print("No-argument startup, automatic and occupied preferred ports, reopened instance and real browser CRUD passed")
     finally:
         blocker.close()
+        if contender.poll() is None: contender.kill(); contender.wait(timeout=10)
         if proc.poll() is None: proc.kill(); proc.wait(timeout=10)
         if (root/"monitor.log").exists():
             print((root/"monitor.log").read_text(encoding="utf-8",errors="replace")[-2000:])
+
+        if root.exists(): shutil.rmtree(root)
+
+if __name__=="__main__": main()

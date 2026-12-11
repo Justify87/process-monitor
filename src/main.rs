@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 #[cfg(windows)]
 mod config;
 #[cfg(windows)]
@@ -10,14 +12,40 @@ mod manager;
 mod web;
 #[cfg(windows)]
 mod service;
+#[cfg(windows)]
+mod tray;
+#[cfg(windows)]
+mod startup;
+#[cfg(windows)]
+mod picker;
+#[cfg(windows)]
+mod diagnostics;
+#[cfg(windows)]
+mod service_security;
+#[cfg(windows)]
+mod service_account;
 
 #[cfg(windows)]
 fn main() {
-    let desktop = std::env::args_os().len() == 1;
+    let args: Vec<_> = std::env::args_os().collect();
+    if args.len() == 3 && args[1] == "--service-admin" {
+        let result = args[2].to_str().and_then(service::AdminAction::parse)
+            .ok_or_else(|| anyhow::anyhow!("Unknown native service operation")).and_then(service::admin);
+        match result {
+            Ok(true) => std::process::exit(0), Ok(false) => std::process::exit(2),
+            Err(e) => { desktop::show_error(&format!("Windows service operation failed.\n\n{e:#}")); std::process::exit(1); }
+        }
+    }
+    let desktop = args.len() == 1 || (args.len() == 2 && args[1].to_str().is_some_and(|s| matches!(s, "--login" | "--login-dashboard")));
+    if !desktop && std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new("service")) {
+        // Preserve redirected streams (including CI). Attach only when the
+        // GUI-subsystem process has no stdout/stderr supplied by its caller.
+        desktop::attach_cli_console();
+    }
     if let Err(e) = run(desktop) {
         tracing::error!(error = %e, "monitor failed");
         eprintln!("{e:#}");
-        if desktop { desktop::show_error(&format!("Process Monitor could not start.\n\n{e:#}\n\nSee monitor.log in %LOCALAPPDATA%\\ProcessMonitor.")); }
+        if desktop { desktop::show_error(&format!("Process Monitor could not start or complete shutdown.\n\n{e:#}\n\nSee monitor.log in the ProcessMonitor folder under LocalAppData.")); }
         std::process::exit(1);
     }
 }
@@ -32,62 +60,65 @@ fn run(interactive: bool) -> anyhow::Result<()> {
         println!("process-monitor {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    if mode.as_deref() == Some(OsStr::new("--licenses")) && args.next().is_none() {
+        print!("{}\n{}", include_str!("../LICENSE"), include_str!("../THIRD_PARTY_NOTICES.txt"));
+        return Ok(());
+    }
     if mode.as_deref() == Some(OsStr::new("uninstall-service")) && args.next().is_none() {
         return service::uninstall();
     }
+    if mode.as_deref() == Some(OsStr::new("install-service")) {
+        let source = args.next().map(PathBuf::from);
+        ensure!(args.next().is_none() && source.as_ref().is_none_or(|p| p.is_absolute()), "optional absolute service configuration path required");
+        return service::install(source.as_deref());
+    }
+    let open_on_start = mode.as_deref() != Some(OsStr::new("--login"));
     let config = if interactive { desktop::default_config()? }
         else { PathBuf::from(args.next().context("usage: process-monitor.exe [run|service|install-service|open <absolute config.toml>]")?) };
     ensure!(config.is_absolute() && args.next().is_none(), "absolute config path required; no extra arguments");
     match mode.as_deref().and_then(OsStr::to_str) {
         Some("service") => service::dispatch(),
-        Some("install-service") => service::install(&config),
         Some("open") => {
-            // Only open a monitor which actually owns this configuration lock.
             match config::acquire(&config) {
                 Ok(_) => anyhow::bail!("Monitor is not running. Start it first."),
-                Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| matches!(e.raw_os_error(), Some(32 | 33))) => {
-                    desktop::open_browser(&config::existing_url(&config)?)
-                }
+                Err(e) if is_locked(&e) => desktop::open_browser(&config::existing_url(&config)?),
                 Err(e) => Err(e),
             }
         }
-        None | Some("run") => {
-            let mut lock = match config::acquire(&config) {
+        None | Some("run" | "--login" | "--login-dashboard") => {
+            let lock = match config::acquire(&config) {
                 Ok(lock) => lock,
-                Err(e) if interactive && e.downcast_ref::<std::io::Error>().is_some_and(|e| matches!(e.raw_os_error(), Some(32 | 33))) => {
-                    return open_interactive(&config::existing_url(&config)?);
+                Err(e) if interactive && is_locked(&e) => {
+                    let url = config::existing_url(&config)?;
+                    if !open_on_start || desktop::browser_suppressed() { return Ok(()); }
+                    return desktop::open_browser(&url);
                 }
                 Err(e) => return Err(e),
             };
-            desktop::diagnostics(&config)?;
+            if interactive && !desktop::recover_config(&config)? { return Ok(()); }
+            diagnostics::initialize(&config)?;
+            if interactive {
+                return tray::run(config, lock, open_on_start);
+            }
             let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-            runtime.block_on(web::run(&config, async {
+            let (stop, _) = tokio::sync::watch::channel(false);
+            let stop_on_signal = stop.clone();
+            runtime.block_on(web::run(&config, stop, async move {
                 let _ = tokio::signal::ctrl_c().await;
+                stop_on_signal.send_replace(true);
             }, |url| {
-                config::record_url(&mut lock, url)?;
+                config::record_url(&lock, url)?;
                 println!("Process Monitor is ready.");
-                if interactive {
-                    match open_interactive(url) {
-                        Ok(()) => desktop::hide_private_console(),
-                        Err(e) => {
-                            tracing::warn!(error = %e, "automatic browser launch failed");
-                            desktop::show_error(&format!("The monitor is ready, but Windows could not open your browser.\n\nOpen this address manually after closing this dialog:\n{url}"));
-                        }
-                    }
-                }
                 Ok(())
-            }, || Ok(()), true))?;
-            Ok(())
+            }, || { lock.set_len(0)?; Ok(()) }, None, web::Mode::Foreground))
         }
         _ => anyhow::bail!("unknown command"),
     }
 }
 
 #[cfg(windows)]
-fn open_interactive(url: &str) -> anyhow::Result<()> {
-    // Documented opt-out for headless use; tests exercise the real no-args startup.
-    if std::env::var("PM_NO_BROWSER").as_deref() == Ok("1") { return Ok(()); }
-    desktop::open_browser(url)
+fn is_locked(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<std::io::Error>().is_some_and(|e| matches!(e.raw_os_error(), Some(32 | 33)))
 }
 
 #[cfg(not(windows))]

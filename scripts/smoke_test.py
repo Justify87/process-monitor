@@ -14,6 +14,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import uuid
 
 kernel = ctypes.WinDLL("kernel32", use_last_error=True)
 kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
@@ -51,20 +52,43 @@ def kill(pid):
     try: check(kernel.TerminateProcess(h, 1), "terminate failed")
     finally: kernel.CloseHandle(h)
 
+def desktop_root():
+    # Resolve the disposable runner account's actual Windows known folder.
+    shell = ctypes.WinDLL("shell32")
+    ole = ctypes.WinDLL("ole32")
+    guid = (ctypes.c_ubyte * 16).from_buffer_copy(
+        uuid.UUID("f1b32785-6fba-4fcf-9d55-7b8e7f157091").bytes_le)
+    ptr = ctypes.c_void_p()
+    shell.SHGetKnownFolderPath.argtypes = [ctypes.c_void_p, wintypes.DWORD, wintypes.HANDLE,
+                                           ctypes.POINTER(ctypes.c_void_p)]
+    shell.SHGetKnownFolderPath.restype = ctypes.c_long
+    ole.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+    ole.CoTaskMemFree.restype = None
+    hr = shell.SHGetKnownFolderPath(ctypes.byref(guid), 0, None, ctypes.byref(ptr))
+    check(hr == 0 and ptr.value, "actual LocalAppData known folder unavailable")
+    try:
+        return Path(ctypes.wstring_at(ptr.value)) / "ProcessMonitor"
+    finally:
+        ole.CoTaskMemFree(ptr)
+
 def port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
 
 def command(*args):
-    return subprocess.check_output(args, stderr=subprocess.STDOUT, text=True, timeout=40)
+    result=subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,encoding="utf-8",errors="replace",timeout=40)
+    if result.returncode:
+        diagnostic=re.sub(r"(?i)[0-9a-f]{64}","[redacted]",result.stdout)[-4000:]
+        raise AssertionError(f"Native command failed ({result.returncode}): {diagnostic}")
+    return result.stdout
 
 def service_state():
     result = command("sc.exe", "query", "ProcessMonitor")
     match = re.search(r"STATE\s*:\s*(\d+)", result)
     return int(match.group(1)) if match else None
 
-def smoke(exe, service):
+def smoke(exe):
     with tempfile.TemporaryDirectory(prefix="pm-smoke-") as directory:
         root = Path(directory)
         config = root / "config.toml"
@@ -105,17 +129,8 @@ def smoke(exe, service):
             with socket.create_connection(("127.0.0.1",listener_port),timeout=.5): return True
         def act(action,id="ping"): return api(f"/api/processes/{id}/{action}","POST")
         proc=None
-        installed=False
         try:
-            if service:
-                command("icacls",str(root),"/grant","*S-1-5-19:(OI)(CI)M")
-                command("icacls",str(exe),"/grant","*S-1-5-19:RX")
-                command(str(exe),"install-service",str(config))
-                installed=True
-                command("sc.exe","start","ProcessMonitor")
-                wait(lambda: service_state()==4)
-            else:
-                proc=subprocess.Popen([str(exe),"run",str(config)])
+            proc=subprocess.Popen([str(exe),"run",str(config)])
             first=running("ping"); listener=running("listener"); wait(listener_ready)
             denied("/api/settings","GET",401,auth=False)
             denied("/api/settings","GET",403,origin="http://example.org")
@@ -126,7 +141,7 @@ def smoke(exe, service):
             denied("/api/processes/unknown/log","GET",404)
             denied("/api/processes/ping/log","GET",401,auth=False)
             check(isinstance(api("/api/processes/ping/log"),str),"process log not readable")
-            bad={k:settings[k] for k in ("revision","port","debug","process")}
+            bad={k:settings[k] for k in ("instance","revision","port","debug","process")}
             bad["process"]=json.loads(json.dumps(bad["process"]))
             bad["process"][0]["name"]="changed while running"
             denied("/api/settings","PUT",400,body=bad)
@@ -138,44 +153,359 @@ def smoke(exe, service):
             third=running("ping",second["root_pid"]); check(not alive(second["root_pid"]),"old root survived restart")
             act("stop"); wait(lambda:find("ping").get("phase")=="stopped")
             time.sleep(6); check(find("ping")["phase"]=="stopped","stop triggered retry")
-            update={k:settings[k] for k in ("revision","port","process")}
+            update={k:settings[k] for k in ("instance","revision","port","process")}
             update["process"]=json.loads(json.dumps(update["process"]))
             update["process"][0]["name"]="Ping edited"
             saved=api("/api/settings","PUT",update)
             check(saved["revision"]==settings["revision"]+1,"revision not incremented")
+            check(saved["instance"]==settings["instance"],"instance changed during save")
+            wrong_instance={**update,"revision":saved["revision"],"instance":"different-monitor"}
+            denied("/api/settings","PUT",409,body=wrong_instance)
             check(find("listener")["root_pid"]==listener["root_pid"],"unchanged process replaced")
             check(find("ping")["phase"]=="stopped","edit unexpectedly started process")
-            denied("/api/settings","PUT",400,body=update)
+            denied("/api/settings","PUT",409,body=update)
             check("Ping edited" in config.read_text(encoding="utf-8"),"edit not persisted")
             check("settings saved" in api("/api/diagnostics"),"diagnostic event missing")
             act("start"); fourth=running("ping")
-            if service:
-                command("sc.exe","stop","ProcessMonitor"); wait(lambda:service_state()==1)
-                check(not alive(fourth["root_pid"]) and not alive(listener["root_pid"]),"child survived SCM stop")
-                command("sc.exe","start","ProcessMonitor"); wait(lambda:service_state()==4)
-                fourth=running("ping",fourth["root_pid"]); listener=running("listener",listener["root_pid"]); wait(listener_ready)
-                check(find("ping")["name"]=="Ping edited","saved settings not restored")
-                command(str(exe),"uninstall-service"); installed=False
-                check(not alive(fourth["root_pid"]) and not alive(listener["root_pid"]),"child survived uninstall")
-            else:
-                proc.kill(); proc.wait(timeout=10)
-                wait(lambda:not alive(fourth["root_pid"]) and not alive(listener["root_pid"]))
-                proc=subprocess.Popen([str(exe),"run",str(config)])
-                fourth=running("ping"); listener=running("listener"); wait(listener_ready)
-                check(find("ping")["name"]=="Ping edited","saved settings not restored")
-                try: api("/api/quit","POST")
-                except OSError: pass
-                check(proc.wait(timeout=15)==0,"UI exit failed")
-                check(not alive(fourth["root_pid"]) and not alive(listener["root_pid"]),"child survived UI exit")
-            print("Smoke passed:", "LocalService" if service else "foreground")
+            proc.kill(); proc.wait(timeout=10)
+            wait(lambda:not alive(fourth["root_pid"]) and not alive(listener["root_pid"]))
+            proc=subprocess.Popen([str(exe),"run",str(config)])
+            fourth=running("ping"); listener=running("listener"); wait(listener_ready)
+            check(find("ping")["name"]=="Ping edited","saved settings not restored")
+            try: api("/api/quit","POST")
+            except OSError: pass
+            check(proc.wait(timeout=15)==0,"UI exit failed")
+            check(not alive(fourth["root_pid"]) and not alive(listener["root_pid"]),"child survived UI exit")
+            print("Foreground smoke passed")
         finally:
-            if installed:
-                subprocess.run([str(exe),"uninstall-service"],timeout=40,check=False)
             if proc and proc.poll() is None: proc.kill(); proc.wait(timeout=10)
             for log in root.glob("*.log"):
                 print(log.name, log.read_text(encoding="utf-8",errors="replace")[-2000:])
 
+def protected_object(path,data=None,allow_sibling_creation=False):
+    import msvcrt
+    class SecurityAttributes(ctypes.Structure):
+        _fields_=[("nLength",wintypes.DWORD),("lpSecurityDescriptor",ctypes.c_void_p),
+                  ("bInheritHandle",wintypes.BOOL)]
+    adv=ctypes.WinDLL("advapi32",use_last_error=True)
+    convert=adv.ConvertStringSecurityDescriptorToSecurityDescriptorW
+    convert.argtypes=[wintypes.LPCWSTR,wintypes.DWORD,ctypes.POINTER(ctypes.c_void_p),ctypes.c_void_p]
+    convert.restype=wintypes.BOOL
+    local_free=kernel.LocalFree
+    local_free.argtypes=[ctypes.c_void_p];local_free.restype=ctypes.c_void_p
+    create_dir=kernel.CreateDirectoryW
+    create_dir.argtypes=[wintypes.LPCWSTR,ctypes.POINTER(SecurityAttributes)]
+    create_dir.restype=wintypes.BOOL
+    create_file=kernel.CreateFileW
+    create_file.argtypes=[wintypes.LPCWSTR,wintypes.DWORD,wintypes.DWORD,
+        ctypes.POINTER(SecurityAttributes),wintypes.DWORD,wintypes.DWORD,wintypes.HANDLE]
+    create_file.restype=wintypes.HANDLE
+    flags="OICI" if data is None else ""
+    descriptor=ctypes.c_void_p()
+    sddl=f"O:BAG:BAD:P(A;{flags};FA;;;SY)(A;{flags};FA;;;BA)(A;{flags};0x1200a9;;;LS)"
+    if allow_sibling_creation:
+        check(data is None,"creation ACE only applies to directories")
+        sddl+="(A;;0x2;;;BU)"
+    if not convert(sddl,1,ctypes.byref(descriptor),None):raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        attr=SecurityAttributes(ctypes.sizeof(SecurityAttributes),descriptor,False)
+        if data is None:
+            if not create_dir(str(path),ctypes.byref(attr)):raise ctypes.WinError(ctypes.get_last_error())
+        else:
+            handle=create_file(str(path),0x40000000,0,ctypes.byref(attr),1,0x80,None)
+            if handle==ctypes.c_void_p(-1).value:raise ctypes.WinError(ctypes.get_last_error())
+            with os.fdopen(msvcrt.open_osfhandle(handle,os.O_BINARY|os.O_WRONLY),"wb") as file:file.write(data)
+    finally:local_free(descriptor)
+
+
+def protected_service_smoke(exe):
+    """Actual protected product-owned service provisioning and ownership.
+    Only the external operator staging directory is prepared by this test."""
+    import hashlib
+    import shutil
+    import tomllib
+    check(os.environ.get("GITHUB_ACTIONS")=="true" and os.environ.get("RUNNER_ENVIRONMENT")=="github-hosted",
+          "protected service test requires a disposable hosted runner")
+    program_files=Path(os.environ["ProgramFiles"])
+    product=program_files/"ProcessMonitor.Service"
+    check(not product.exists(),"refusing to alter an existing protected installation")
+    check(subprocess.run(["sc.exe","query","ProcessMonitor"],capture_output=True).returncode==1060,
+          "refusing to modify an existing service")
+    system=Path(os.environ["SystemRoot"])/"System32"
+    # Explicit native security descriptor on creation. icacls /setowner
+    # after inheritance removal failed with access denied on hosted runners.
+    # This fixture is external to the product-owned installation.
+    staged=program_files/("pm-operator-"+uuid.uuid4().hex)
+    image=staged/"process-monitor.exe"
+    source=staged/"config.toml"
+    fixed_port=port()
+    script=staged/"child.cmd"
+    child_name="pm-child-"+uuid.uuid4().hex+".exe"
+    protected_object(staged)
+    try:
+        protected_object(staged/child_name,(system/"PING.EXE").read_bytes())
+        protected_object(script,('@echo off\r\nstart "" /b "'+str(staged/child_name)+'" -n 120 127.0.0.1\r\n').encode("ascii"))
+        protected_object(image,exe.read_bytes())
+        writable_parent=staged/"sibling-creation"
+        protected_object(writable_parent,allow_sibling_creation=True)
+        insecure_image=writable_parent/"process-monitor.exe"
+        protected_object(insecure_image,exe.read_bytes())
+        rows=[f"port={fixed_port}",f'token="{secrets.token_hex(32)}"',"[[process]]",
+              'id="child"','name="Owned child tree"',f'program={json.dumps(str(script))}',
+              f'cwd={json.dumps(str(staged))}',"args=[]","autostart=true","autorestart=false"]
+        protected_object(source,("\n".join(rows)+"\n").encode("utf-8"))
+    except BaseException:
+        shutil.rmtree(staged)
+        raise
+    # Retain actual OS handles across stop/restart: a PID can be reused.
+    class ProcessEntry(ctypes.Structure):
+        _fields_=[("dwSize",wintypes.DWORD),("cntUsage",wintypes.DWORD),("th32ProcessID",wintypes.DWORD),
+            ("th32DefaultHeapID",ctypes.c_size_t),("th32ModuleID",wintypes.DWORD),("cntThreads",wintypes.DWORD),
+            ("th32ParentProcessID",wintypes.DWORD),("pcPriClassBase",wintypes.LONG),("dwFlags",wintypes.DWORD),
+            ("szExeFile",wintypes.WCHAR*260)]
+    snapshot=kernel.CreateToolhelp32Snapshot
+    snapshot.argtypes=[wintypes.DWORD,wintypes.DWORD];snapshot.restype=wintypes.HANDLE
+    first=kernel.Process32FirstW;next_entry=kernel.Process32NextW
+    for func in (first,next_entry):
+        func.argtypes=[wintypes.HANDLE,ctypes.POINTER(ProcessEntry)];func.restype=wintypes.BOOL
+    child_handles=[]
+    def owned_child():
+        handle=snapshot(2,0)
+        if handle==ctypes.c_void_p(-1).value:raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            e=ProcessEntry();e.dwSize=ctypes.sizeof(e)
+            found=[];ok=first(handle,ctypes.byref(e))
+            while ok:
+                if e.szExeFile.lower()==child_name.lower():found.append(e.th32ProcessID)
+                ok=next_entry(handle,ctypes.byref(e))
+            check(len(found)<=1,"overlapping service child generations")
+            if not found:return None
+            child_handle=kernel.OpenProcess(0x100000,False,found[0])
+            if not child_handle:raise ctypes.WinError(ctypes.get_last_error())
+            child_handles.append(child_handle)
+            return child_handle
+        finally:kernel.CloseHandle(handle)
+    def ended(handle):
+        check(kernel.WaitForSingleObject(handle,10000)==0,"actual service child survived termination")
+    installed=False
+    unrelated=False
+    def raw(*args):
+        return subprocess.run([str(x) for x in args],capture_output=True,text=True,timeout=40)
+    def failed(*args):
+        value=raw(*args)
+        check(value.returncode!=0,"unsafe operation unexpectedly succeeded")
+    try:
+        # Original tested binary in the user-writable checkout must not be
+        # registered as a privileged service image.
+        failed(exe,"install-service",source)
+        check(not product.exists(),"unsafe install created product storage")
+        failed(insecure_image,"install-service",source)
+        check(not product.exists(),"protected EXE in a sibling-writable directory was accepted")
+        # A colliding SCM name must not authorize replacement or deletion.
+        # This disposable registration is never started.
+        command("sc.exe","create","ProcessMonitor","binPath=",str(system/"PING.EXE"),"start=","demand")
+        unrelated=True
+        before=command("sc.exe","qc","ProcessMonitor")
+        failed(image,"install-service",source)
+        failed(image,"uninstall-service")
+        check(command("sc.exe","qc","ProcessMonitor")==before,"unrelated service registration was changed")
+        command("sc.exe","delete","ProcessMonitor")
+        unrelated=False
+        wait(lambda:raw("sc.exe","query","ProcessMonitor").returncode==1060)
+        command(str(image),"install-service",str(source))
+        installed=True
+        actual_image=product/"process-monitor.exe"
+        actual_config=product/"data"/"config.toml"
+        check(hashlib.sha256(actual_image.read_bytes()).digest()==hashlib.sha256(exe.read_bytes()).digest(),
+              "service image differs from tested binary")
+        check(actual_config.is_file(),"protected config was not created")
+        config=tomllib.loads(actual_config.read_text(encoding="utf-8"))
+        check(config["token"]!=tomllib.loads(source.read_text(encoding="utf-8"))["token"],
+              "service reused desktop/import token")
+        token=config["token"]
+        check(config["port"]==fixed_port,"service port changed")
+        qc=command("sc.exe","qc","ProcessMonitor")
+        check(str(actual_image).lower() in qc.lower() and str(actual_config).lower() in qc.lower()
+              and "LocalService".lower() in qc.lower() and "DEMAND_START" in qc,
+              "SCM image/account/start type mismatch")
+        # Independent ACL observation: no Users/Everyone/Authenticated Users
+        # grant in the private data directory; LocalService may not replace EXE.
+        acl_image=command("icacls",str(actual_image))
+        acl_data=command("icacls",str(product/"data"))
+        check("LOCAL SERVICE:(RX)" in acl_image.upper(),"image service permission not read/execute")
+        check("LOCAL SERVICE" in acl_data.upper() and not any(x in acl_data.upper() for x in
+              ("EVERYONE:","AUTHENTICATED USERS:","BUILTIN\\USERS:")),"service data ACL is not private")
+        failed(image,"install-service",source)
+        def api(path,method="GET",body=None,credential=token):
+            headers={"Authorization":"Bearer "+credential}
+            if body is not None:headers["Content-Type"]="application/json"
+            req=urllib.request.Request(f"http://127.0.0.1:{fixed_port}"+path,headers=headers,
+                data=None if body is None else json.dumps(body).encode(),method=method)
+            with urllib.request.urlopen(req,timeout=4) as response:return json.load(response)
+        def child():
+            item=api("/api/processes")[0]
+            return item if item.get("active_processes",0) and item.get("phase")=="running" else None
+        command("sc.exe","start","ProcessMonitor")
+        wait(lambda:service_state()==4)
+        wait(child)
+        initial_child=wait(owned_child)
+        try:api("/api/settings",credential=tomllib.loads(source.read_text(encoding="utf-8"))["token"])
+        except urllib.error.HTTPError as e:check(e.code==401,"import token was not rejected")
+        else:raise AssertionError("import token authenticated to service")
+        # Stop the old tree before changing it, then reject an unprotected
+        # workload and prove the on-disk configuration is unchanged.
+        api("/api/processes/child/stop","POST")
+        wait(lambda:api("/api/processes")[0]["active_processes"]==0)
+        ended(initial_child)
+        settings=api("/api/settings")
+        update={k:settings[k] for k in ("instance","revision","port","debug","process")}
+        update["process"][0]["program"]=str(exe)
+        before=actual_config.read_bytes()
+        try:api("/api/settings","PUT",update)
+        except urllib.error.HTTPError as e:check(e.code==400,"unprotected workload not rejected")
+        else:raise AssertionError("unprotected service workload accepted")
+        check(actual_config.read_bytes()==before,"rejected service change altered config")
+        update["process"][0]["program"]=str(script)
+        update["process"][0]["name"]="Persisted child"
+        api("/api/settings","PUT",update)
+        api("/api/processes/child/start","POST")
+        wait(child)
+        before_stop=wait(owned_child)
+        command("sc.exe","stop","ProcessMonitor");wait(lambda:service_state()==1)
+        ended(before_stop)
+        command("sc.exe","start","ProcessMonitor");wait(lambda:service_state()==4)
+        wait(child)
+        before_remove=wait(owned_child)
+        check(api("/api/settings")["process"][0]["name"]=="Persisted child","service persistence failed")
+        command(str(image),"uninstall-service");installed=False
+        ended(before_remove)
+        check(actual_config.is_file(),"uninstall removed service data")
+        check(raw("sc.exe","query","ProcessMonitor").returncode==1060,"own service not removed")
+        print("Protected LocalService provisioning, image identity, SCM and ACL checks, workload denial, persistence and data retention passed")
+    finally:
+        if installed:raw(image,"uninstall-service")
+        if unrelated:raw("sc.exe","delete","ProcessMonitor")
+        for handle in child_handles:kernel.CloseHandle(handle)
+        # Only the disposable fixture and newly created product-owned root.
+        if product.exists():shutil.rmtree(product)
+        shutil.rmtree(staged)
+
+def measure_idle(proc, exe):
+    """Native process measurements, silent tray, no managed workload or browser."""
+    import hashlib
+    class Counters(ctypes.Structure):
+        _fields_=[("cb",wintypes.DWORD),("PageFaultCount",wintypes.DWORD)]+[
+            (field,ctypes.c_size_t) for field in ("PeakWorkingSetSize","WorkingSetSize",
+            "QuotaPeakPagedPoolUsage","QuotaPagedPoolUsage","QuotaPeakNonPagedPoolUsage",
+            "QuotaNonPagedPoolUsage","PagefileUsage","PeakPagefileUsage","PrivateUsage")]
+    query=kernel.K32GetProcessMemoryInfo
+    query.argtypes=[wintypes.HANDLE,ctypes.POINTER(Counters),wintypes.DWORD]
+    query.restype=wintypes.BOOL
+    times=kernel.GetProcessTimes
+    times.argtypes=[wintypes.HANDLE]+[ctypes.POINTER(wintypes.FILETIME)]*4
+    times.restype=wintypes.BOOL
+    handle=kernel.OpenProcess(0x1000|0x0010,False,proc.pid)
+    if not handle:raise ctypes.WinError(ctypes.get_last_error())
+    def sample():
+        check(proc.poll() is None,"idle monitor exited")
+        c=Counters();c.cb=ctypes.sizeof(c)
+        if not query(handle,ctypes.byref(c),c.cb):raise ctypes.WinError(ctypes.get_last_error())
+        values=[wintypes.FILETIME() for _ in range(4)]
+        if not times(handle,*(ctypes.byref(v) for v in values)):raise ctypes.WinError(ctypes.get_last_error())
+        cpu=sum((v.dwHighDateTime<<32)|v.dwLowDateTime for v in values[2:])*1e-7
+        return dict(working_set_bytes=c.WorkingSetSize,private_bytes=c.PrivateUsage,cpu_seconds=cpu)
+    try:
+        time.sleep(5)
+        start=time.monotonic();before=sample()
+        time.sleep(60)
+        after=sample();elapsed=time.monotonic()-start
+        result=dict(mode="silent native tray, zero configured applications, no launched browser",
+            warmup_seconds=5,elapsed_seconds=elapsed,logical_processors=os.cpu_count(),
+            cpu_one_core_percent=100*(after["cpu_seconds"]-before["cpu_seconds"])/elapsed,
+            before=before,after=after,sha256=hashlib.sha256(exe.read_bytes()).hexdigest())
+        check(elapsed>=60 and result["cpu_one_core_percent"]>=0,"invalid idle measurement")
+        (Path("target")/"idle-footprint.json").write_text(json.dumps(result,indent=2),encoding="utf-8")
+        print("Native idle footprint:",json.dumps(result))
+    finally:kernel.CloseHandle(handle)
+
+def desktop_startup_smoke(exe):
+    """Native registry state and stored command execution, not a real logon."""
+    import shutil
+    import tomllib
+    import winreg
+    key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
+    name = "ProcessMonitor"
+    root = desktop_root()
+    check(not root.exists(), "refusing to alter existing desktop data")
+    def registered():
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path) as key:
+                return winreg.QueryValueEx(key, name)
+        except FileNotFoundError:
+            return None
+    check(registered() is None, "refusing to overwrite an existing Run registration")
+    env = {**os.environ}
+    env.pop("PM_NO_BROWSER", None)
+    proc = None
+    def endpoint():
+        if proc.poll() is not None:
+            raise AssertionError(f"silent login command exited: {proc.returncode}")
+        text = (root / "monitor.lock").read_text(encoding="utf-8")
+        if not text.endswith("\n") or len(text.splitlines()) != 3:
+            return None
+        url, pid, created = text.splitlines()
+        check(int(pid) == proc.pid and int(created) > 0, "wrong published process identity")
+        config = tomllib.loads((root / "config.toml").read_text(encoding="utf-8"))
+        base = url.split("#")[0].rstrip("/")
+        return base, config["token"]
+    def api(base, token, path, method="GET", body=None):
+        headers = {"Authorization": "Bearer " + token}
+        if body is not None: headers["Content-Type"] = "application/json"
+        request = urllib.request.Request(base + path, headers=headers, method=method,
+            data=None if body is None else json.dumps(body).encode())
+        with urllib.request.urlopen(request, timeout=4) as response:
+            return json.load(response)
+    try:
+        # The real login mode is silent without the CI browser opt-out.
+        proc = subprocess.Popen([str(exe), "--login"], env=env)
+        base, token = wait(endpoint)
+        get = lambda: api(base, token, "/api/startup")
+        update = lambda on, dash: api(base, token, "/api/startup", "PUT",
+            {"enabled": on, "open_dashboard": dash})
+        check(get()["state"] == "disabled", "startup enabled by default")
+        check(update(True, True)["open_dashboard"], "dashboard login registration failed")
+        check(registered() == (f'"{exe}" --login-dashboard', winreg.REG_SZ), "wrong dashboard Run value")
+        check(update(True, False)["state"] == "enabled", "silent login registration failed")
+        command, kind = registered()
+        check(kind == winreg.REG_SZ and command == f'"{exe}" --login', "wrong silent Run command")
+        api(base, token, "/api/quit", "POST")
+        check(proc.wait(timeout=15) == 0, "desktop shutdown failed")
+        check((root / "monitor.lock").read_bytes() == b"", "orderly shutdown left a published endpoint")
+        # Invoke exact stored registry command, not a reconstruction of arguments.
+        proc = subprocess.Popen(command, env=env)
+        base, token = wait(endpoint)
+        check(get()["state"] == "enabled" and not get()["open_dashboard"], "stored command did not start silent desktop")
+        check(update(False, False)["state"] == "disabled" and registered() is None, "disable did not remove Run value")
+        check(update(False, False)["state"] == "disabled", "disable is not idempotent")
+        check(api(base,token,"/api/settings")["process"]==[],"idle measurement must have no applications")
+        measure_idle(proc,exe)
+        api(base, token, "/api/quit", "POST")
+        check(proc.wait(timeout=15) == 0, "stored command shutdown failed")
+        check((root / "monitor.lock").read_bytes() == b"", "stored command shutdown left endpoint published")
+        print("Native HKCU Run registration, exact stored command launch and removal passed (not actual logon)")
+    finally:
+        if proc and proc.poll() is None:
+            proc.kill(); proc.wait(timeout=10)
+        value = registered()
+        if value and value[0] in (f'"{exe}" --login', f'"{exe}" --login-dashboard'):
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE) as key:
+                winreg.DeleteValue(key, name)
+        if root.exists(): shutil.rmtree(root)
+
 if __name__=="__main__":
     parser=argparse.ArgumentParser()
-    parser.add_argument("executable",type=Path); parser.add_argument("--service",action="store_true")
-    args=parser.parse_args(); smoke(args.executable.resolve(),args.service)
+    parser.add_argument("executable",type=Path); parser.add_argument("--service",action="store_true"); parser.add_argument("--desktop-startup",action="store_true")
+    args=parser.parse_args()
+    if args.desktop_startup: desktop_startup_smoke(args.executable.resolve())
+    elif args.service: protected_service_smoke(args.executable.resolve())
+    else: smoke(args.executable.resolve())
