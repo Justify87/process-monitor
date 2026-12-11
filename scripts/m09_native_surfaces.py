@@ -92,7 +92,7 @@ def cleanup(process):
     process.communicate(timeout=10)
 
 
-def product_tray_exit(process_pid, browser_window, still_running, wait_exit):
+def product_tray_exit(process_pid, browser_window, close_control, still_running, wait_exit):
     taskbar = find_window("Shell_TrayWnd", None)
     shell_pid = window_identity(taskbar)["pid"]
     name = "Process Monitor"
@@ -139,7 +139,8 @@ def product_tray_exit(process_pid, browser_window, still_running, wait_exit):
     until(lambda: not visible(dialog), "native exit cancellation did not dismiss confirmation")
     require(window_identity(browser_window["hwnd"]) == {k: browser_window[k] for k in ("hwnd", "pid", "session")},
             "browser window identity changed")
-    cli("product-browser-close", "ui", "send-keys", "alt+f4", "-w", str(browser_window["hwnd"]), "--via", "send-input", "--json")
+    # Target the actual native title-bar Close control, not a system-wide hotkey.
+    cli("product-browser-close", "ui", "click", close_control, "-w", str(browser_window["hwnd"]), "--type", "Button", "--json")
     until(lambda: not visible(browser_window["hwnd"]), "actual browser window did not close")
     require(still_running(), "closing browser stopped the desktop owner")
     if not search_icon(taskbar, name, "product-tray-after-cancel"):
@@ -445,7 +446,10 @@ def shell_case(exe):
         def wait_exit():
             value = W.DWORD()
             return wait(request.hProcess, 15000) == 0 and exit_code(request.hProcess, C.byref(value)) and value.value == 0
-        product_tray_exit(pid, owned_browser, lambda: wait(request.hProcess, 0) == 258, wait_exit)
+        chrome = observed[str(owned_browser["hwnd"])]["chrome"]
+        closes = [e["id"] for e in chrome if e["type"] == "Button" and e["name"] == "Close" and e["id"]]
+        require(len(closes) == 1, "actual browser title-bar Close control not uniquely resolved")
+        product_tray_exit(pid, owned_browser, closes[0], lambda: wait(request.hProcess, 0) == 258, wait_exit)
         summary["product_tray_exit_verified"] = True
     finally:
         log = root / "monitor.log"
