@@ -213,6 +213,15 @@ pub fn workload(p: &crate::config::ProcessConfig) -> Result<()> {
         let path = Path::new(value.trim_matches('"'));
         if path.is_absolute() {
             let _guard = protected(path).context("untrusted absolute service argument path")?;
+        } else {
+            ensure!(!path.has_root() && !path.components().any(|c| matches!(c, Component::Prefix(_) | Component::ParentDir)),
+                "service argument contains a drive-relative, rooted or parent-traversal path");
+            // Resolve existing relative resources in the already protected cwd.
+            // Unknown argument syntax remains an explicit operator responsibility.
+            let relative = p.cwd.join(path);
+            if relative.try_exists()? {
+                let _guard = protected(&relative).context("untrusted relative service argument path")?;
+            }
         }
     }
     Ok(())

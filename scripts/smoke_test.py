@@ -88,7 +88,7 @@ def service_state():
     match = re.search(r"STATE\s*:\s*(\d+)", result)
     return int(match.group(1)) if match else None
 
-def smoke(exe, service):
+def smoke(exe):
     with tempfile.TemporaryDirectory(prefix="pm-smoke-") as directory:
         root = Path(directory)
         config = root / "config.toml"
@@ -129,17 +129,8 @@ def smoke(exe, service):
             with socket.create_connection(("127.0.0.1",listener_port),timeout=.5): return True
         def act(action,id="ping"): return api(f"/api/processes/{id}/{action}","POST")
         proc=None
-        installed=False
         try:
-            if service:
-                command("icacls",str(root),"/grant","*S-1-5-19:(OI)(CI)M")
-                command("icacls",str(exe),"/grant","*S-1-5-19:RX")
-                command(str(exe),"install-service",str(config))
-                installed=True
-                command("sc.exe","start","ProcessMonitor")
-                wait(lambda: service_state()==4)
-            else:
-                proc=subprocess.Popen([str(exe),"run",str(config)])
+            proc=subprocess.Popen([str(exe),"run",str(config)])
             first=running("ping"); listener=running("listener"); wait(listener_ready)
             denied("/api/settings","GET",401,auth=False)
             denied("/api/settings","GET",403,origin="http://example.org")
@@ -176,28 +167,17 @@ def smoke(exe, service):
             check("Ping edited" in config.read_text(encoding="utf-8"),"edit not persisted")
             check("settings saved" in api("/api/diagnostics"),"diagnostic event missing")
             act("start"); fourth=running("ping")
-            if service:
-                command("sc.exe","stop","ProcessMonitor"); wait(lambda:service_state()==1)
-                check(not alive(fourth["root_pid"]) and not alive(listener["root_pid"]),"child survived SCM stop")
-                command("sc.exe","start","ProcessMonitor"); wait(lambda:service_state()==4)
-                fourth=running("ping",fourth["root_pid"]); listener=running("listener",listener["root_pid"]); wait(listener_ready)
-                check(find("ping")["name"]=="Ping edited","saved settings not restored")
-                command(str(exe),"uninstall-service"); installed=False
-                check(not alive(fourth["root_pid"]) and not alive(listener["root_pid"]),"child survived uninstall")
-            else:
-                proc.kill(); proc.wait(timeout=10)
-                wait(lambda:not alive(fourth["root_pid"]) and not alive(listener["root_pid"]))
-                proc=subprocess.Popen([str(exe),"run",str(config)])
-                fourth=running("ping"); listener=running("listener"); wait(listener_ready)
-                check(find("ping")["name"]=="Ping edited","saved settings not restored")
-                try: api("/api/quit","POST")
-                except OSError: pass
-                check(proc.wait(timeout=15)==0,"UI exit failed")
-                check(not alive(fourth["root_pid"]) and not alive(listener["root_pid"]),"child survived UI exit")
-            print("Smoke passed:", "LocalService" if service else "foreground")
+            proc.kill(); proc.wait(timeout=10)
+            wait(lambda:not alive(fourth["root_pid"]) and not alive(listener["root_pid"]))
+            proc=subprocess.Popen([str(exe),"run",str(config)])
+            fourth=running("ping"); listener=running("listener"); wait(listener_ready)
+            check(find("ping")["name"]=="Ping edited","saved settings not restored")
+            try: api("/api/quit","POST")
+            except OSError: pass
+            check(proc.wait(timeout=15)==0,"UI exit failed")
+            check(not alive(fourth["root_pid"]) and not alive(listener["root_pid"]),"child survived UI exit")
+            print("Foreground smoke passed")
         finally:
-            if installed:
-                subprocess.run([str(exe),"uninstall-service"],timeout=40,check=False)
             if proc and proc.poll() is None: proc.kill(); proc.wait(timeout=10)
             for log in root.glob("*.log"):
                 print(log.name, log.read_text(encoding="utf-8",errors="replace")[-2000:])
@@ -255,9 +235,11 @@ def protected_service_smoke(exe):
     source=staged/"config.toml"
     fixed_port=port()
     script=staged/"child.cmd"
+    child_name="pm-child-"+uuid.uuid4().hex+".exe"
     protected_object(staged)
     try:
-        protected_object(script,b'@echo off\r\nstart "" /b "%SystemRoot%\\System32\\PING.EXE" -n 120 127.0.0.1\r\n')
+        protected_object(staged/child_name,(system/"PING.EXE").read_bytes())
+        protected_object(script,('@echo off\r\nstart "" /b "'+str(staged/child_name)+'" -n 120 127.0.0.1\r\n').encode("ascii"))
         protected_object(image,exe.read_bytes())
         rows=[f"port={fixed_port}",f'token="{secrets.token_hex(32)}"',"[[process]]",
               'id="child"','name="Owned child tree"',f'program={json.dumps(str(script))}',
@@ -266,6 +248,36 @@ def protected_service_smoke(exe):
     except BaseException:
         shutil.rmtree(staged)
         raise
+    # Retain actual OS handles across stop/restart: a PID can be reused.
+    class ProcessEntry(ctypes.Structure):
+        _fields_=[("dwSize",wintypes.DWORD),("cntUsage",wintypes.DWORD),("th32ProcessID",wintypes.DWORD),
+            ("th32DefaultHeapID",ctypes.c_size_t),("th32ModuleID",wintypes.DWORD),("cntThreads",wintypes.DWORD),
+            ("th32ParentProcessID",wintypes.DWORD),("pcPriClassBase",wintypes.LONG),("dwFlags",wintypes.DWORD),
+            ("szExeFile",wintypes.WCHAR*260)]
+    snapshot=kernel.CreateToolhelp32Snapshot
+    snapshot.argtypes=[wintypes.DWORD,wintypes.DWORD];snapshot.restype=wintypes.HANDLE
+    first=kernel.Process32FirstW;next_entry=kernel.Process32NextW
+    for func in (first,next_entry):
+        func.argtypes=[wintypes.HANDLE,ctypes.POINTER(ProcessEntry)];func.restype=wintypes.BOOL
+    child_handles=[]
+    def owned_child():
+        handle=snapshot(2,0)
+        if handle==ctypes.c_void_p(-1).value:raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            e=ProcessEntry();e.dwSize=ctypes.sizeof(e)
+            found=[];ok=first(handle,ctypes.byref(e))
+            while ok:
+                if e.szExeFile.lower()==child_name.lower():found.append(e.th32ProcessID)
+                ok=next_entry(handle,ctypes.byref(e))
+            check(len(found)<=1,"overlapping service child generations")
+            if not found:return None
+            child_handle=kernel.OpenProcess(0x100000,False,found[0])
+            if not child_handle:raise ctypes.WinError(ctypes.get_last_error())
+            child_handles.append(child_handle)
+            return child_handle
+        finally:kernel.CloseHandle(handle)
+    def ended(handle):
+        check(kernel.WaitForSingleObject(handle,10000)==0,"actual service child survived termination")
     installed=False
     def raw(*args):
         return subprocess.run([str(x) for x in args],capture_output=True,text=True,timeout=40)
@@ -313,6 +325,7 @@ def protected_service_smoke(exe):
         command("sc.exe","start","ProcessMonitor")
         wait(lambda:service_state()==4)
         wait(child)
+        initial_child=wait(owned_child)
         try:api("/api/settings",credential=tomllib.loads(source.read_text(encoding="utf-8"))["token"])
         except urllib.error.HTTPError as e:check(e.code==401,"import token was not rejected")
         else:raise AssertionError("import token authenticated to service")
@@ -320,6 +333,7 @@ def protected_service_smoke(exe):
         # workload and prove the on-disk configuration is unchanged.
         api("/api/processes/child/stop","POST")
         wait(lambda:api("/api/processes")[0]["active_processes"]==0)
+        ended(initial_child)
         settings=api("/api/settings")
         update={k:settings[k] for k in ("instance","revision","port","debug","process")}
         update["process"][0]["program"]=str(exe)
@@ -333,19 +347,21 @@ def protected_service_smoke(exe):
         api("/api/settings","PUT",update)
         api("/api/processes/child/start","POST")
         wait(child)
-        # Observe independent OS child PID through the owned job via process
-        # listing is unnecessary; SCM stop must leave the fixed endpoint closed,
-        # and a new service instance must restore the persisted configuration.
+        before_stop=wait(owned_child)
         command("sc.exe","stop","ProcessMonitor");wait(lambda:service_state()==1)
+        ended(before_stop)
         command("sc.exe","start","ProcessMonitor");wait(lambda:service_state()==4)
         wait(child)
+        before_remove=wait(owned_child)
         check(api("/api/settings")["process"][0]["name"]=="Persisted child","service persistence failed")
         command(str(image),"uninstall-service");installed=False
+        ended(before_remove)
         check(actual_config.is_file(),"uninstall removed service data")
         check(raw("sc.exe","query","ProcessMonitor").returncode==1060,"own service not removed")
         print("Protected LocalService provisioning, image identity, SCM and ACL checks, workload denial, persistence and data retention passed")
     finally:
         if installed:raw(image,"uninstall-service")
+        for handle in child_handles:kernel.CloseHandle(handle)
         # Only the disposable fixture and newly created product-owned root.
         if product.exists():shutil.rmtree(product)
         shutil.rmtree(staged)
@@ -468,4 +484,4 @@ if __name__=="__main__":
     args=parser.parse_args()
     if args.desktop_startup: desktop_startup_smoke(args.executable.resolve())
     elif args.service: protected_service_smoke(args.executable.resolve())
-    else: smoke(args.executable.resolve(),False)
+    else: smoke(args.executable.resolve())
