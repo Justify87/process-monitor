@@ -101,6 +101,16 @@ mod browser_tests {
     }
 }
 
+pub fn open_data_folder(folder: &Path) -> Result<()> {
+    ensure!(folder.is_absolute() && folder.is_dir(), "Monitor data directory is unavailable");
+    let verb = wide(OsStr::new("open"));
+    let folder = wide(folder.as_os_str());
+    let result = unsafe { ShellExecuteW(null_mut(), verb.as_ptr(), folder.as_ptr(),
+        std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
+    ensure!(result as isize > 32, "Windows could not open the monitor data folder (code {})", result as isize);
+    Ok(())
+}
+
 pub fn show_error(error: &str) {
     let title = wide(OsStr::new("Process Monitor"));
     let message = wide(OsStr::new(error));

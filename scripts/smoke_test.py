@@ -350,6 +350,44 @@ def protected_service_smoke(exe):
         if product.exists():shutil.rmtree(product)
         shutil.rmtree(staged)
 
+def measure_idle(proc, exe):
+    """Native process measurements, silent tray, no managed workload or browser."""
+    import hashlib
+    class Counters(ctypes.Structure):
+        _fields_=[("cb",wintypes.DWORD),("PageFaultCount",wintypes.DWORD)]+[
+            (field,ctypes.c_size_t) for field in ("PeakWorkingSetSize","WorkingSetSize",
+            "QuotaPeakPagedPoolUsage","QuotaPagedPoolUsage","QuotaPeakNonPagedPoolUsage",
+            "QuotaNonPagedPoolUsage","PagefileUsage","PeakPagefileUsage","PrivateUsage")]
+    query=kernel.K32GetProcessMemoryInfo
+    query.argtypes=[wintypes.HANDLE,ctypes.POINTER(Counters),wintypes.DWORD]
+    query.restype=wintypes.BOOL
+    times=kernel.GetProcessTimes
+    times.argtypes=[wintypes.HANDLE]+[ctypes.POINTER(wintypes.FILETIME)]*4
+    times.restype=wintypes.BOOL
+    handle=kernel.OpenProcess(0x1000|0x0010,False,proc.pid)
+    if not handle:raise ctypes.WinError(ctypes.get_last_error())
+    def sample():
+        check(proc.poll() is None,"idle monitor exited")
+        c=Counters();c.cb=ctypes.sizeof(c)
+        if not query(handle,ctypes.byref(c),c.cb):raise ctypes.WinError(ctypes.get_last_error())
+        values=[wintypes.FILETIME() for _ in range(4)]
+        if not times(handle,*(ctypes.byref(v) for v in values)):raise ctypes.WinError(ctypes.get_last_error())
+        cpu=sum((v.dwHighDateTime<<32)|v.dwLowDateTime for v in values[2:])*1e-7
+        return dict(working_set_bytes=c.WorkingSetSize,private_bytes=c.PrivateUsage,cpu_seconds=cpu)
+    try:
+        time.sleep(5)
+        start=time.monotonic();before=sample()
+        time.sleep(60)
+        after=sample();elapsed=time.monotonic()-start
+        result=dict(mode="silent native tray, zero configured applications, no launched browser",
+            warmup_seconds=5,elapsed_seconds=elapsed,logical_processors=os.cpu_count(),
+            cpu_one_core_percent=100*(after["cpu_seconds"]-before["cpu_seconds"])/elapsed,
+            before=before,after=after,sha256=hashlib.sha256(exe.read_bytes()).hexdigest())
+        check(elapsed>=60 and result["cpu_one_core_percent"]>=0,"invalid idle measurement")
+        (Path("target")/"idle-footprint.json").write_text(json.dumps(result,indent=2),encoding="utf-8")
+        print("Native idle footprint:",json.dumps(result))
+    finally:kernel.CloseHandle(handle)
+
 def desktop_startup_smoke(exe):
     """Native registry state and stored command execution, not a real logon."""
     import shutil
@@ -409,6 +447,8 @@ def desktop_startup_smoke(exe):
         check(get()["state"] == "enabled" and not get()["open_dashboard"], "stored command did not start silent desktop")
         check(update(False, False)["state"] == "disabled" and registered() is None, "disable did not remove Run value")
         check(update(False, False)["state"] == "disabled", "disable is not idempotent")
+        check(api(base,token,"/api/settings")["process"]==[],"idle measurement must have no applications")
+        measure_idle(proc,exe)
         api(base, token, "/api/quit", "POST")
         check(proc.wait(timeout=15) == 0, "stored command shutdown failed")
         check((root / "monitor.lock").read_bytes() == b"", "stored command shutdown left endpoint published")

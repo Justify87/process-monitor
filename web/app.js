@@ -333,6 +333,7 @@ async function loadView(name,id=null){
     renderGeneral(s,startup,error);
   }else if(name==='about'){
     const info=await request('/api/about');
+    clearDraft();canQuit(s);
     $('about-version').textContent='Version '+info.version;
     $('about-license').textContent=info.license;
     $('about-dependencies').textContent=info.dependencies;
@@ -344,6 +345,7 @@ async function loadView(name,id=null){
     clearDraft();selectedLog=id;canQuit(s);
     $('log-title').textContent=entry?entry.name+' — application log':'Diagnostics';
     $('log-location').textContent=entry?s.log_path.replace(/monitor\.log$/,'logs\\process-'+id+'.log'):s.log_path;
+    $('open-data').hidden=!s.desktop;
     $('diagnostic-log').textContent=log;showPanel('diagnostics');
   }
 }
@@ -357,6 +359,7 @@ $('reload-settings').onclick=()=>navigate('settings',null,true);
 $('show-service').onclick=()=>navigate('service');$('refresh-service').onclick=()=>navigate('service',null,true);
 $('show-about').onclick=()=>navigate('about');
 $('show-diagnostics').onclick=()=>diagnostics();$('monitor-log').onclick=()=>diagnostics();$('refresh-log').onclick=()=>diagnostics(selectedLog);
+$('open-data').onclick=()=>exclusive('Opening monitor data folder…',async()=>{await request('/api/diagnostics/open-data','POST');notice('Data folder opened.','success');});
 $('copy-log').onclick=()=>exclusive('Copying log…',async()=>{await navigator.clipboard.writeText($('diagnostic-log').textContent);notice('Log copied.','success');});
 $('quit').onclick=()=>{
   if(busy||!confirm('Exit Process Monitor and stop all managed applications?'+(dirty()?' Unsaved changes will be discarded.':'')))return;

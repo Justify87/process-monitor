@@ -51,6 +51,6 @@ if __name__=="__main__":
         path.write_bytes(value)
     elif not sys.argv[1:]:
         if path.read_bytes()!=value:
-            raise SystemExit("Third-party notices differ from exact locked dependency sources; regenerate and review")
+            raise SystemExit("Third-party notices differ from exact locked dependency sources; regenerate and review: committed "+hashlib.sha256(path.read_bytes()).hexdigest()+", expected "+hashlib.sha256(value).hexdigest())
         print("Third-party notices match the locked package sources")
     else:raise SystemExit("Unknown license verification option")

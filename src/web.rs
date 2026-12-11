@@ -88,8 +88,10 @@ async fn guard(State(app): State<Shared>, req: Request, next: Next) -> Response 
     response
 }
 
-async fn about() -> Json<serde_json::Value> {
-    Json(serde_json::json!({"version": env!("CARGO_PKG_VERSION"), "license": include_str!("../LICENSE"), "dependencies": include_str!("../THIRD_PARTY_NOTICES.txt")}))
+#[derive(Serialize)]
+struct About { version: &'static str, license: &'static str, dependencies: &'static str }
+async fn about() -> Json<About> {
+    Json(About { version: env!("CARGO_PKG_VERSION"), license: include_str!("../LICENSE"), dependencies: include_str!("../THIRD_PARTY_NOTICES.txt") })
 }
 
 async fn index() -> Html<&'static str> { Html(include_str!("../web/index.html")) }
@@ -205,6 +207,16 @@ async fn diagnostic_status() -> Json<DiagnosticStatus> {
     Json(DiagnosticStatus { lost_writes: crate::diagnostics::lost_writes() })
 }
 
+async fn open_data(State(app): State<Shared>) -> Response {
+    if app.mode != Mode::Desktop { return StatusCode::NOT_FOUND.into_response(); }
+    if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
+    let Some(folder) = app.config_path.parent().map(Path::to_owned) else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
+    match tokio::task::spawn_blocking(move || crate::desktop::open_data_folder(&folder)).await {
+        Ok(Ok(())) => Json(true).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
 async fn diagnostic_log(State(app): State<Shared>) -> Response {
     tail_log(&app.config_path.with_file_name("monitor.log"))
 }
@@ -350,6 +362,7 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         .route("/api/processes", get(list))
         .route("/api/settings", get(get_settings).put(save_settings))
         .route("/api/diagnostics", get(diagnostic_log))
+        .route("/api/diagnostics/open-data", post(open_data))
         .route("/api/diagnostics/status", get(diagnostic_status))
         .route("/api/processes/{id}/log", get(process_log))
         .route("/api/picker/{kind}", post(choose_path))
