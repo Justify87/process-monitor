@@ -60,6 +60,10 @@ fn run(interactive: bool) -> anyhow::Result<()> {
         println!("process-monitor {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    if mode.as_deref() == Some(OsStr::new("--licenses")) && args.next().is_none() {
+        print!("{}\n{}", include_str!("../LICENSE"), include_str!("../THIRD_PARTY_NOTICES.txt"));
+        return Ok(());
+    }
     if mode.as_deref() == Some(OsStr::new("uninstall-service")) && args.next().is_none() {
         return service::uninstall();
     }

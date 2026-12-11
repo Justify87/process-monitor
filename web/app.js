@@ -43,9 +43,9 @@ function clearDraft(){
 }
 function showPanel(name){
   panel=name;
-  history.replaceState(null,'',location.pathname+(['settings','service','diagnostics'].includes(name)?'?view='+name:''));
-  for(const p of ['process','editor','settings','service','diagnostics'])$(p+'-panel').hidden=p!==name;
-  for(const [id,p] of [['show-processes','process'],['show-settings','settings'],['show-service','service'],['show-diagnostics','diagnostics']]){
+  history.replaceState(null,'',location.pathname+(['settings','service','diagnostics','about'].includes(name)?'?view='+name:''));
+  for(const p of ['process','editor','settings','service','diagnostics','about'])$(p+'-panel').hidden=p!==name;
+  for(const [id,p] of [['show-processes','process'],['show-settings','settings'],['show-service','service'],['show-diagnostics','diagnostics'],['show-about','about']]){
     if(p===name||(name==='editor'&&p==='process'))$(id).setAttribute('aria-current','page');else $(id).removeAttribute('aria-current');
   }
 }
@@ -119,7 +119,7 @@ async function connect(value,initial=null){
     const rows=await request('/api/processes','GET',undefined,undefined,value);
     remember(value);canQuit(s);render(rows);connected();
     notice('Connected.');
-    if(['settings','service','diagnostics'].includes(initial))await loadView(initial);
+    if(['settings','service','diagnostics','about'].includes(initial))await loadView(initial);
   });
 }
 $('login-form').onsubmit=e=>{e.preventDefault();const value=$('token').value.trim();$('token').value='';connect(value);};
@@ -331,6 +331,12 @@ async function loadView(name,id=null){
     let startup=null,error=null;
     if(s.desktop){try{startup=await request('/api/startup');}catch(e){error=e.message;}}
     renderGeneral(s,startup,error);
+  }else if(name==='about'){
+    const info=await request('/api/about');
+    $('about-version').textContent='Version '+info.version;
+    $('about-license').textContent=info.license;
+    $('about-dependencies').textContent=info.dependencies;
+    showPanel('about');
   }else if(name==='diagnostics'){
     const entry=id?s.process.find(p=>p.id===id):null;
     if(id&&!entry)throw new Error('Application no longer exists.');
@@ -349,6 +355,7 @@ function diagnostics(id=null){return navigate('diagnostics',id,true);}
 $('show-processes').onclick=()=>navigate('process');$('show-settings').onclick=()=>navigate('settings');
 $('reload-settings').onclick=()=>navigate('settings',null,true);
 $('show-service').onclick=()=>navigate('service');$('refresh-service').onclick=()=>navigate('service',null,true);
+$('show-about').onclick=()=>navigate('about');
 $('show-diagnostics').onclick=()=>diagnostics();$('monitor-log').onclick=()=>diagnostics();$('refresh-log').onclick=()=>diagnostics(selectedLog);
 $('copy-log').onclick=()=>exclusive('Copying log…',async()=>{await navigator.clipboard.writeText($('diagnostic-log').textContent);notice('Log copied.','success');});
 $('quit').onclick=()=>{
@@ -360,7 +367,7 @@ $('quit').onclick=()=>{
 };
 window.addEventListener('beforeunload',event=>{if(dirty()||busy||pickerPending){event.preventDefault();event.returnValue='';}});
 const initialView=new URLSearchParams(location.search).get('view'),fragment=location.hash.slice(1);
-if(location.hash||location.search)history.replaceState(null,'',location.pathname+(['settings','service','diagnostics'].includes(initialView)?'?view='+initialView:''));
+if(location.hash||location.search)history.replaceState(null,'',location.pathname+(['settings','service','diagnostics','about'].includes(initialView)?'?view='+initialView:''));
 let credential=/^[0-9a-f]{64}$/i.test(fragment)?fragment:'';
 if(!credential){try{credential=sessionStorage.getItem('pm-token')||'';}catch{}}
 if(credential)connect(credential,initialView);

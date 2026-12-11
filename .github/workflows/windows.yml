@@ -38,8 +38,8 @@ jobs:
           persist-credentials: false
       - name: Rust toolchain
         run: rustup update stable --no-self-update
-      - name: Discover exact locked dependency notices (temporary)
-        run: python scripts/licenses.py --discover
+      - name: Verify exact locked dependency notices
+        run: python scripts/licenses.py
       - name: Unit and process-tree tests
         run: cargo +stable test --locked
       - name: Release build

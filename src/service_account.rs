@@ -58,12 +58,17 @@ pub fn sid_for(name: &OsStr) -> Result<String> {
     Ok(value)
 }
 fn token_info(handle: HANDLE, class: TOKEN_INFORMATION_CLASS) -> Result<Vec<usize>> {
-    let mut bytes = 0;
-    unsafe { GetTokenInformation(handle, class, null_mut(), 0, &mut bytes); }
-    ensure!(bytes != 0 && bytes <= 1024 * 1024, "query Windows token size");
+    let mut bytes = 0u32;
+    let probe = unsafe { GetTokenInformation(handle, class, null_mut(), 0, &mut bytes) };
+    let error = std::io::Error::last_os_error();
+    ensure!(probe == 0 && error.raw_os_error() == Some(122) && bytes != 0 && bytes <= 1024 * 1024,
+        "query Windows token size (class {class}): {error}");
     let mut values = vec![0usize; (bytes as usize).div_ceil(size_of::<usize>())];
-    ensure!(unsafe { GetTokenInformation(handle, class, values.as_mut_ptr().cast(),
-        (values.len() * size_of::<usize>()) as u32, &mut bytes) } != 0, "query Windows token");
+    let mut written = 0u32;
+    if unsafe { GetTokenInformation(handle, class, values.as_mut_ptr().cast(), bytes, &mut written) } == 0 {
+        return Err(std::io::Error::last_os_error()).context(format!("query Windows token (class {class})"));
+    }
+    ensure!(written <= bytes, "invalid Windows token size");
     Ok(values)
 }
 fn current_token() -> Result<OwnedHandle> {
@@ -74,8 +79,13 @@ fn current_token() -> Result<OwnedHandle> {
 }
 pub fn require_elevated() -> Result<()> {
     let token = current_token()?;
-    let info = token_info(token.as_raw_handle(), TokenElevation)?;
-    ensure!(unsafe { (*info.as_ptr().cast::<TOKEN_ELEVATION>()).TokenIsElevated } != 0,
+    let mut info: TOKEN_ELEVATION = unsafe { zeroed() };
+    let mut written = 0u32;
+    if unsafe { GetTokenInformation(token.as_raw_handle(), TokenElevation, (&mut info as *mut TOKEN_ELEVATION).cast(),
+        size_of::<TOKEN_ELEVATION>() as u32, &mut written) } == 0 {
+        return Err(std::io::Error::last_os_error()).context("query Windows token elevation");
+    }
+    ensure!(written as usize == size_of::<TOKEN_ELEVATION>() && info.TokenIsElevated != 0,
         "This native service operation requires administrator elevation");
     Ok(())
 }

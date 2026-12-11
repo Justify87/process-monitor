@@ -1,9 +1,8 @@
 """Deterministic notices from the exact Cargo.lock-resolved package sources.
 
-The temporary --discover mode returns public license texts for initial review.
-The permanent check will compare the reviewed committed notice to this output.
+Use --write after an intentional Cargo.lock change, review the notice diff,
+then commit it with the dependency update. CI checks exact source notices.
 """
-import base64
 import hashlib
 import json
 from pathlib import Path
@@ -47,16 +46,11 @@ def generate():
 
 if __name__=="__main__":
     value=generate()
-    if sys.argv[1:]==["--discover"]:
-        path=root/"target"/"third-party-notices.txt"
-        path.parent.mkdir(exist_ok=True)
+    path=root/"THIRD_PARTY_NOTICES.txt"
+    if sys.argv[1:]==["--write"]:
         path.write_bytes(value)
-        encoded=base64.b64encode(value).decode("ascii")
-        print("M09-NOTICE-SHA256:"+hashlib.sha256(value).hexdigest())
-        for i in range(0,len(encoded),4000):print("M09-NOTICE-BASE64:"+encoded[i:i+4000])
-        print("M09-NOTICE-END")
     elif not sys.argv[1:]:
-        if (root/"THIRD_PARTY_NOTICES.txt").read_bytes()!=value:
-            raise SystemExit("Third-party notices differ from exact locked dependency sources")
+        if path.read_bytes()!=value:
+            raise SystemExit("Third-party notices differ from exact locked dependency sources; regenerate and review")
         print("Third-party notices match the locked package sources")
     else:raise SystemExit("Unknown license verification option")

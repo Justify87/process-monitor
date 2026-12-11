@@ -18,6 +18,7 @@
   <button id="show-settings">Settings</button>
   <button id="show-service">Windows Service</button>
   <button id="show-diagnostics">Diagnostics</button>
+  <button id="show-about">About</button>
   <button id="quit" class="exit" hidden>Exit monitor</button>
 </nav>
 <section id="process-panel" aria-labelledby="process-heading">
@@ -82,5 +83,9 @@
   <div class="section-title"><div><h2 id="log-title">Diagnostics</h2><p id="log-location" class="muted path"></p></div><div class="controls"><button id="monitor-log">Monitor log</button><button id="refresh-log">Refresh log</button><button id="copy-log">Copy log</button></div></div>
   <p class="muted note">Monitor log: 2 MiB current + 2 MiB previous. Application stdout/stderr is append-only; archive it while the application is stopped.</p>
   <pre id="diagnostic-log" tabindex="0" aria-label="Recent log entries"></pre>
+</section>
+<section id="about-panel" hidden aria-labelledby="about-heading">
+  <h2 id="about-heading">About Process Monitor</h2>
+  <section class="surface"><h3 id="about-version">Version</h3><p>Standalone local Windows process supervisor. MIT licensed.</p><details><summary>Process Monitor license</summary><pre id="about-license"></pre></details><details><summary>Third-party notices</summary><pre id="about-dependencies"></pre></details></section>
 </section>
 </section></main></body></html>

@@ -88,6 +88,10 @@ async fn guard(State(app): State<Shared>, req: Request, next: Next) -> Response 
     response
 }
 
+async fn about() -> Json<serde_json::Value> {
+    Json(serde_json::json!({"version": env!("CARGO_PKG_VERSION"), "license": include_str!("../LICENSE"), "dependencies": include_str!("../THIRD_PARTY_NOTICES.txt")}))
+}
+
 async fn index() -> Html<&'static str> { Html(include_str!("../web/index.html")) }
 async fn js() -> impl IntoResponse { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../web/app.js")) }
 async fn css() -> impl IntoResponse { ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], include_str!("../web/style.css")) }
@@ -342,6 +346,7 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         .route("/", get(index))
         .route("/app.js", get(js))
         .route("/style.css", get(css))
+        .route("/api/about", get(about))
         .route("/api/processes", get(list))
         .route("/api/settings", get(get_settings).put(save_settings))
         .route("/api/diagnostics", get(diagnostic_log))
