@@ -103,11 +103,14 @@ def current_tray(label, still_running):
                     return found
         return None
 
-    # Browser/menu dismissal can leave a transient overflow HWND behind.
-    # Do not reuse it: wait for dismissal before opening a fresh surface.
-    until(lambda: not any("overflow" in item["class"].lower()
-                          for item in windows(shell_pid)),
-          "previous tray overflow did not dismiss")
+    # The shell may leave the overflow open after an owner exits. Close
+    # the actual open surface via its toggle before resolving a fresh one.
+    def open_overflow():
+        return any("overflow" in item["class"].lower() for item in windows(shell_pid))
+    if open_overflow():
+        cli(label+"-overflow-dismiss","ui","click","Show Hidden Icons",
+            "-w",str(taskbar),"--type","Button","--json")
+    until(lambda: not open_overflow(), "previous tray overflow did not dismiss")
     cli(label + "-overflow-open", "ui", "click", "Show Hidden Icons",
         "-w", str(taskbar), "--type", "Button", "--json")
     return until(lambda: overflow() or search_icon(taskbar, name, label + "-taskbar-search"),
@@ -341,7 +344,7 @@ class ShellExecuteInfo(C.Structure):
                 ("dwHotKey", W.DWORD), ("hIcon", W.HANDLE), ("hProcess", W.HANDLE)]
 
 
-def image_name(pid):
+def image_path(pid):
     handle = open_process(0x1000, False, pid)
     if not handle:
         return None
@@ -349,10 +352,46 @@ def image_name(pid):
         size = W.DWORD(32768)
         path = C.create_unicode_buffer(size.value)
         if process_image(handle, 0, path, C.byref(size)):
-            return Path(path.value).name.lower()
+            return Path(path.value)
         return None
     finally:
         close_handle(handle)
+
+
+def image_name(pid):
+    path = image_path(pid)
+    return path.name.lower() if path else None
+
+
+def service_consent(images, label, choice, credential_cancel=False):
+    """Drive the real elevated helper's native confirmation/credential dialog.
+    The Playwright caller owns the browser event and refreshed state.
+    No password or credential value is inspected or recorded.
+    """
+    allowed = {str(p).casefold() for p in images}
+    def locate(title, pid=None):
+        def find():
+            found = []
+            for w in windows(pid):
+                if w["title"] != title:
+                    continue
+                actual = image_path(w["pid"])
+                if actual and str(actual).casefold() in allowed:
+                    found.append(w)
+            require(len(found) <= 1, "ambiguous product service dialog")
+            return found[0] if found else None
+        return until(find,"actual native service dialog missing: "+title)
+    confirmation = locate("Process Monitor — Windows service")
+    hwnd = confirmation["hwnd"]
+    capture(label+"-confirm", hwnd)
+    cli(label+"-decision","ui","click",choice,"-w",str(hwnd),"--type","Button","--json")
+    until(lambda:not visible(hwnd),"native service consent did not dismiss")
+    if credential_cancel:
+        credentials = locate("Process Monitor — dedicated service account",confirmation["pid"])
+        hwnd = credentials["hwnd"]
+        capture(label+"-credentials",hwnd)
+        cli(label+"-credential-cancel","ui","click","Cancel","-w",str(hwnd),"--type","Button","--json")
+        until(lambda:not visible(hwnd),"native credential cancellation did not dismiss")
 
 
 def shell_case(exe):

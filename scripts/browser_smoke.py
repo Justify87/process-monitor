@@ -1,5 +1,6 @@
 """Real Chromium UI test against the release EXE's no-argument startup."""
 import os
+import uuid
 from pathlib import Path
 import socket
 import subprocess
@@ -10,8 +11,8 @@ import tomllib
 import urllib.request
 import urllib.parse
 from playwright.sync_api import sync_playwright, expect
-from smoke_test import wait, desktop_root
-from m09_native_surfaces import choose_picker
+from smoke_test import wait, desktop_root, protected_object
+from m09_native_surfaces import choose_picker, service_consent
 
 exe=Path(sys.argv[1]).resolve()
 def main():
@@ -116,7 +117,9 @@ def main():
             expect(page.locator("#about-version")).to_contain_text("Version ")
             expect(page.locator("#about-license")).to_contain_text("MIT License")
             expect(page.locator("#about-dependencies")).to_contain_text("matchit")
+            page.screenshot(path="desktop-about.png",full_page=True)
             page.locator("#show-diagnostics").click()
+            page.screenshot(path="desktop-diagnostics.png",full_page=True)
             page.get_by_role("button",name="Applications",exact=True).click()
             page.get_by_role("button",name="Edit",exact=True).click()
             expect(page.locator('[data-key="name"]')).to_have_value("Ping from UI")
@@ -185,6 +188,7 @@ def main():
             expect(page.get_by_role("button",name="Install with LocalService")).to_be_disabled()
             expect(page.locator("#service-source")).to_contain_text("Administrators/SYSTEM")
             expect(page.locator("#service-source")).to_contain_text("No service will be installed from the current location.")
+            page.screenshot(path="desktop-service-untrusted.png",full_page=True)
             page.get_by_role("button",name="Applications",exact=True).click()
             page.set_viewport_size({"width":390,"height":844})
             page.emulate_media(color_scheme="dark")
@@ -217,6 +221,58 @@ def main():
             page.once("dialog",lambda dialog:dialog.accept())
             page.get_by_role("button",name="Exit monitor").click()
             assert proc.wait(timeout=15)==0
+            # Actual service consent wiring needs a trusted operator-staged
+            # copy of the exact tested EXE. The service-specific OS contracts
+            # are independently owned by the native integration tests.
+            assert os.environ.get("GITHUB_ACTIONS")=="true" and os.environ.get("RUNNER_ENVIRONMENT")=="github-hosted"
+            program_files=Path(os.environ["ProgramFiles"])
+            product=program_files/"ProcessMonitor.Service"
+            stage=program_files/("pm-ui-"+uuid.uuid4().hex)
+            image=stage/"process-monitor.exe"
+            assert not product.exists()
+            assert subprocess.run(["sc.exe","query","ProcessMonitor"],capture_output=True).returncode==1060
+            protected_object(stage)
+            try:
+                protected_object(image,exe.read_bytes())
+                proc=subprocess.Popen([str(image)],env=env)
+                page.goto(wait(ready))
+                expect(page.locator("#dashboard")).to_be_visible(timeout=15000)
+                page.get_by_role("button",name="Windows Service",exact=True).click()
+                expect(page.locator("#service-state")).to_have_text("Not installed")
+                local=page.get_by_role("button",name="Install with LocalService")
+                dedicated=page.get_by_role("button",name="Use dedicated account")
+                expect(local).to_be_enabled()
+                expect(dedicated).to_be_enabled()
+                page.screenshot(path="desktop-service-trusted.png",full_page=True)
+                def act(button,label,choice,credential_cancel=False):
+                    button.click()
+                    expect(page.locator("#operation")).to_contain_text("Waiting for native")
+                    service_consent([image,product/"process-monitor.exe"],label,choice,credential_cancel)
+                    expect(page.locator("#message")).to_contain_text("Native operation cancelled" if choice=="No" or credential_cancel else "Native operation completed",timeout=30000)
+                act(local,"service-install-cancel","No")
+                expect(page.locator("#service-state")).to_have_text("Not installed")
+                act(dedicated,"service-dedicated-cancel","Yes",True)
+                expect(page.locator("#service-state")).to_have_text("Not installed")
+                act(local,"service-install-local","Yes")
+                expect(page.locator("#service-state")).to_have_text("Stopped")
+                expect(page.locator("#service-account")).to_contain_text("LocalService",ignore_case=True)
+                expect(page.locator("#service-start-type")).to_contain_text("manual")
+                expect(page.get_by_role("button",name="Start service")).to_be_enabled()
+                expect(page.get_by_role("button",name="Stop service")).to_be_disabled()
+                page.screenshot(path="desktop-service-installed.png",full_page=True)
+                act(page.get_by_role("button",name="Remove service"),"service-remove","Yes")
+                expect(page.locator("#service-state")).to_have_text("Not installed")
+                page.once("dialog",lambda dialog:dialog.accept())
+                page.get_by_role("button",name="Exit monitor").click()
+                assert proc.wait(timeout=15)==0
+                print("Browser-triggered native service consent, credential cancellation, installation and removal verified",flush=True)
+            finally:
+                if proc.poll() is None: proc.kill();proc.wait(timeout=10)
+                if product.exists():
+                    if subprocess.run(["sc.exe","query","ProcessMonitor"],capture_output=True).returncode!=1060:
+                        subprocess.run([str(image),"uninstall-service"],check=True,timeout=40)
+                    shutil.rmtree(product)
+                shutil.rmtree(stage)
             browser.close()
         print("No-argument startup, automatic and occupied preferred ports, reopened instance and real browser CRUD passed")
     finally:

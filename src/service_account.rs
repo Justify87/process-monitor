@@ -48,10 +48,23 @@ pub fn sid_for(name: &OsStr) -> Result<String> {
     let mut sid = vec![0usize; 128];
     let mut domain = vec![0u16; 1024];
     let (mut n, mut d, mut kind) = ((sid.len() * size_of::<usize>()) as u32, domain.len() as u32, 0);
-    let account = wide(name);
-    ensure!(unsafe { LookupAccountNameW(null(), account.as_ptr(), sid.as_mut_ptr().cast(), &mut n,
-        domain.as_mut_ptr(), &mut d, &mut kind) } != 0, "resolve registered service account");
-    ensure!(kind == SidTypeUser && os(&domain).eq_ignore_ascii_case(&computer()?),
+    // SCM may return the local-account spelling .\\User instead of the
+    // canonical MACHINE\\User. Resolve the local name, then verify the
+    // returned domain and account kind; never accept an arbitrary domain.
+    let machine = computer()?;
+    let typed = name.to_str().context("non-Unicode registered account")?;
+    let local = match typed.split_once('\\') {
+        Some((domain, user)) if domain == "." || OsStr::new(domain).eq_ignore_ascii_case(&machine) => user,
+        None => typed,
+        _ => anyhow::bail!("registered service account is not a local user"),
+    };
+    ensure!(!local.is_empty() && !local.contains(['\\', '@', '\0']), "invalid registered local account");
+    let account = wide(OsStr::new(local));
+    if unsafe { LookupAccountNameW(null(), account.as_ptr(), sid.as_mut_ptr().cast(), &mut n,
+        domain.as_mut_ptr(), &mut d, &mut kind) } == 0 {
+        return Err(std::io::Error::last_os_error()).context("resolve registered local service account");
+    }
+    ensure!(kind == SidTypeUser && os(&domain).eq_ignore_ascii_case(&machine),
         "registered service account is not a dedicated local user");
     let value = service_security::sid_string(sid.as_mut_ptr().cast())?;
     ensure!(value.starts_with("S-1-5-21-"), "unsupported service account SID");
@@ -354,8 +367,10 @@ mod tests {
             Err(windows_service::Error::Winapi(e)) if e.raw_os_error() == Some(1060) => {},
             _ => anyhow::bail!("refusing to alter an existing SCM registration"),
         }
-        let (_dedicated_user, account) = disposable_user()?;
-        let (_ordinary_user, ordinary) = disposable_user()?;
+        let (_dedicated_user, account) = disposable_user().context("create and resolve dedicated account")?;
+        let (_ordinary_user, ordinary) = disposable_user().context("create and resolve ordinary account")?;
+        let dot = OsString::from(format!(".\\{}", account.local_user.as_ref().unwrap().to_string_lossy()));
+        ensure!(sid_for(&dot)? == account.sid, "SCM local account spelling does not resolve to same SID");
         // A newly created normal user must not have service logon by default.
         let denied = |a: &Account| -> Result<()> {
             let err = a.logon(LOGON32_LOGON_SERVICE).expect_err("unexpected service logon right");
@@ -379,7 +394,7 @@ mod tests {
         let check_account = Account::from_credentials(
             account.local_user.as_ref().unwrap().to_str().unwrap(),
             Password(account.password.as_ref().unwrap().0.clone()))?;
-        crate::service::install_as(&image, None, account)?;
+        crate::service::install_as(&image, None, account).context("provision and register dedicated account")?;
         cleanup.installed = true;
         check_account.logon(LOGON32_LOGON_SERVICE)?;
         let actual_image = service_security::image()?;
@@ -387,7 +402,8 @@ mod tests {
         ensure!(fs::read(&actual_image)? == bytes, "SCM executable differs from release candidate");
         let service = manager.open_service("ProcessMonitor", ServiceAccess::QUERY_CONFIG | ServiceAccess::QUERY_STATUS)?;
         let registered = service.query_config()?;
-        ensure!(registered.account_name.as_ref().is_some_and(|a| a.eq_ignore_ascii_case(&name))
+        let registered_account = registered.account_name.as_ref().context("missing SCM account")?;
+        ensure!(sid_for(registered_account)? == sid && sid_for(&name)? == sid
             && registered.start_type == ServiceStartType::OnDemand, "dedicated account or start type mismatch");
         impersonate(&check_account, || {
             ensure!(fs::File::open(&config).is_ok(), "service user cannot read own config");

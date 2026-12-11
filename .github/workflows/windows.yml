@@ -83,6 +83,11 @@ jobs:
             desktop-settings.png
             desktop-general.png
             desktop-narrow-dark.png
+            desktop-about.png
+            desktop-diagnostics.png
+            desktop-service-untrusted.png
+            desktop-service-trusted.png
+            desktop-service-installed.png
           if-no-files-found: warn
       - name: Native shell and tray product validation
         env:

@@ -182,23 +182,7 @@ def smoke(exe):
             for log in root.glob("*.log"):
                 print(log.name, log.read_text(encoding="utf-8",errors="replace")[-2000:])
 
-def protected_service_smoke(exe):
-    """Actual protected product-owned service provisioning and ownership.
-    Only the external operator staging directory is prepared by this test."""
-    import hashlib
-    import shutil
-    import tomllib
-    check(os.environ.get("GITHUB_ACTIONS")=="true" and os.environ.get("RUNNER_ENVIRONMENT")=="github-hosted",
-          "protected service test requires a disposable hosted runner")
-    program_files=Path(os.environ["ProgramFiles"])
-    product=program_files/"ProcessMonitor.Service"
-    check(not product.exists(),"refusing to alter an existing protected installation")
-    check(subprocess.run(["sc.exe","query","ProcessMonitor"],capture_output=True).returncode==1060,
-          "refusing to modify an existing service")
-    system=Path(os.environ["SystemRoot"])/"System32"
-    # Explicit native security descriptor on creation. icacls /setowner
-    # after inheritance removal failed with access denied on hosted runners.
-    # This fixture is external to the product-owned installation.
+def protected_object(path,data=None,allow_sibling_creation=False):
     import msvcrt
     class SecurityAttributes(ctypes.Structure):
         _fields_=[("nLength",wintypes.DWORD),("lpSecurityDescriptor",ctypes.c_void_p),
@@ -216,23 +200,41 @@ def protected_service_smoke(exe):
     create_file.argtypes=[wintypes.LPCWSTR,wintypes.DWORD,wintypes.DWORD,
         ctypes.POINTER(SecurityAttributes),wintypes.DWORD,wintypes.DWORD,wintypes.HANDLE]
     create_file.restype=wintypes.HANDLE
-    def protected_object(path,data=None,allow_sibling_creation=False):
-        flags="OICI" if data is None else ""
-        descriptor=ctypes.c_void_p()
-        sddl=f"O:BAG:BAD:P(A;{flags};FA;;;SY)(A;{flags};FA;;;BA)(A;{flags};0x1200a9;;;LS)"
-        if allow_sibling_creation:
-            check(data is None,"creation ACE only applies to directories")
-            sddl+="(A;;0x2;;;BU)"
-        if not convert(sddl,1,ctypes.byref(descriptor),None):raise ctypes.WinError(ctypes.get_last_error())
-        try:
-            attr=SecurityAttributes(ctypes.sizeof(SecurityAttributes),descriptor,False)
-            if data is None:
-                if not create_dir(str(path),ctypes.byref(attr)):raise ctypes.WinError(ctypes.get_last_error())
-            else:
-                handle=create_file(str(path),0x40000000,0,ctypes.byref(attr),1,0x80,None)
-                if handle==ctypes.c_void_p(-1).value:raise ctypes.WinError(ctypes.get_last_error())
-                with os.fdopen(msvcrt.open_osfhandle(handle,os.O_BINARY|os.O_WRONLY),"wb") as file:file.write(data)
-        finally:local_free(descriptor)
+    flags="OICI" if data is None else ""
+    descriptor=ctypes.c_void_p()
+    sddl=f"O:BAG:BAD:P(A;{flags};FA;;;SY)(A;{flags};FA;;;BA)(A;{flags};0x1200a9;;;LS)"
+    if allow_sibling_creation:
+        check(data is None,"creation ACE only applies to directories")
+        sddl+="(A;;0x2;;;BU)"
+    if not convert(sddl,1,ctypes.byref(descriptor),None):raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        attr=SecurityAttributes(ctypes.sizeof(SecurityAttributes),descriptor,False)
+        if data is None:
+            if not create_dir(str(path),ctypes.byref(attr)):raise ctypes.WinError(ctypes.get_last_error())
+        else:
+            handle=create_file(str(path),0x40000000,0,ctypes.byref(attr),1,0x80,None)
+            if handle==ctypes.c_void_p(-1).value:raise ctypes.WinError(ctypes.get_last_error())
+            with os.fdopen(msvcrt.open_osfhandle(handle,os.O_BINARY|os.O_WRONLY),"wb") as file:file.write(data)
+    finally:local_free(descriptor)
+
+
+def protected_service_smoke(exe):
+    """Actual protected product-owned service provisioning and ownership.
+    Only the external operator staging directory is prepared by this test."""
+    import hashlib
+    import shutil
+    import tomllib
+    check(os.environ.get("GITHUB_ACTIONS")=="true" and os.environ.get("RUNNER_ENVIRONMENT")=="github-hosted",
+          "protected service test requires a disposable hosted runner")
+    program_files=Path(os.environ["ProgramFiles"])
+    product=program_files/"ProcessMonitor.Service"
+    check(not product.exists(),"refusing to alter an existing protected installation")
+    check(subprocess.run(["sc.exe","query","ProcessMonitor"],capture_output=True).returncode==1060,
+          "refusing to modify an existing service")
+    system=Path(os.environ["SystemRoot"])/"System32"
+    # Explicit native security descriptor on creation. icacls /setowner
+    # after inheritance removal failed with access denied on hosted runners.
+    # This fixture is external to the product-owned installation.
     staged=program_files/("pm-operator-"+uuid.uuid4().hex)
     image=staged/"process-monitor.exe"
     source=staged/"config.toml"
