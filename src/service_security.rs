@@ -114,6 +114,13 @@ fn verify(path: &Path, private_root: Option<(&Path, &str)>) -> Result<Guard> {
         ensure!(meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
             "reparse point is not allowed in service path {}", current.display());
         ensure!(index == names.len() || meta.is_dir(), "service ancestor is not a directory");
+        // A protected executable is not safe if its containing directory
+        // permits an untrusted principal to create adjacent DLLs/resources.
+        // The ancestor creation exception is only for more distant directories.
+        if private_root.is_none() && meta.is_file() && index == names.len() && index > 0 {
+            verify_acl(handles.last().context("missing service file parent")?, false, None)
+                .with_context(|| format!("untrusted containing directory for {}", current.display()))?;
+        }
         let private = private_root.filter(|(root, _)| current.starts_with(root)).map(|(_, sid)| sid);
         verify_acl(&file, (index == 0 && !names.is_empty()) || index + 1 < names.len(), private)
             .with_context(|| format!("untrusted service path {}", current.display()))?;
@@ -201,9 +208,10 @@ fn read_locked(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub fn workload(p: &crate::config::ProcessConfig) -> Result<()> {
-    let _image = protected(&p.program)?;
-    let _cwd = protected(&p.cwd)?;
+pub fn workload(p: &crate::config::ProcessConfig) -> Result<Vec<Guard>> {
+    // Keep path identities pinned through native process creation at the
+    // launch call site rather than releasing all handles before CreateProcessW.
+    let mut guards = vec![protected(&p.program)?, protected(&p.cwd)?];
     ensure!(p.program.is_file() && p.cwd.is_dir(), "service application or working directory is unavailable");
     // Command arguments can carry application-specific script/configuration
     // references; reject explicit untrusted absolute paths. Other argument
@@ -212,7 +220,7 @@ pub fn workload(p: &crate::config::ProcessConfig) -> Result<()> {
         let value = arg.split_once('=').map_or(arg.as_str(), |(_, value)| value);
         let path = Path::new(value.trim_matches('"'));
         if path.is_absolute() {
-            let _guard = protected(path).context("untrusted absolute service argument path")?;
+            guards.push(protected(path).context("untrusted absolute service argument path")?);
         } else {
             ensure!(!path.has_root() && !path.components().any(|c| matches!(c, Component::Prefix(_) | Component::ParentDir)),
                 "service argument contains a drive-relative, rooted or parent-traversal path");
@@ -220,11 +228,11 @@ pub fn workload(p: &crate::config::ProcessConfig) -> Result<()> {
             // Unknown argument syntax remains an explicit operator responsibility.
             let relative = p.cwd.join(path);
             if relative.try_exists()? {
-                let _guard = protected(&relative).context("untrusted relative service argument path")?;
+                guards.push(protected(&relative).context("untrusted relative service argument path")?);
             }
         }
     }
-    Ok(())
+    Ok(guards)
 }
 
 pub fn prepare(source_config: Option<&Path>, sid: &str) -> Result<()> {

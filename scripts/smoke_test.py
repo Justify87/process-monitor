@@ -216,10 +216,13 @@ def protected_service_smoke(exe):
     create_file.argtypes=[wintypes.LPCWSTR,wintypes.DWORD,wintypes.DWORD,
         ctypes.POINTER(SecurityAttributes),wintypes.DWORD,wintypes.DWORD,wintypes.HANDLE]
     create_file.restype=wintypes.HANDLE
-    def protected_object(path,data=None):
+    def protected_object(path,data=None,allow_sibling_creation=False):
         flags="OICI" if data is None else ""
         descriptor=ctypes.c_void_p()
         sddl=f"O:BAG:BAD:P(A;{flags};FA;;;SY)(A;{flags};FA;;;BA)(A;{flags};0x1200a9;;;LS)"
+        if allow_sibling_creation:
+            check(data is None,"creation ACE only applies to directories")
+            sddl+="(A;;0x2;;;BU)"
         if not convert(sddl,1,ctypes.byref(descriptor),None):raise ctypes.WinError(ctypes.get_last_error())
         try:
             attr=SecurityAttributes(ctypes.sizeof(SecurityAttributes),descriptor,False)
@@ -241,6 +244,10 @@ def protected_service_smoke(exe):
         protected_object(staged/child_name,(system/"PING.EXE").read_bytes())
         protected_object(script,('@echo off\r\nstart "" /b "'+str(staged/child_name)+'" -n 120 127.0.0.1\r\n').encode("ascii"))
         protected_object(image,exe.read_bytes())
+        writable_parent=staged/"sibling-creation"
+        protected_object(writable_parent,allow_sibling_creation=True)
+        insecure_image=writable_parent/"process-monitor.exe"
+        protected_object(insecure_image,exe.read_bytes())
         rows=[f"port={fixed_port}",f'token="{secrets.token_hex(32)}"',"[[process]]",
               'id="child"','name="Owned child tree"',f'program={json.dumps(str(script))}',
               f'cwd={json.dumps(str(staged))}',"args=[]","autostart=true","autorestart=false"]
@@ -279,6 +286,7 @@ def protected_service_smoke(exe):
     def ended(handle):
         check(kernel.WaitForSingleObject(handle,10000)==0,"actual service child survived termination")
     installed=False
+    unrelated=False
     def raw(*args):
         return subprocess.run([str(x) for x in args],capture_output=True,text=True,timeout=40)
     def failed(*args):
@@ -289,6 +297,19 @@ def protected_service_smoke(exe):
         # registered as a privileged service image.
         failed(exe,"install-service",source)
         check(not product.exists(),"unsafe install created product storage")
+        failed(insecure_image,"install-service",source)
+        check(not product.exists(),"protected EXE in a sibling-writable directory was accepted")
+        # A colliding SCM name must not authorize replacement or deletion.
+        # This disposable registration is never started.
+        command("sc.exe","create","ProcessMonitor","binPath=",str(system/"PING.EXE"),"start=","demand")
+        unrelated=True
+        before=command("sc.exe","qc","ProcessMonitor")
+        failed(image,"install-service",source)
+        failed(image,"uninstall-service")
+        check(command("sc.exe","qc","ProcessMonitor")==before,"unrelated service registration was changed")
+        command("sc.exe","delete","ProcessMonitor")
+        unrelated=False
+        wait(lambda:raw("sc.exe","query","ProcessMonitor").returncode==1060)
         command(str(image),"install-service",str(source))
         installed=True
         actual_image=product/"process-monitor.exe"
@@ -361,6 +382,7 @@ def protected_service_smoke(exe):
         print("Protected LocalService provisioning, image identity, SCM and ACL checks, workload denial, persistence and data retention passed")
     finally:
         if installed:raw(image,"uninstall-service")
+        if unrelated:raw("sc.exe","delete","ProcessMonitor")
         for handle in child_handles:kernel.CloseHandle(handle)
         # Only the disposable fixture and newly created product-owned root.
         if product.exists():shutil.rmtree(product)

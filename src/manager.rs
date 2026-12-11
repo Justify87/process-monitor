@@ -79,8 +79,8 @@ impl Entry {
         self.stopping = false;
         self.error = None;
         self.observation_error = None;
-        let result = if self.service { crate::service_security::workload(&self.config) } else { Ok(()) }
-            .and_then(|_| Job::launch(&self.config, &self.log));
+        let result = if self.service { crate::service_security::workload(&self.config) } else { Ok(Vec::new()) }
+            .and_then(|_guards| Job::launch(&self.config, &self.log));
         match result {
             Ok(job) => {
                 self.pid = Some(job.pid);

@@ -372,12 +372,14 @@ pub fn request_admin(action: AdminAction) -> Result<bool> {
     let wide = |value: &OsStr| value.encode_wide().chain(Some(0)).collect::<Vec<_>>();
     let verb = wide(OsStr::new("runas"));
     let file = wide(target.as_os_str());
+    let directory = wide(target.parent().context("missing protected service executable directory")?.as_os_str());
     let args = wide(OsStr::new(&format!("--service-admin {}", action.name())));
     let mut info: SHELLEXECUTEINFOW = unsafe { zeroed() };
     info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
     info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
     info.hwnd = null_mut();
-    info.lpVerb = verb.as_ptr(); info.lpFile = file.as_ptr(); info.lpParameters = args.as_ptr(); info.nShow = SW_SHOWNORMAL;
+    info.lpVerb = verb.as_ptr(); info.lpFile = file.as_ptr(); info.lpParameters = args.as_ptr();
+    info.lpDirectory = directory.as_ptr(); info.nShow = SW_SHOWNORMAL;
     if unsafe { ShellExecuteExW(&mut info) } == 0 {
         let error = std::io::Error::last_os_error();
         if error.raw_os_error() == Some(1223) { return Ok(false); }
