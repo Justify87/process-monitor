@@ -92,7 +92,7 @@ def cleanup(process):
     process.communicate(timeout=10)
 
 
-def product_tray_exit(process_pid, still_running, wait_exit):
+def product_tray_exit(process_pid, browser_window, still_running, wait_exit):
     taskbar = find_window("Shell_TrayWnd", None)
     shell_pid = window_identity(taskbar)["pid"]
     name = "Process Monitor"
@@ -133,11 +133,21 @@ def product_tray_exit(process_pid, still_running, wait_exit):
     capture("product-tray-confirm", dialog)
     cli("product-tray-cancel", "ui", "click", "No", "-w", str(dialog), "--type", "Button", "--json")
     require(still_running(), "cancelled native exit stopped monitor")
-    # Overflow may have closed while the modal was active; reacquire on demand.
+    # Complete the modal interaction, then close the actual browser window.
+    # This tests tray independence and dismisses any transient shell overlay
+    # before re-resolving the icon; do not reuse a disappearing UIA element.
+    until(lambda: not visible(dialog), "native exit cancellation did not dismiss confirmation")
+    require(window_identity(browser_window["hwnd"]) == {k: browser_window[k] for k in ("hwnd", "pid", "session")},
+            "browser window identity changed")
+    cli("product-browser-close", "ui", "send-keys", "alt+f4", "-w", str(browser_window["hwnd"]), "--via", "send-input", "--json")
+    until(lambda: not visible(browser_window["hwnd"]), "actual browser window did not close")
+    require(still_running(), "closing browser stopped the desktop owner")
     if not search_icon(taskbar, name, "product-tray-after-cancel"):
-        if not visible(target):
-            cli("product-tray-overflow-reopen", "ui", "click", "Show Hidden Icons",
-                "-w", str(taskbar), "--type", "Button", "--json")
+        def overflow_dismissed():
+            return not any("overflow" in w["class"].lower() for w in windows(shell_pid))
+        until(overflow_dismissed, "transient shell overflow did not dismiss")
+        cli("product-tray-overflow-reopen", "ui", "click", "Show Hidden Icons",
+            "-w", str(taskbar), "--type", "Button", "--json")
         def locate_again():
             for item in windows(shell_pid):
                 if "overflow" in item["class"].lower():
@@ -435,7 +445,7 @@ def shell_case(exe):
         def wait_exit():
             value = W.DWORD()
             return wait(request.hProcess, 15000) == 0 and exit_code(request.hProcess, C.byref(value)) and value.value == 0
-        product_tray_exit(pid, lambda: wait(request.hProcess, 0) == 258, wait_exit)
+        product_tray_exit(pid, owned_browser, lambda: wait(request.hProcess, 0) == 258, wait_exit)
         summary["product_tray_exit_verified"] = True
     finally:
         log = root / "monitor.log"
