@@ -1,50 +1,46 @@
 name: Release
-run-name: Release v${{ inputs.version }}${{ inputs.dry_run && ' (dry run)' || '' }}
 on:
   workflow_dispatch:
     inputs:
-      version:
-        description: Exact Cargo.toml version (e.g. 0.1.0, without v)
-        required: true
-        type: string
-      prerelease:
-        description: Mark as a preview (required for v0.1.0 and v0.2.0)
-        required: true
-        type: boolean
-        default: true
       dry_run:
-        description: Validate and build without creating a tag or release
-        required: true
+        description: Test only (do not publish)
         type: boolean
-        default: true
+        default: false
+      stable:
+        description: Publish as stable (only after external product acceptance)
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
   group: process-monitor-release
   cancel-in-progress: false
 env:
-  RELEASE_VERSION: ${{ inputs.version }}
-  PRERELEASE: ${{ inputs.prerelease }}
+  PRERELEASE: ${{ !inputs.stable }}
 jobs:
-  validate:
+  plan:
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Preflight
+      - name: Select next version
+        id: version
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/release.py preflight
+        run: python3 scripts/release.py select
   build:
-    needs: validate
+    needs: plan
+    if: needs.plan.outputs.version != ''
     uses: ./.github/workflows/windows.yml
     with:
-      expected_version: ${{ inputs.version }}
+      expected_version: ${{ needs.plan.outputs.version }}
   dry-run:
     if: inputs.dry_run
-    needs: build
+    needs: [plan, build]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -58,10 +54,11 @@ jobs:
       - name: Read-only release verification
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ needs.plan.outputs.version }}
         run: python3 scripts/release.py dry-run
   publish:
     if: ${{ !inputs.dry_run }}
-    needs: build
+    needs: [plan, build]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -77,4 +74,5 @@ jobs:
       - name: Publish verified release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ needs.plan.outputs.version }}
         run: python3 scripts/release.py publish

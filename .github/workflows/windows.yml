@@ -38,6 +38,11 @@ jobs:
           persist-credentials: false
       - name: Rust toolchain
         run: rustup update stable --no-self-update
+      - name: Assign selected release version
+        if: inputs.expected_version != ''
+        env:
+          RELEASE_VERSION: ${{ inputs.expected_version }}
+        run: python scripts/release.py apply-version
       - name: Verify exact locked dependency notices
         run: python scripts/licenses.py
       - name: Unit and process-tree tests
