@@ -151,7 +151,10 @@ fn descriptor(sddl: &str) -> Result<Local> {
 fn acl(sid: &str, data: bool, directory: bool) -> String {
     let flags = if directory { "OICI" } else { "" };
     let rights = if data { "0x1301bf" } else { "0x1200a9" };
-    format!("O:BAG:BAD:P(A;{flags};FA;;;SY)(A;{flags};FA;;;BA)(A;{flags};{rights};;;{sid})")
+    // The executable must be readable by the ordinary desktop operator for
+    // native runas. Its private data directory grants no such access.
+    let users = if data { String::new() } else { format!("(A;{flags};0x1200a9;;;BU)") };
+    format!("O:BAG:BAD:P(A;{flags};FA;;;SY)(A;{flags};FA;;;BA)(A;{flags};{rights};;;{sid}){users}")
 }
 fn attributes(sd: &Local) -> SECURITY_ATTRIBUTES {
     SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,

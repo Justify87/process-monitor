@@ -145,13 +145,26 @@ fn install_as(source: Option<&Path>, account: crate::service_account::Account) -
     let right = account.service_right()?;
     crate::service_security::prepare(source, &account.sid)?;
     account.register(&crate::service_security::image()?, &crate::service_security::config()?)?;
-    let service = manager.open_service(NAME, ServiceAccess::CHANGE_CONFIG | ServiceAccess::QUERY_CONFIG | ServiceAccess::DELETE)
-        .context("service registered, but could not verify it; inspect Windows Services before retrying")?;
+    let service = match manager.open_service(NAME, ServiceAccess::CHANGE_CONFIG | ServiceAccess::QUERY_CONFIG | ServiceAccess::DELETE) {
+        Ok(service) => service,
+        Err(error) => {
+            // SCM did register it; if we cannot acquire the verification handle,
+            // retain the account right rather than breaking an existing service.
+            if let Some(right) = right { right.commit(); }
+            return Err(error).context("service registered, but could not verify it; inspect Windows Services before retrying");
+        }
+    };
     if let Err(e) = service.set_description("Local process supervisor").map_err(anyhow::Error::from)
         .and_then(|_| owned(&service))
         .and_then(|sid| { ensure!(sid == account.sid, "SCM account differs from requested identity"); Ok(()) }) {
         let rollback = service.delete();
-        return match rollback { Ok(()) => Err(e), Err(cleanup) => Err(e.context(format!("service registration rollback failed: {cleanup}"))) };
+        return match rollback {
+            Ok(()) => Err(e),
+            Err(cleanup) => {
+                if let Some(right) = right { right.commit(); }
+                Err(e.context(format!("service registration rollback failed: {cleanup}")))
+            }
+        };
     }
     if let Some(right) = right { right.commit(); }
     println!("Protected service registered, Manual start. Stop former workload owners before configuring or starting it.");

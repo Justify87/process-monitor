@@ -227,7 +227,7 @@ impl Right {
         let sid = Sid(sid);
         let mut attrs: LSA_OBJECT_ATTRIBUTES = unsafe { zeroed() };
         attrs.Length = size_of::<LSA_OBJECT_ATTRIBUTES>() as u32;
-        let mut policy = null_mut();
+        let mut policy: LSA_HANDLE = 0;
         lsa(unsafe { LsaOpenPolicy(null(), &attrs, (POLICY_LOOKUP_NAMES | POLICY_CREATE_ACCOUNT) as u32, &mut policy) },
             "open local account policy")?;
         let policy = Policy(policy);
