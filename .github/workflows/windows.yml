@@ -82,7 +82,11 @@ jobs:
           version: v0.8.0
           sha256: 67a8e1d39421a5ef5309c7017327c6a70ea6215a0e56e47ec22a7e9ec3b914e6
       - name: M09 initial native desktop feasibility
-        run: python scripts/m09_desktop_probe.py
+        env:
+          WINAPP_CLI_TELEMETRY_OPTOUT: '1'
+        run: |
+          python scripts/m09_desktop_probe.py || exit /b 1
+          python scripts/m09_native_surfaces.py target/release/process-monitor.exe || exit /b 1
       - name: Native desktop feasibility evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
