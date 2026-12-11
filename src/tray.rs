@@ -1,7 +1,7 @@
 //! Single interactive owner. The hidden top-level HWND receives Explorer's
 //! TaskbarCreated broadcast; native controls and STA COM stay on this thread.
 use anyhow::{Context, Result, ensure};
-use std::{cell::RefCell, ffi::OsStr, fs::File, mem::{size_of, zeroed},
+use std::{cell::{Cell, RefCell}, ffi::OsStr, fs::File, mem::{size_of, zeroed},
     os::windows::ffi::OsStrExt, path::PathBuf, ptr::{null, null_mut},
     sync::{atomic::{AtomicU32, Ordering}, mpsc}, thread};
 use tokio::sync::watch;
@@ -21,7 +21,10 @@ const RECREATE: u32 = WM_APP + 4;
 const OPEN: u32 = WM_APP + 5;
 const MENU: u32 = WM_APP + 6;
 static TASKBAR: AtomicU32 = AtomicU32::new(0);
-thread_local! { static STOP: RefCell<Option<watch::Sender<bool>>> = const { RefCell::new(None) }; }
+thread_local! {
+    static STOP: RefCell<Option<watch::Sender<bool>>> = const { RefCell::new(None) };
+    static PENDING: Cell<u8> = const { Cell::new(0) };
+}
 
 fn wide(s: &str) -> Vec<u16> { OsStr::new(s).encode_wide().chain(Some(0)).collect() }
 
@@ -33,7 +36,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
     unsafe {
         match message {
             WM_QUERYENDSESSION => 1,
-            WM_ENDSESSION => { if wp != 0 { stop(); } 0 }
+            WM_ENDSESSION => { if wp != 0 { stop(); EndMenu(); } 0 }
+            READY | DONE | RECREATE => {
+                // Nested modal message loops can dispatch posted messages.
+                // Retain notifications until the outer owner loop resumes.
+                let bit = match message { READY => 1, DONE => 2, _ => 4 };
+                PENDING.with(|p| p.set(p.get() | bit));
+                if message == DONE { EndMenu(); }
+                0
+            }
             WM_CLOSE => { stop(); 0 }
             WM_DESTROY => { PostQuitMessage(0); 0 }
             TRAY => {
@@ -154,7 +165,7 @@ fn open(url: &str, panel: Option<&str>) {
     }
 }
 
-pub fn run(config: PathBuf, mut lock: File) -> Result<()> {
+pub fn run(config: PathBuf, mut lock: File, open_on_start: bool) -> Result<()> {
     let _apartment = Apartment::new()?;
     let owner = Owner::create()?;
     let (tx, mut rx) = watch::channel(false);
@@ -182,7 +193,17 @@ pub fn run(config: PathBuf, mut lock: File) -> Result<()> {
     let mut result = Ok(());
     let mut msg: MSG = unsafe { zeroed() };
     loop {
-        let status = unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) };
+        let pending = PENDING.with(|p| {
+            let bits = p.get();
+            let bit = if bits & 2 != 0 { 2 } else if bits & 1 != 0 { 1 } else { bits & 4 };
+            p.set(bits & !bit);
+            bit
+        });
+        let status = if pending != 0 {
+            msg.hwnd = owner.hwnd;
+            msg.message = match pending { 1 => READY, 2 => DONE, _ => RECREATE };
+            1
+        } else { unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } };
         if status <= 0 {
             if status < 0 { result = Err(std::io::Error::last_os_error().into()); }
             break;
@@ -192,7 +213,7 @@ pub fn run(config: PathBuf, mut lock: File) -> Result<()> {
                 READY => {
                     match ready_rx.try_recv() {
                         Ok(url) => {
-                            if !*tx.borrow() && !crate::desktop::browser_suppressed() { open(&url, None); }
+                            if open_on_start && !*tx.borrow() && !crate::desktop::browser_suppressed() { open(&url, None); }
                             endpoint = Some(url);
                         }
                         Err(e) => { result = Err(e.into()); break; }

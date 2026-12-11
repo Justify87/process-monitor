@@ -14,10 +14,13 @@ mod web;
 mod service;
 #[cfg(windows)]
 mod tray;
+#[cfg(windows)]
+mod startup;
 
 #[cfg(windows)]
 fn main() {
-    let desktop = std::env::args_os().len() == 1;
+    let args: Vec<_> = std::env::args_os().collect();
+    let desktop = args.len() == 1 || (args.len() == 2 && args[1].to_str().is_some_and(|s| matches!(s, "--login" | "--login-dashboard")));
     if !desktop && std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new("service")) {
         // Preserve redirected streams (including CI). Attach only when the
         // GUI-subsystem process has no stdout/stderr supplied by its caller.
@@ -44,6 +47,7 @@ fn run(interactive: bool) -> anyhow::Result<()> {
     if mode.as_deref() == Some(OsStr::new("uninstall-service")) && args.next().is_none() {
         return service::uninstall();
     }
+    let open_on_start = mode.as_deref() != Some(OsStr::new("--login"));
     let config = if interactive { desktop::default_config()? }
         else { PathBuf::from(args.next().context("usage: process-monitor.exe [run|service|install-service|open <absolute config.toml>]")?) };
     ensure!(config.is_absolute() && args.next().is_none(), "absolute config path required; no extra arguments");
@@ -57,18 +61,19 @@ fn run(interactive: bool) -> anyhow::Result<()> {
                 Err(e) => Err(e),
             }
         }
-        None | Some("run") => {
+        None | Some("run" | "--login" | "--login-dashboard") => {
             let mut lock = match config::acquire(&config) {
                 Ok(lock) => lock,
                 Err(e) if interactive && is_locked(&e) => {
-                    let url = config::existing_url(&config)?;
-                    return if desktop::browser_suppressed() { Ok(()) } else { desktop::open_browser(&url) };
+                    if !open_on_start || desktop::browser_suppressed() { return Ok(()); }
+                    return desktop::open_browser(&config::existing_url(&config)?);
                 }
                 Err(e) => return Err(e),
             };
+            if interactive && !desktop::recover_config(&config)? { return Ok(()); }
             desktop::diagnostics(&config)?;
             if interactive {
-                return tray::run(config, lock);
+                return tray::run(config, lock, open_on_start);
             }
             let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
             let (stop, _) = tokio::sync::watch::channel(false);

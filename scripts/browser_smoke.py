@@ -28,7 +28,9 @@ def main():
         def ready():
             if proc.poll() is not None: raise AssertionError(f"No-argument startup exited: {proc.returncode}")
             if not path.is_file() or not lock.is_file(): return None
-            url=lock.read_text(encoding="utf-8")
+            record=lock.read_text(encoding="utf-8")
+            if not record.endswith("\n") or len(record.splitlines()) != 3: return None
+            url=record.splitlines()[0]
             if "/#" not in url: return None
             try:
                 with urllib.request.urlopen(url.split("#")[0],timeout=1) as response:

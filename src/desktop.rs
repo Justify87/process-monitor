@@ -150,3 +150,42 @@ pub fn attach_cli_console() {
         }
     }
 }
+
+pub fn recover_config(path: &Path) -> Result<bool> {
+    use std::io::Write;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_YESNOCANCEL, MB_ICONWARNING, MB_DEFBUTTON3, IDYES, IDNO};
+    let original = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(e) => return Err(e).context("read existing configuration; no data was changed"),
+    };
+    if std::str::from_utf8(&original).ok().is_some_and(|text| crate::config::Config::parse(text).is_ok()) {
+        return Ok(true);
+    }
+    let title = wide(OsStr::new("Process Monitor — configuration recovery"));
+    let text = wide(OsStr::new("The existing configuration is damaged or invalid. No settings have been changed.\n\nYes: save an exact backup, then create a new empty configuration.\nNo: open the configuration folder and exit; repair the file and start again.\nCancel: exit without changing anything."));
+    let answer = unsafe { MessageBoxW(null_mut(), text.as_ptr(), title.as_ptr(),
+        MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON3) };
+    if answer == IDNO {
+        let folder = wide(path.parent().context("missing configuration directory")?.as_os_str());
+        let verb = wide(OsStr::new("open"));
+        let result = unsafe { ShellExecuteW(null_mut(), verb.as_ptr(), folder.as_ptr(),
+            std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
+        ensure!(result as isize > 32, "open configuration folder failed; no data was changed");
+        return Ok(false);
+    }
+    if answer != IDYES { return Ok(false); }
+    // Exclusive owner; do not overwrite if an external editor changed the
+    // input after the user saw the recovery decision.
+    ensure!(std::fs::read(path)? == original, "configuration changed during recovery; start again");
+    let backup = path.with_extension(format!("invalid-{}.toml", crate::config::random_token()?));
+    let mut file = std::fs::OpenOptions::new().create_new(true).write(true).open(&backup)
+        .context("create recovery backup; original retained")?;
+    file.write_all(&original).context("write recovery backup; original retained")?;
+    file.sync_all().context("flush recovery backup; original retained")?;
+    drop(file);
+    ensure!(std::fs::read(&backup)? == original, "verify recovery backup; original retained");
+    ensure!(std::fs::read(path)? == original, "configuration changed during recovery; start again");
+    crate::config::Config::initial()?.save(path).context("create replacement configuration; backup retained")?;
+    Ok(true)
+}

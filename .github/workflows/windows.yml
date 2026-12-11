@@ -48,6 +48,8 @@ jobs:
       - name: Native Windows service smoke
         shell: cmd
         run: python scripts/smoke_test.py target/release/process-monitor.exe --service
+      - name: Native desktop login registration and stored command
+        run: python scripts/smoke_test.py target/release/process-monitor.exe --desktop-startup
       - name: Install browser test tooling (CI only)
         run: |
           python -m pip install playwright==1.65.3

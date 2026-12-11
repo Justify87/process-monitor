@@ -38,6 +38,7 @@ struct Settings {
     debug: bool,
     process: Vec<ProcessConfig>,
     can_quit: bool,
+    desktop: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -112,7 +113,7 @@ async fn action(State(app): State<Shared>, RoutePath((id, action)): RoutePath<(S
 fn settings_view(app: &App, state: &SettingsState) -> Settings {
     Settings { revision: state.revision, port: state.config.port, config_path: app.config_path.clone(),
         log_path: app.config_path.with_file_name("monitor.log"), active_port: app.active_port, debug: state.config.debug, process: state.config.process.clone(),
-        can_quit: app.mode.can_quit() }
+        can_quit: app.mode.can_quit(), desktop: app.mode == Mode::Desktop }
 }
 
 async fn get_settings(State(app): State<Shared>) -> Response {
@@ -200,6 +201,28 @@ async fn process_log(State(app): State<Shared>, RoutePath(id): RoutePath<String>
     tail_log(&app.logs.join(format!("process-{id}.log")))
 }
 
+async fn get_startup(State(app): State<Shared>) -> Response {
+    if app.mode != Mode::Desktop { return StatusCode::NOT_FOUND.into_response(); }
+    match crate::startup::status() {
+        Ok(status) => Json(status).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StartupUpdate { enabled: bool, open_dashboard: bool }
+
+async fn set_startup(State(app): State<Shared>, Json(update): Json<StartupUpdate>) -> Response {
+    if app.mode != Mode::Desktop { return StatusCode::NOT_FOUND.into_response(); }
+    let Ok(_guard) = app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
+    if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
+    match crate::startup::set(update.enabled, update.open_dashboard) {
+        Ok(status) => Json(status).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(),
+    }
+}
+
 async fn quit(State(app): State<Shared>) -> Response {
     if app.mode.can_quit() {
         // Serialize the exit intent with API actions; no new work after it.
@@ -260,6 +283,7 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         .route("/api/settings", get(get_settings).put(save_settings))
         .route("/api/diagnostics", get(diagnostic_log))
         .route("/api/processes/{id}/log", get(process_log))
+        .route("/api/startup", get(get_startup).put(set_startup))
         .route("/api/quit", post(quit))
         .route("/api/processes/{id}/{action}", post(action))
         .layer(middleware::from_fn_with_state(app.clone(), guard))

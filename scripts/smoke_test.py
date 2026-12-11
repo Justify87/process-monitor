@@ -195,7 +195,79 @@ def smoke(exe, service):
             for log in root.glob("*.log"):
                 print(log.name, log.read_text(encoding="utf-8",errors="replace")[-2000:])
 
+def desktop_startup_smoke(exe):
+    """Native registry state and stored command execution, not a real logon."""
+    import shutil
+    import tomllib
+    import winreg
+    key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
+    name = "ProcessMonitor"
+    root = desktop_root()
+    check(not root.exists(), "refusing to alter existing desktop data")
+    def registered():
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path) as key:
+                return winreg.QueryValueEx(key, name)
+        except FileNotFoundError:
+            return None
+    check(registered() is None, "refusing to overwrite an existing Run registration")
+    env = {**os.environ}
+    env.pop("PM_NO_BROWSER", None)
+    proc = None
+    def endpoint():
+        if proc.poll() is not None:
+            raise AssertionError(f"silent login command exited: {proc.returncode}")
+        text = (root / "monitor.lock").read_text(encoding="utf-8")
+        if not text.endswith("\n") or len(text.splitlines()) != 3:
+            return None
+        url, pid, created = text.splitlines()
+        check(int(pid) == proc.pid and int(created) > 0, "wrong published process identity")
+        config = tomllib.loads((root / "config.toml").read_text(encoding="utf-8"))
+        base = url.split("#")[0].rstrip("/")
+        return base, config["token"]
+    def api(base, token, path, method="GET", body=None):
+        headers = {"Authorization": "Bearer " + token}
+        if body is not None: headers["Content-Type"] = "application/json"
+        request = urllib.request.Request(base + path, headers=headers, method=method,
+            data=None if body is None else json.dumps(body).encode())
+        with urllib.request.urlopen(request, timeout=4) as response:
+            return json.load(response)
+    try:
+        # The real login mode is silent without the CI browser opt-out.
+        proc = subprocess.Popen([str(exe), "--login"], env=env)
+        base, token = wait(endpoint)
+        get = lambda: api(base, token, "/api/startup")
+        update = lambda on, dash: api(base, token, "/api/startup", "PUT",
+            {"enabled": on, "open_dashboard": dash})
+        check(get()["state"] == "disabled", "startup enabled by default")
+        check(update(True, True)["open_dashboard"], "dashboard login registration failed")
+        check(registered() == (f'"{exe}" --login-dashboard', winreg.REG_SZ), "wrong dashboard Run value")
+        check(update(True, False)["state"] == "enabled", "silent login registration failed")
+        command, kind = registered()
+        check(kind == winreg.REG_SZ and command == f'"{exe}" --login', "wrong silent Run command")
+        api(base, token, "/api/quit", "POST")
+        check(proc.wait(timeout=15) == 0, "desktop shutdown failed")
+        # Invoke exact stored registry command, not a reconstruction of arguments.
+        proc = subprocess.Popen(command, env=env)
+        base, token = wait(endpoint)
+        check(get()["state"] == "enabled" and not get()["open_dashboard"], "stored command did not start silent desktop")
+        check(update(False, False)["state"] == "disabled" and registered() is None, "disable did not remove Run value")
+        check(update(False, False)["state"] == "disabled", "disable is not idempotent")
+        api(base, token, "/api/quit", "POST")
+        check(proc.wait(timeout=15) == 0, "stored command shutdown failed")
+        print("Native HKCU Run registration, exact stored command launch and removal passed (not actual logon)")
+    finally:
+        if proc and proc.poll() is None:
+            proc.kill(); proc.wait(timeout=10)
+        value = registered()
+        if value and value[0] in (f'"{exe}" --login', f'"{exe}" --login-dashboard'):
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE) as key:
+                winreg.DeleteValue(key, name)
+        if root.exists(): shutil.rmtree(root)
+
 if __name__=="__main__":
     parser=argparse.ArgumentParser()
-    parser.add_argument("executable",type=Path); parser.add_argument("--service",action="store_true")
-    args=parser.parse_args(); smoke(args.executable.resolve(),args.service)
+    parser.add_argument("executable",type=Path); parser.add_argument("--service",action="store_true"); parser.add_argument("--desktop-startup",action="store_true")
+    args=parser.parse_args()
+    if args.desktop_startup: desktop_startup_smoke(args.executable.resolve())
+    else: smoke(args.executable.resolve(),args.service)

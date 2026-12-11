@@ -364,7 +364,10 @@ def shell_case(exe):
             if not lock.is_file():
                 return None
             try:
-                url = urllib.parse.urlsplit(lock.read_text(encoding="utf-8"))
+                record = lock.read_text(encoding="utf-8")
+                if not record.endswith("\n") or len(record.splitlines()) != 3:
+                    return None
+                url = urllib.parse.urlsplit(record.splitlines()[0])
                 if url.hostname != "127.0.0.1" or not url.port or not url.fragment:
                     return None
                 with urllib.request.urlopen(f"http://127.0.0.1:{url.port}/", timeout=1) as resp:

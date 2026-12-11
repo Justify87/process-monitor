@@ -178,8 +178,35 @@ function addEditor(p={id:crypto.randomUUID(),name:'',program:'',cwd:'',args:[],a
   const remove=el('button','Remove application'); remove.type='button'; remove.addEventListener('click',()=>item.remove()); item.append(remove);
   $('edit-processes').append(item); return name;
 }
+function renderStartup(s) {
+  $('startup-status').textContent = s.state === 'enabled' ? 'Registered with Windows' :
+    s.state === 'stale' ? 'Outdated or unrecognized registration. Apply to repair or remove it.' : 'Not registered';
+  $('startup-enabled').checked = s.state === 'enabled';
+  $('startup-enabled').disabled = !s.can_enable && s.state !== 'enabled' && s.state !== 'stale';
+  $('startup-dashboard').checked = s.open_dashboard;
+  $('startup-dashboard').disabled = !$('startup-enabled').checked;
+}
+async function loadStartup() {
+  $('startup-status').textContent='Reading Windows registration…';
+  $('startup-save').disabled=true;
+  try { renderStartup(await request('/api/startup')); $('startup-save').disabled=false; }
+  catch(e) { $('startup-status').textContent=e.message; }
+}
+$('startup-enabled').onchange=()=>{
+  $('startup-dashboard').disabled=!$('startup-enabled').checked;
+  if(!$('startup-enabled').checked)$('startup-dashboard').checked=false;
+};
+$('startup-save').onclick=async()=>{
+  $('startup-save').disabled=true;
+  const enabled=$('startup-enabled').checked, open_dashboard=$('startup-dashboard').checked;
+  try { renderStartup(await request('/api/startup','PUT',{enabled,open_dashboard})); message('Windows login startup updated.'); }
+  catch(e) { message(e.message); await loadStartup(); }
+  finally { $('startup-save').disabled=false; }
+};
 async function loadSettings() {
   const s=await request('/api/settings'); revision=s.revision;
+  $('startup-settings').hidden=!s.desktop;
+  if(s.desktop) await loadStartup();
   $('port').value=s.port; $('debug').checked=s.debug; $('config-location').textContent='Configuration: '+s.config_path;
   $('log-location').textContent=s.log_path; $('quit').hidden=!s.can_quit;
   $('edit-processes').replaceChildren(); for(const p of s.process) addEditor(p);
