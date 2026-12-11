@@ -235,10 +235,9 @@ pub fn workload(p: &crate::config::ProcessConfig) -> Result<Vec<Guard>> {
     Ok(guards)
 }
 
-pub fn prepare(source_config: Option<&Path>, sid: &str) -> Result<()> {
-    let source = std::env::current_exe()?;
-    let _source_guard = protected(&source).context("Place the trusted EXE in an administrator-protected folder before service setup")?;
-    let binary = read_locked(&source)?;
+pub fn prepare(source: &Path, source_config: Option<&Path>, sid: &str) -> Result<()> {
+    let _source_guard = protected(source).context("Place the trusted EXE in an administrator-protected folder before service setup")?;
+    let binary = read_locked(source)?;
     ensure!(binary.starts_with(b"MZ"), "source is not a Windows executable");
     let imported = if let Some(path) = source_config {
         let _guard = protected(path).context("service configuration import must be administrator-protected")?;
@@ -291,6 +290,16 @@ pub fn verify_runtime(path: &Path, sid: &str) -> Result<()> {
     let _data = private(&data()?, &data()?, sid)?;
     let _config = private(path, &data()?, sid)?;
     Ok(())
+}
+
+// The native integration test stages the exact release bytes in a protected
+// operator folder; the production installation still provisions its own root.
+#[cfg(test)]
+pub(crate) fn stage_test_image(dir: &Path, bytes: &[u8]) -> Result<PathBuf> {
+    ensure!(create_dir(dir, LOCAL_SERVICE, false)?, "test staging already exists");
+    let image = dir.join("process-monitor.exe");
+    write_new(&image, bytes, LOCAL_SERVICE, false)?;
+    Ok(image)
 }
 
 #[cfg(test)]

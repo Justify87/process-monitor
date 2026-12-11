@@ -151,18 +151,20 @@ impl Account {
         if code == 1223 { return Ok(None); }
         ensure!(code == 0, "Windows credential dialog failed ({code})");
         let typed = String::from_utf16(text(&user))?;
+        Ok(Some(Self::from_credentials(&typed, password)?))
+    }
+    fn from_credentials(typed: &str, password: Password) -> Result<Self> {
         let machine = computer()?.into_string().map_err(|_| anyhow::anyhow!("invalid computer name"))?;
         let name = match typed.split_once('\\') {
             Some((domain, name)) if domain == "." || domain.eq_ignore_ascii_case(&machine) => name,
-            None => typed.as_str(),
+            None => typed,
             _ => anyhow::bail!("Choose a local Windows user account, not a domain account"),
         };
         ensure!(!name.is_empty() && !name.contains(['\\', '@', '\0']), "invalid local account name");
         ensure!(!text(&password.0).is_empty(), "a nonempty service account password is required");
         let canonical = OsString::from(format!("{machine}\\{name}"));
         let sid = sid_for(&canonical)?;
-        let account = Self { name: canonical, sid, password: Some(password), local_user: Some(name.into()) };
-        Ok(Some(account))
+        Ok(Self { name: canonical, sid, password: Some(password), local_user: Some(name.into()) })
     }
     fn logon(&self, kind: u32) -> Result<()> {
         let user = wide(self.local_user.as_ref().context("missing dedicated account")?);
@@ -274,5 +276,163 @@ impl Drop for Right {
             let result = unsafe { LsaRemoveAccountRights(self.policy.0, self.sid.0, false, &right, 1) };
             if result != 0 { crate::desktop::show_error("Service setup failed and Windows could not roll back the added Log on as a service right. Review Local Security Policy."); }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, path::{Path, PathBuf}, time::{Duration, Instant}};
+    use windows_service::{service::{ServiceAccess, ServiceStartType, ServiceState},
+        service_manager::{ServiceManager, ServiceManagerAccess}};
+    use windows_sys::Win32::{
+        NetworkManagement::NetManagement::{NetUserAdd, NetUserDel, USER_INFO_1, USER_PRIV_USER, UF_SCRIPT, UF_NORMAL_ACCOUNT},
+        Security::{ImpersonateLoggedOnUser, RevertToSelf},
+        System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    };
+
+    // No password is passed to a subprocess or emitted into test evidence.
+    struct TestUser(Vec<u16>);
+    impl Drop for TestUser {
+        fn drop(&mut self) {
+            let code = unsafe { NetUserDel(null(), self.0.as_ptr()) };
+            if code != 0 { eprintln!("disposable account cleanup failed ({code})"); }
+        }
+    }
+    fn disposable_user() -> Result<(TestUser, Account)> {
+        let random = crate::config::random_token()?;
+        let name = format!("pm-ci-{}", &random[..12]);
+        let mut user = wide(OsStr::new(&name));
+        let mut password = Password(wide(OsStr::new(&format!("Pm9!{}", crate::config::random_token()?))));
+        let mut info: USER_INFO_1 = unsafe { zeroed() };
+        info.usri1_name = user.as_mut_ptr();
+        info.usri1_password = password.0.as_mut_ptr();
+        info.usri1_priv = USER_PRIV_USER;
+        info.usri1_flags = UF_SCRIPT | UF_NORMAL_ACCOUNT;
+        let mut parameter = 0;
+        let code = unsafe { NetUserAdd(null(), 1, (&info as *const USER_INFO_1).cast(), &mut parameter) };
+        ensure!(code == 0, "create disposable local account ({code}, parameter {parameter})");
+        let cleanup = TestUser(user);
+        Ok((cleanup, Account::from_credentials(&name, password)?))
+    }
+    fn impersonate(account: &Account, check: impl FnOnce() -> Result<()>) -> Result<()> {
+        let user = wide(account.local_user.as_ref().context("missing local account")?);
+        let domain = wide(OsStr::new("."));
+        let mut token = null_mut();
+        ensure!(unsafe { LogonUserW(user.as_ptr(), domain.as_ptr(),
+            account.password.as_ref().context("missing test password")?.0.as_ptr(),
+            LOGON32_LOGON_NETWORK, LOGON32_PROVIDER_DEFAULT, &mut token) } != 0,
+            "network logon for native access check");
+        let token = unsafe { OwnedHandle::from_raw_handle(token) };
+        ensure!(unsafe { ImpersonateLoggedOnUser(token.as_raw_handle()) } != 0, "impersonate disposable account");
+        struct Revert;
+        impl Drop for Revert { fn drop(&mut self) {
+            assert_ne!(unsafe { RevertToSelf() }, 0, "restore CI identity");
+        } }
+        let _revert = Revert;
+        check()
+    }
+    struct Installation { root: PathBuf, stage: PathBuf, installed: bool }
+    impl Drop for Installation {
+        fn drop(&mut self) {
+            if self.installed { let _ = crate::service::uninstall(); }
+            if self.root.exists() { let _ = fs::remove_dir_all(&self.root); }
+            if self.stage.exists() { let _ = fs::remove_dir_all(&self.stage); }
+        }
+    }
+    #[test]
+    #[ignore = "requires a disposable elevated GitHub-hosted Windows runner and the tested release EXE"]
+    fn dedicated_service_native_contract() -> Result<()> {
+        ensure!(std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+            && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted"),
+            "refusing to alter a non-disposable Windows host");
+        require_elevated()?;
+        let root = service_security::root()?;
+        ensure!(!root.exists(), "refusing to alter existing service storage");
+        let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+        match manager.open_service("ProcessMonitor", ServiceAccess::QUERY_CONFIG) {
+            Err(windows_service::Error::Winapi(e)) if e.raw_os_error() == Some(1060) => {},
+            _ => anyhow::bail!("refusing to alter an existing SCM registration"),
+        }
+        let (_dedicated_user, account) = disposable_user()?;
+        let (_ordinary_user, ordinary) = disposable_user()?;
+        // A newly created normal user must not have service logon by default.
+        let denied = |a: &Account| -> Result<()> {
+            let err = a.logon(LOGON32_LOGON_SERVICE).expect_err("unexpected service logon right");
+            ensure!(err.downcast_ref::<std::io::Error>().and_then(|e| e.raw_os_error()) == Some(1385),
+                "service logon denied for unexpected reason");
+            Ok(())
+        };
+        denied(&account)?;
+        let grant = account.service_right()?.context("expected newly assigned service right")?;
+        account.logon(LOGON32_LOGON_SERVICE)?;
+        drop(grant);
+        denied(&account)?;
+        let bytes = fs::read(Path::new("target/release/process-monitor.exe"))?;
+        let stage = root.parent().context("Program Files parent")?
+            .join(format!("pm-ci-{}", crate::config::random_token()?));
+        let mut cleanup = Installation { root, stage, installed: false };
+        let image = service_security::stage_test_image(&cleanup.stage, &bytes)?;
+        let sid = account.sid.clone();
+        let name = account.name.clone();
+        // Keep a second native credential buffer only in this test process.
+        let check_account = Account::from_credentials(
+            account.local_user.as_ref().unwrap().to_str().unwrap(),
+            Password(account.password.as_ref().unwrap().0.clone()))?;
+        crate::service::install_as(&image, None, account)?;
+        cleanup.installed = true;
+        check_account.logon(LOGON32_LOGON_SERVICE)?;
+        let actual_image = service_security::image()?;
+        let config = service_security::config()?;
+        ensure!(fs::read(&actual_image)? == bytes, "SCM executable differs from release candidate");
+        let service = manager.open_service("ProcessMonitor", ServiceAccess::QUERY_CONFIG | ServiceAccess::QUERY_STATUS)?;
+        let registered = service.query_config()?;
+        ensure!(registered.account_name.as_ref().is_some_and(|a| a.eq_ignore_ascii_case(&name))
+            && registered.start_type == ServiceStartType::OnDemand, "dedicated account or start type mismatch");
+        impersonate(&check_account, || {
+            ensure!(fs::File::open(&config).is_ok(), "service user cannot read own config");
+            ensure!(fs::OpenOptions::new().write(true).open(&actual_image).is_err(), "service user may replace its executable");
+            Ok(())
+        })?;
+        impersonate(&ordinary, || {
+            ensure!(fs::File::open(&actual_image).is_ok(), "ordinary user cannot read protected EXE");
+            ensure!(fs::File::open(&config).is_err(), "ordinary user can read service credential");
+            ensure!(fs::OpenOptions::new().write(true).open(&actual_image).is_err(), "ordinary user can write service image");
+            Ok(())
+        })?;
+        use crate::service::AdminAction::*;
+        crate::service::manage_registered(Automatic)?;
+        ensure!(service.query_config()?.start_type == ServiceStartType::AutoStart, "automatic SCM state");
+        crate::service::manage_registered(Manual)?;
+        ensure!(service.query_config()?.start_type == ServiceStartType::OnDemand, "manual SCM state");
+        crate::service::manage_registered(Start)?;
+        let status = service.query_status()?;
+        ensure!(status.current_state == ServiceState::Running, "dedicated service not running");
+        let pid = status.process_id.context("missing dedicated service PID")?;
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        ensure!(!process.is_null(), "open actual dedicated service");
+        let process = unsafe { OwnedHandle::from_raw_handle(process) };
+        let mut token = null_mut();
+        ensure!(unsafe { OpenProcessToken(process.as_raw_handle(), TOKEN_QUERY, &mut token) } != 0, "query actual service token");
+        let token = unsafe { OwnedHandle::from_raw_handle(token) };
+        ensure!(non_admin_sid(token.as_raw_handle())? == sid, "SCM process ran under wrong principal");
+        crate::service::manage_registered(Stop)?;
+        ensure!(service.query_status()?.current_state == ServiceState::Stopped, "dedicated stop failed");
+        drop(service);
+        crate::service::manage_registered(Remove)?;
+        cleanup.installed = false;
+        ensure!(config.exists(), "uninstall deleted protected configuration");
+        let deadline = Instant::now()+Duration::from_secs(10);
+        loop {
+            match manager.open_service("ProcessMonitor", ServiceAccess::QUERY_CONFIG) {
+                Err(windows_service::Error::Winapi(e)) if e.raw_os_error() == Some(1060) => break,
+                _ => ensure!(Instant::now()<deadline, "dedicated SCM registration remained"),
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        fs::remove_dir_all(&cleanup.root)?;
+        fs::remove_dir_all(&cleanup.stage)?;
+        println!("Dedicated SCM account, actual non-admin token, logon right grant and rollback, private data/EXE denial, automatic/manual/start/stop/remove verified");
+        Ok(())
     }
 }

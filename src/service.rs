@@ -128,10 +128,10 @@ fn owned(service: &Service) -> Result<String> {
 }
 
 pub fn install(source: Option<&Path>) -> Result<()> {
-    install_as(source, crate::service_account::Account::local_service())
+    install_as(&std::env::current_exe()?, source, crate::service_account::Account::local_service())
 }
 
-fn install_as(source: Option<&Path>, account: crate::service_account::Account) -> Result<()> {
+pub(crate) fn install_as(image: &Path, source: Option<&Path>, account: crate::service_account::Account) -> Result<()> {
     crate::service_account::require_elevated()?;
     let manager = manager(ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)
         .context("service setup requires an elevated administrator")?;
@@ -143,7 +143,7 @@ fn install_as(source: Option<&Path>, account: crate::service_account::Account) -
     // Authenticate before provisioning and keep newly assigned rights scoped
     // to this operation until the SCM registration has been verified.
     let right = account.service_right()?;
-    crate::service_security::prepare(source, &account.sid)?;
+    crate::service_security::prepare(image, source, &account.sid)?;
     account.register(&crate::service_security::image()?, &crate::service_security::config()?)?;
     let service = match manager.open_service(NAME, ServiceAccess::CHANGE_CONFIG | ServiceAccess::QUERY_CONFIG | ServiceAccess::DELETE) {
         Ok(service) => service,
@@ -277,8 +277,7 @@ impl AdminAction {
 // browser-supplied path, account, credential, port or arbitrary command.
 pub fn admin(action: AdminAction) -> Result<bool> {
     use std::{ffi::OsStr, os::windows::ffi::OsStrExt, ptr::null_mut};
-    use windows_sys::Win32::{System::Services::{ChangeServiceConfigW, SERVICE_NO_CHANGE, SERVICE_AUTO_START, SERVICE_DEMAND_START},
-        UI::WindowsAndMessaging::{MessageBoxW, MB_YESNO, MB_DEFBUTTON2, MB_ICONQUESTION, IDYES}};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_YESNO, MB_DEFBUTTON2, MB_ICONQUESTION, IDYES};
     crate::service_account::require_elevated()?;
     let _source = crate::service_security::protected(&std::env::current_exe()?)?;
     let wide = |value: &str| OsStr::new(value).encode_wide().chain(Some(0)).collect::<Vec<_>>();
@@ -292,9 +291,19 @@ pub fn admin(action: AdminAction) -> Result<bool> {
             AdminAction::InstallLocal => crate::service_account::Account::local_service(),
             _ => match crate::service_account::Account::prompt()? { Some(account) => account, None => return Ok(false) },
         };
-        install_as(None, account)?;
+        install_as(&std::env::current_exe()?, None, account)?;
         return Ok(true);
     }
+    manage_registered(action)
+}
+
+// Shared native SCM operation, reached only after explicit native confirmation
+// in the product. The integration test exercises the same operating-system path.
+pub(crate) fn manage_registered(action: AdminAction) -> Result<bool> {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::System::Services::{ChangeServiceConfigW, SERVICE_NO_CHANGE, SERVICE_AUTO_START, SERVICE_DEMAND_START};
+    crate::service_account::require_elevated()?;
+    ensure!(!action.installation(), "installation requires explicit account selection");
     if matches!(action, AdminAction::Remove) { uninstall()?; return Ok(true); }
     let manager = manager(ServiceManagerAccess::CONNECT)?;
     let access = match action {

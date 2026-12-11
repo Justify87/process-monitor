@@ -52,6 +52,8 @@ jobs:
       - name: Native Windows service smoke
         shell: cmd
         run: python scripts/smoke_test.py target/release/process-monitor.exe --service
+      - name: Dedicated service account and native SCM contract
+        run: cargo +stable test --locked dedicated_service_native_contract -- --ignored --nocapture
       - name: Native desktop login registration and stored command
         run: python scripts/smoke_test.py target/release/process-monitor.exe --desktop-startup
       - name: Install browser test tooling (CI only)
