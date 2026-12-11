@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 use std::{ffi::{c_void, OsStr, OsString}, fs::{self, File, OpenOptions},
     io::{Read, Write}, mem::size_of, os::windows::{ffi::{OsStrExt, OsStringExt},
         fs::{MetadataExt, OpenOptionsExt}, io::{AsRawHandle, FromRawHandle}},
-    path::{Component, Path, PathBuf, Prefix}, ptr::{null, null_mut}};
+    path::{Component, Path, PathBuf, Prefix}, ptr::null_mut};
 use windows_sys::Win32::{
     Foundation::LocalFree,
     Security::{ACL, ACE_HEADER, ACCESS_ALLOWED_ACE, SECURITY_ATTRIBUTES, GetAce,
@@ -115,7 +115,7 @@ fn verify(path: &Path, private_root: Option<(&Path, &str)>) -> Result<Guard> {
             "reparse point is not allowed in service path {}", current.display());
         ensure!(index == names.len() || meta.is_dir(), "service ancestor is not a directory");
         let private = private_root.filter(|(root, _)| current.starts_with(root)).map(|(_, sid)| sid);
-        verify_acl(&file, index + 1 < names.len(), private)
+        verify_acl(&file, (index == 0 && !names.is_empty()) || index + 1 < names.len(), private)
             .with_context(|| format!("untrusted service path {}", current.display()))?;
         handles.push(file);
     }
@@ -190,7 +190,7 @@ fn write_new(path: &Path, bytes: &[u8], sid: &str, data: bool) -> Result<()> {
     Ok(())
 }
 fn read_locked(path: &Path) -> Result<Vec<u8>> {
-    let mut file = OpenOptions::new().read(true).share_mode(1).open(path)?;
+    let file = OpenOptions::new().read(true).share_mode(1).open(path)?;
     ensure!(file.metadata()?.len() <= 64 * 1024 * 1024, "service input file exceeds 64 MiB");
     let mut bytes = Vec::new();
     file.take(64 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
@@ -220,6 +220,15 @@ pub fn prepare(source_config: Option<&Path>, sid: &str) -> Result<()> {
     let _source_guard = protected(&source).context("Place the trusted EXE in an administrator-protected folder before service setup")?;
     let binary = read_locked(&source)?;
     ensure!(binary.starts_with(b"MZ"), "source is not a Windows executable");
+    let imported = if let Some(path) = source_config {
+        let _guard = protected(path).context("service configuration import must be administrator-protected")?;
+        let text = String::from_utf8(read_locked(path)?)?;
+        let mut candidate = crate::config::Config::parse(&text)?;
+        candidate.token = crate::config::random_token()?;
+        candidate.validate_service_port()?;
+        for entry in &candidate.process { workload(entry)?; }
+        Some(candidate)
+    } else { None };
     let root = root()?;
     create_dir(&root, sid, false)?;
     let _root_guard = protected(&root)?;
@@ -233,14 +242,8 @@ pub fn prepare(source_config: Option<&Path>, sid: &str) -> Result<()> {
     let _data_guard = private(&data, &data, sid)?;
     let config = config()?;
     if !config.try_exists()? {
-        let candidate = match source_config {
-            Some(path) => {
-                let _guard = protected(path).context("service configuration import must be administrator-protected")?;
-                let text = String::from_utf8(read_locked(path)?)?;
-                let mut candidate = crate::config::Config::parse(&text)?;
-                candidate.token = crate::config::random_token()?;
-                candidate
-            }
+        let candidate = match imported {
+            Some(candidate) => candidate,
             None => {
                 let mut candidate = crate::config::Config::initial()?;
                 candidate.port = 8787;

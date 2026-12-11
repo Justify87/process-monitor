@@ -137,11 +137,11 @@ pub fn install(source: Option<&Path>) -> Result<()> {
         dependencies: vec![], account_name: Some(r"NT AUTHORITY\LocalService".into()), account_password: None,
     };
     let service = manager.create_service(&info, ServiceAccess::CHANGE_CONFIG | ServiceAccess::QUERY_CONFIG | ServiceAccess::DELETE)?;
-    if let Err(e) = service.set_description("Local process supervisor (LocalService)") {
-        let _ = service.delete();
-        return Err(e.into());
+    if let Err(e) = service.set_description("Local process supervisor (LocalService)").map_err(anyhow::Error::from)
+        .and_then(|_| owned(&service)) {
+        let rollback = service.delete();
+        return match rollback { Ok(()) => Err(e), Err(cleanup) => Err(e.context(format!("service registration rollback failed: {cleanup}"))) };
     }
-    owned(&service)?;
     println!("Protected service registered, Manual start, LocalService. Data retained in the protected installation. Stop former workload owners before configuring or starting it.");
     Ok(())
 }

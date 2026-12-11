@@ -212,22 +212,56 @@ def protected_service_smoke(exe):
     check(subprocess.run(["sc.exe","query","ProcessMonitor"],capture_output=True).returncode==1060,
           "refusing to modify an existing service")
     system=Path(os.environ["SystemRoot"])/"System32"
-    staged=Path(tempfile.mkdtemp(prefix="pm-operator-",dir=program_files))
+    # Explicit native security descriptor on creation. icacls /setowner
+    # after inheritance removal failed with access denied on hosted runners.
+    # This fixture is external to the product-owned installation.
+    import msvcrt
+    class SecurityAttributes(ctypes.Structure):
+        _fields_=[("nLength",wintypes.DWORD),("lpSecurityDescriptor",ctypes.c_void_p),
+                  ("bInheritHandle",wintypes.BOOL)]
+    adv=ctypes.WinDLL("advapi32",use_last_error=True)
+    convert=adv.ConvertStringSecurityDescriptorToSecurityDescriptorW
+    convert.argtypes=[wintypes.LPCWSTR,wintypes.DWORD,ctypes.POINTER(ctypes.c_void_p),ctypes.c_void_p]
+    convert.restype=wintypes.BOOL
+    local_free=kernel.LocalFree
+    local_free.argtypes=[ctypes.c_void_p];local_free.restype=ctypes.c_void_p
+    create_dir=kernel.CreateDirectoryW
+    create_dir.argtypes=[wintypes.LPCWSTR,ctypes.POINTER(SecurityAttributes)]
+    create_dir.restype=wintypes.BOOL
+    create_file=kernel.CreateFileW
+    create_file.argtypes=[wintypes.LPCWSTR,wintypes.DWORD,wintypes.DWORD,
+        ctypes.POINTER(SecurityAttributes),wintypes.DWORD,wintypes.DWORD,wintypes.HANDLE]
+    create_file.restype=wintypes.HANDLE
+    def protected_object(path,data=None):
+        flags="OICI" if data is None else ""
+        descriptor=ctypes.c_void_p()
+        sddl=f"O:BAG:BAD:P(A;{flags};FA;;;SY)(A;{flags};FA;;;BA)(A;{flags};0x1200a9;;;LS)"
+        if not convert(sddl,1,ctypes.byref(descriptor),None):raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            attr=SecurityAttributes(ctypes.sizeof(SecurityAttributes),descriptor,False)
+            if data is None:
+                if not create_dir(str(path),ctypes.byref(attr)):raise ctypes.WinError(ctypes.get_last_error())
+            else:
+                handle=create_file(str(path),0x40000000,0,ctypes.byref(attr),1,0x80,None)
+                if handle==ctypes.c_void_p(-1).value:raise ctypes.WinError(ctypes.get_last_error())
+                with os.fdopen(msvcrt.open_osfhandle(handle,os.O_BINARY|os.O_WRONLY),"wb") as file:file.write(data)
+        finally:local_free(descriptor)
+    staged=program_files/("pm-operator-"+uuid.uuid4().hex)
     image=staged/"process-monitor.exe"
     source=staged/"config.toml"
     fixed_port=port()
-    # Ordinary service workloads are intentionally staged by the operator.
     script=staged/"child.cmd"
-    script.write_text('@echo off\r\nstart "" /b "%SystemRoot%\\System32\\PING.EXE" -n 120 127.0.0.1\r\n',encoding="ascii")
-    shutil.copyfile(exe,image)
-    rows=[f"port={fixed_port}",f'token="{secrets.token_hex(32)}"',"[[process]]",
-          'id="child"','name="Owned child tree"',f'program={json.dumps(str(script))}',
-          f'cwd={json.dumps(str(staged))}',"args=[]","autostart=true","autorestart=false"]
-    source.write_text("\n".join(rows)+"\n",encoding="utf-8")
-    # Explicit trusted operator staging, not grants on the product directory.
-    command("icacls",str(staged),"/inheritance:r","/grant:r","*S-1-5-32-544:(OI)(CI)F",
-            "*S-1-5-18:(OI)(CI)F","*S-1-5-19:(OI)(CI)RX","/T")
-    command("icacls",str(staged),"/setowner","*S-1-5-32-544","/T")
+    protected_object(staged)
+    try:
+        protected_object(script,b'@echo off\r\nstart "" /b "%SystemRoot%\\System32\\PING.EXE" -n 120 127.0.0.1\r\n')
+        protected_object(image,exe.read_bytes())
+        rows=[f"port={fixed_port}",f'token="{secrets.token_hex(32)}"',"[[process]]",
+              'id="child"','name="Owned child tree"',f'program={json.dumps(str(script))}',
+              f'cwd={json.dumps(str(staged))}',"args=[]","autostart=true","autorestart=false"]
+        protected_object(source,("\n".join(rows)+"\n").encode("utf-8"))
+    except BaseException:
+        shutil.rmtree(staged)
+        raise
     installed=False
     def raw(*args):
         return subprocess.run([str(x) for x in args],capture_output=True,text=True,timeout=40)
