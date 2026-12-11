@@ -11,9 +11,12 @@ import urllib.request
 import urllib.parse
 from playwright.sync_api import sync_playwright, expect
 from smoke_test import wait, desktop_root
+from m09_native_surfaces import choose_picker
 
 exe=Path(sys.argv[1]).resolve()
 def main():
+    sys.stdout.reconfigure(encoding="utf-8",errors="backslashreplace")
+    sys.stderr.reconfigure(encoding="utf-8",errors="backslashreplace")
     env={**os.environ,"PM_NO_BROWSER":"1"}
     root=desktop_root()
     assert not root.exists(), "refusing to alter pre-existing desktop configuration"
@@ -56,6 +59,30 @@ def main():
             page.get_by_role("button",name="+ Add application").click()
             page.locator('[data-key="name"]').fill("Ping from UI")
             system=Path(os.environ["SystemRoot"])/"System32"
+            # Actual product cross-layer native path selection and cancellation.
+            # Fixture files are normal synthetic workloads, not a UI fixture.
+            appdir=(root/"Application ü 雪").resolve()
+            appdir.mkdir()
+            selected=appdir/"Ping ü 雪.exe"
+            shutil.copyfile(system/"PING.EXE",selected)
+            workdir=(root/"Working ü 雪").resolve()
+            workdir.mkdir()
+            program=page.locator('[data-key="program"]')
+            cwd=page.locator('[data-key="cwd"]')
+            page.get_by_role("button",name="Browse application…").click()
+            choose_picker(proc.pid,"file",selected)
+            expect(program).to_have_value(str(selected))
+            expect(cwd).to_have_value(str(appdir))
+            page.get_by_role("button",name="Browse application…").click()
+            choose_picker(proc.pid,"file")
+            expect(program).to_have_value(str(selected))
+            page.get_by_role("button",name="Browse folder…").click()
+            choose_picker(proc.pid,"folder",workdir)
+            expect(cwd).to_have_value(str(workdir))
+            page.get_by_role("button",name="Browse folder…").click()
+            choose_picker(proc.pid,"folder")
+            expect(cwd).to_have_value(str(workdir))
+            cwd.fill("")
             page.locator('[data-key="program"]').fill(str(system/"PING.EXE"))
             expect(page.locator('[data-key="cwd"]')).to_have_value(str(system))
             page.locator('[data-key="cwd"]').fill(str(system))

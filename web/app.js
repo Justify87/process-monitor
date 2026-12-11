@@ -2,6 +2,9 @@
 const $ = id => document.getElementById(id);
 let token = '';
 let revision = null;
+let instance = null;
+let nativePicker = false;
+let pickerPending = false;
 let panel = 'process';
 let dirty = false;
 let selectedLog = null;
@@ -28,8 +31,8 @@ function lock() {
   $('logout').hidden = true;
   $('connection').textContent = 'Not connected';
 }
-async function request(path, method = 'GET', body) {
-  const response = await fetch(path, {method, headers:{Authorization:'Bearer ' + token, ...(body ? {'Content-Type':'application/json'} : {})}, body: body ? JSON.stringify(body) : undefined, cache:'no-store', credentials:'omit', signal:AbortSignal.timeout(8000)});
+async function request(path, method = 'GET', body, signal = AbortSignal.timeout(8000)) {
+  const response = await fetch(path, {method, headers:{Authorization:'Bearer ' + token, ...(body ? {'Content-Type':'application/json'} : {})}, body: body ? JSON.stringify(body) : undefined, cache:'no-store', credentials:'omit', signal});
   if (response.status === 401) throw new Error('Invalid token');
   if (!response.ok) throw new Error((await response.text()) || 'HTTP ' + response.status);
   return response.json();
@@ -128,6 +131,7 @@ $('login-form').addEventListener('submit', e => {
 $('logout').addEventListener('click', () => { lock(); message(''); });
 
 function showPanel(name) {
+  if(pickerPending)return false;
   if(panel==='settings' && name!=='settings' && dirty && !confirm('Discard unsaved settings?'))return false;
   if(name!=='settings') dirty=false;
   panel = name;
@@ -159,11 +163,38 @@ function addEditor(p={id:crypto.randomUUID(),name:'',program:'',cwd:'',args:[],a
     const path=unquote(program.value.trim());
     const end=Math.max(path.lastIndexOf('\\'),path.lastIndexOf('/'));
     if(end>1 && (!cwd.value || cwd.value===suggestedCwd)){
-      suggestedCwd=path.slice(0,end);cwd.value=suggestedCwd;
+      suggestedCwd=/^[A-Za-z]:[\\/]/.test(path)&&end===2?path.slice(0,3):path.slice(0,end);cwd.value=suggestedCwd;
     }
   });
   program.addEventListener('change',()=>{program.value=unquote(program.value.trim());});
   cwd.addEventListener('input',()=>{suggestedCwd=null;});
+  if(nativePicker){
+    function browse(label, kind, input){
+      const button=el('button',label);button.type='button';
+      input.parentElement.append(button);
+      button.onclick=async()=>{
+        if(pickerPending)return;
+        pickerPending=true;
+        const controls=Array.from($('settings-form').querySelectorAll('input,button'));
+        const previous=controls.map(n=>n.disabled);
+        controls.forEach(n=>n.disabled=true);
+        const epoch=generation;
+        try{
+          const result=await request('/api/picker/'+kind,'POST',undefined,new AbortController().signal);
+          if(epoch===generation && item.isConnected && result.path!==null){
+            input.value=result.path;input.dispatchEvent(new Event('input',{bubbles:true}));
+          }
+        }catch(e){if(epoch===generation)message(e.message);}
+        finally{
+          pickerPending=false;
+          controls.forEach((n,i)=>n.disabled=previous[i]);
+          if(button.isConnected)button.focus();
+        }
+      };
+    }
+    browse('Browse application…','file',program);
+    browse('Browse folder…','folder',cwd);
+  }
   const args=el('div',undefined,'arguments'); args.append(el('p','Arguments (EXE only; one field per argument)','muted'));
   function arg(value='') {
     const row=el('div',undefined,'arg-row'); const input=el('input'); input.value=value; input.dataset.arg='1'; input.setAttribute('aria-label','Argument');
@@ -204,7 +235,7 @@ $('startup-save').onclick=async()=>{
   finally { $('startup-save').disabled=false; }
 };
 async function loadSettings() {
-  const s=await request('/api/settings'); revision=s.revision;
+  const s=await request('/api/settings'); revision=s.revision; instance=s.instance; nativePicker=s.desktop;
   $('startup-settings').hidden=!s.desktop;
   if(s.desktop) await loadStartup();
   $('port').value=s.port; $('debug').checked=s.debug; $('config-location').textContent='Configuration: '+s.config_path;
@@ -227,6 +258,7 @@ $('settings-form').addEventListener('click',e=>{if(e.target.type==='button' && !
 $('reload-settings').onclick=async()=>{if(!confirm('Discard unsaved changes?'))return;try{await loadSettings();message('Settings reloaded.');}catch(e){message(e.message);}};
 $('settings-form').onsubmit=async e=>{
   e.preventDefault();
+  if(pickerPending)return;
   const process=Array.from($('edit-processes').children,item=>{
     const value={id:item.dataset.id,args:Array.from(item.querySelectorAll('[data-arg]'),x=>x.value)};
     for(const input of item.querySelectorAll('[data-key]')) value[input.dataset.key]=input.type==='checkbox'?input.checked: (['program','cwd'].includes(input.dataset.key)?unquote(input.value.trim()):input.value.trim());
@@ -234,8 +266,8 @@ $('settings-form').onsubmit=async e=>{
   });
   const button=e.submitter; if(button)button.disabled=true;
   try{
-    const s=await request('/api/settings','PUT',{revision,port:Number($('port').value),debug:$('debug').checked,process});
-    revision=s.revision;dirty=false;message('Settings saved. Port, autostart and verbose diagnostics changes apply on the next monitor start.');showPanel('process');await refresh();
+    const s=await request('/api/settings','PUT',{instance,revision,port:Number($('port').value),debug:$('debug').checked,process});
+    instance=s.instance;revision=s.revision;dirty=false;message('Settings saved. Port, autostart and verbose diagnostics changes apply on the next monitor start.');showPanel('process');await refresh();
   }catch(e){message(e.message);}finally{if(button)button.disabled=false;}
 };
 async function diagnostics(id=null){
@@ -256,6 +288,7 @@ $('show-diagnostics').onclick=()=>diagnostics();$('monitor-log').onclick=()=>dia
 $('quit').onclick=async()=>{if(!confirm('Exit Process Monitor and stop all managed applications?'))return;
   try{await request('/api/quit','POST');lock();message('Shutdown requested. Process Monitor will stop its managed applications and exit.');}catch(e){message(e.message);}
 };
+window.addEventListener('beforeunload',event=>{if(dirty||pickerPending){event.preventDefault();event.returnValue='';}});
 const initialView=new URLSearchParams(location.search).get('view');
 const fragment=location.hash.slice(1);
 if(/^[0-9a-f]{64}$/i.test(fragment)){

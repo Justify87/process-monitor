@@ -67,7 +67,7 @@ fn run_service() -> Result<()> {
             handle.set_service_status(status(ServiceState::StopPending, 0))?;
             lock.set_len(0)?;
             Ok(())
-        }, crate::web::Mode::Service));
+        }, None, crate::web::Mode::Service));
         drop(runtime);
         result
     })();

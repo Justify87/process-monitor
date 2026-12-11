@@ -22,14 +22,17 @@ struct App {
     logs: PathBuf,
     shutdown: tokio::sync::watch::Sender<bool>,
     mode: Mode,
+    picker: Option<crate::picker::Client>,
 }
 struct SettingsState {
     config: Config,
     revision: u64,
+    instance: String,
     entries: Vec<Entry>,
 }
 #[derive(Serialize)]
 struct Settings {
+    instance: String,
     revision: u64,
     port: u16,
     config_path: PathBuf,
@@ -43,6 +46,7 @@ struct Settings {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SettingsUpdate {
+    instance: String,
     revision: u64,
     port: u16,
     #[serde(default)]
@@ -111,7 +115,7 @@ async fn action(State(app): State<Shared>, RoutePath((id, action)): RoutePath<(S
 }
 
 fn settings_view(app: &App, state: &SettingsState) -> Settings {
-    Settings { revision: state.revision, port: state.config.port, config_path: app.config_path.clone(),
+    Settings { instance: state.instance.clone(), revision: state.revision, port: state.config.port, config_path: app.config_path.clone(),
         log_path: app.config_path.with_file_name("monitor.log"), active_port: app.active_port, debug: state.config.debug, process: state.config.process.clone(),
         can_quit: app.mode.can_quit(), desktop: app.mode == Mode::Desktop }
 }
@@ -123,7 +127,6 @@ async fn get_settings(State(app): State<Shared>) -> Response {
 }
 
 fn apply_settings(state: &mut SettingsState, update: SettingsUpdate, path: &Path, logs: &Path) -> Result<()> {
-    anyhow::ensure!(update.revision == state.revision, "Settings changed in another tab. Reload and try again.");
     let candidate = Config { port: update.port, token: state.config.token.clone(), debug: update.debug, process: update.process };
     candidate.validate()?;
     for p in &candidate.process {
@@ -156,6 +159,9 @@ async fn save_settings(State(app): State<Shared>, Json(update): Json<SettingsUpd
     let Ok(mut guard) = app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
     let Some(state) = guard.as_mut() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
     if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
+    if update.instance != state.instance || update.revision != state.revision {
+        return (StatusCode::CONFLICT, "Settings changed in another tab or monitor instance. Reload explicitly before saving.").into_response();
+    }
     if !app.mode.can_quit() && update.port == 0 {
         return (StatusCode::BAD_REQUEST, "Windows service requires a fixed nonzero dashboard port.").into_response();
     }
@@ -201,6 +207,26 @@ async fn process_log(State(app): State<Shared>, RoutePath(id): RoutePath<String>
     tail_log(&app.logs.join(format!("process-{id}.log")))
 }
 
+#[derive(Serialize)]
+struct Selection { path: Option<String> }
+
+async fn choose_path(State(app): State<Shared>, RoutePath(kind): RoutePath<String>) -> Response {
+    let Some(picker) = &app.picker else { return StatusCode::NOT_FOUND.into_response(); };
+    if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
+    let kind = match kind.as_str() {
+        "file" => crate::picker::Kind::File,
+        "folder" => crate::picker::Kind::Folder,
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    // No manager lock is held during the native modal interaction.
+    match picker.pick(kind).await {
+        Ok(path) => Json(Selection { path }).into_response(),
+        Err(crate::picker::Error::Busy) => (StatusCode::CONFLICT, "A native picker is already open.").into_response(),
+        Err(crate::picker::Error::Unavailable) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Err(crate::picker::Error::Native(e)) => (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(),
+    }
+}
+
 async fn get_startup(State(app): State<Shared>) -> Response {
     if app.mode != Mode::Desktop { return StatusCode::NOT_FOUND.into_response(); }
     match crate::startup::status() {
@@ -232,7 +258,7 @@ async fn quit(State(app): State<Shared>) -> Response {
     } else { (StatusCode::CONFLICT, "Stop the Windows service through Services.").into_response() }
 }
 
-pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shutdown: impl Future<Output = ()>, ready: impl FnOnce(&str) -> Result<()>, stopping: impl FnOnce() -> Result<()>, mode: Mode) -> Result<()> {
+pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shutdown: impl Future<Output = ()>, ready: impl FnOnce(&str) -> Result<()>, stopping: impl FnOnce() -> Result<()>, picker: Option<crate::picker::Client>, mode: Mode) -> Result<()> {
     let interactive = mode.can_quit();
     let mut quit_rx = stop.subscribe();
     let (config, first) = match std::fs::metadata(config_path) {
@@ -269,11 +295,12 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         active_port,
         host,
         localhost: format!("localhost:{active_port}"),
-        state: Mutex::new(Some(SettingsState { config, revision: 0, entries })),
+        state: Mutex::new(Some(SettingsState { config, revision: 0, instance: crate::config::random_token()?, entries })),
         config_path: config_path.to_owned(),
         logs,
         shutdown: stop.clone(),
         mode,
+        picker,
     });
     let router = Router::new()
         .route("/", get(index))
@@ -283,6 +310,7 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         .route("/api/settings", get(get_settings).put(save_settings))
         .route("/api/diagnostics", get(diagnostic_log))
         .route("/api/processes/{id}/log", get(process_log))
+        .route("/api/picker/{kind}", post(choose_path))
         .route("/api/startup", get(get_startup).put(set_startup))
         .route("/api/quit", post(quit))
         .route("/api/processes/{id}/{action}", post(action))

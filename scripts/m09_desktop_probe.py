@@ -1,9 +1,4 @@
-"""Temporary M09 A probe: real hosted Windows desktop, no product hooks.
-
-This first discriminating check is not acceptance of tray, browser launch,
-file/folder dialogs, cross-layer interaction or the finished executable.
-Remove the fixture after the real product can supply the native surfaces.
-"""
+"""Native Windows session preconditions and WinApp CLI evidence helpers."""
 import ctypes as C
 from ctypes import wintypes as W
 import json
@@ -166,55 +161,13 @@ def cli(label, *args):
     return completed.stdout
 
 
-def dialog_case(label, verb, button, expected):
-    title = f"Process Monitor M09 probe {label}"
-    process = subprocess.Popen([sys.executable, __file__, "--dialog", title])
-    try:
-        deadline = time.monotonic() + 15
-        hwnd = None
-        while time.monotonic() < deadline:
-            candidate = find_window("#32770", title)
-            if candidate and visible(candidate):
-                identity = window_identity(candidate)
-                require(identity["pid"] == process.pid, "foreign dialog HWND")
-                require(identity["session"] == session_id(os.getpid()), "foreign dialog session")
-                hwnd = candidate
-                print(f"{label}: {identity}", flush=True)
-                break
-            require(process.poll() is None, "native fixture exited before dialog appeared")
-            time.sleep(0.1)
-        require(hwnd, "native dialog did not appear")
-        target = ("-w", str(hwnd))
-        cli(label + "-inspect", "ui", "inspect", *target, "--json")
-        if verb == "click":
-            image = EVIDENCE / (label + ".png")
-            cli(label + "-capture", "ui", "screenshot", *target,
-                "--output", str(image), "--json")
-            require(image.is_file() and image.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"),
-                    "missing/invalid native PNG")
-        cli(label + "-action", "ui", verb, button, *target, "--type", "Button", "--json")
-        actual = process.wait(timeout=15)
-        require(actual == expected, f"dialog return {actual}, expected {expected}")
-        print(f"{label}: real MessageBoxW result={actual}", flush=True)
-    finally:
-        if process.poll() is None:
-            process.kill()
-            process.wait(timeout=10)
-
-
 def main():
     EVIDENCE.mkdir(exist_ok=True)
     version = cli("version", "--version")
     require("0.8.0" in version, "unexpected WinApp CLI version")
     info = preflight()
     cli("taskbar-inspect", "ui", "inspect", "-w", str(info["taskbar"]["hwnd"]), "--json")
-    dialog_case("uia-invoke", "invoke", "OK", 1)
-    dialog_case("physical-click", "click", "Cancel", 2)
-    print("Initial hosted desktop proof passed; remaining M09 A surfaces are not yet tested.")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "--dialog":
-        # MB_OKCANCEL | MB_SETFOREGROUND; native return value is the child exit code.
-        sys.exit(msgbox(None, "Disposable native CI fixture", sys.argv[2], 0x10001))
     main()

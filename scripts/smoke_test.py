@@ -146,7 +146,7 @@ def smoke(exe, service):
             denied("/api/processes/unknown/log","GET",404)
             denied("/api/processes/ping/log","GET",401,auth=False)
             check(isinstance(api("/api/processes/ping/log"),str),"process log not readable")
-            bad={k:settings[k] for k in ("revision","port","debug","process")}
+            bad={k:settings[k] for k in ("instance","revision","port","debug","process")}
             bad["process"]=json.loads(json.dumps(bad["process"]))
             bad["process"][0]["name"]="changed while running"
             denied("/api/settings","PUT",400,body=bad)
@@ -158,14 +158,17 @@ def smoke(exe, service):
             third=running("ping",second["root_pid"]); check(not alive(second["root_pid"]),"old root survived restart")
             act("stop"); wait(lambda:find("ping").get("phase")=="stopped")
             time.sleep(6); check(find("ping")["phase"]=="stopped","stop triggered retry")
-            update={k:settings[k] for k in ("revision","port","process")}
+            update={k:settings[k] for k in ("instance","revision","port","process")}
             update["process"]=json.loads(json.dumps(update["process"]))
             update["process"][0]["name"]="Ping edited"
             saved=api("/api/settings","PUT",update)
             check(saved["revision"]==settings["revision"]+1,"revision not incremented")
+            check(saved["instance"]==settings["instance"],"instance changed during save")
+            wrong_instance={**update,"revision":saved["revision"],"instance":"different-monitor"}
+            denied("/api/settings","PUT",409,body=wrong_instance)
             check(find("listener")["root_pid"]==listener["root_pid"],"unchanged process replaced")
             check(find("ping")["phase"]=="stopped","edit unexpectedly started process")
-            denied("/api/settings","PUT",400,body=update)
+            denied("/api/settings","PUT",409,body=update)
             check("Ping edited" in config.read_text(encoding="utf-8"),"edit not persisted")
             check("settings saved" in api("/api/diagnostics"),"diagnostic event missing")
             act("start"); fourth=running("ping")

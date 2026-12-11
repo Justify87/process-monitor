@@ -36,16 +36,17 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
     unsafe {
         match message {
             WM_QUERYENDSESSION => 1,
-            WM_ENDSESSION => { if wp != 0 { stop(); EndMenu(); } 0 }
-            READY | DONE | RECREATE => {
+            WM_ENDSESSION => { if wp != 0 { stop(); EndMenu(); crate::picker::cancel_active(None); } 0 }
+            crate::picker::CANCEL => { crate::picker::cancel_active(Some(wp)); 0 }
+            READY | DONE | RECREATE | crate::picker::REQUEST => {
                 // Nested modal message loops can dispatch posted messages.
                 // Retain notifications until the outer owner loop resumes.
-                let bit = match message { READY => 1, DONE => 2, _ => 4 };
+                let bit = match message { READY => 1, DONE => 2, RECREATE => 4, _ => 8 };
                 PENDING.with(|p| p.set(p.get() | bit));
-                if message == DONE { EndMenu(); }
+                if message == DONE { EndMenu(); crate::picker::cancel_active(None); }
                 0
             }
-            WM_CLOSE => { stop(); 0 }
+            WM_CLOSE => { stop(); crate::picker::cancel_active(None); 0 }
             WM_DESTROY => { PostQuitMessage(0); 0 }
             TRAY => {
                 match (lp as u32) & 0xffff {
@@ -174,6 +175,7 @@ pub fn run(config: PathBuf, lock: File, open_on_start: bool) -> Result<()> {
     // HWND is an opaque handle; only this owner thread mutates its window.
     let window = owner.hwnd as usize;
     let worker_stop = tx.clone();
+    let (picker, picker_rx) = crate::picker::channel(window);
     let worker = thread::Builder::new().name("monitor-runtime".into()).spawn(move || {
         let result = (|| -> Result<()> {
             let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
@@ -184,7 +186,7 @@ pub fn run(config: PathBuf, lock: File, open_on_start: bool) -> Result<()> {
                 ready_tx.send(url.to_owned()).context("desktop owner exited")?;
                 ensure!(unsafe { PostMessageW(window as HWND, READY, 0, 0) } != 0, "notify desktop readiness");
                 Ok(())
-            }, || { lock.set_len(0)?; Ok(()) }, crate::web::Mode::Desktop))
+            }, || { lock.set_len(0)?; Ok(()) }, Some(picker), crate::web::Mode::Desktop))
         })();
         unsafe { PostMessageW(window as HWND, DONE, 0, 0); }
         result
@@ -195,13 +197,13 @@ pub fn run(config: PathBuf, lock: File, open_on_start: bool) -> Result<()> {
     loop {
         let pending = PENDING.with(|p| {
             let bits = p.get();
-            let bit = if bits & 2 != 0 { 2 } else if bits & 1 != 0 { 1 } else { bits & 4 };
+            let bit = if bits & 2 != 0 { 2 } else if bits & 1 != 0 { 1 } else if bits & 4 != 0 { 4 } else { bits & 8 };
             p.set(bits & !bit);
             bit
         });
         let status = if pending != 0 {
             msg.hwnd = owner.hwnd;
-            msg.message = match pending { 1 => READY, 2 => DONE, _ => RECREATE };
+            msg.message = match pending { 1 => READY, 2 => DONE, 4 => RECREATE, _ => crate::picker::REQUEST };
             1
         } else { unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } };
         if status <= 0 {
@@ -221,6 +223,13 @@ pub fn run(config: PathBuf, lock: File, open_on_start: bool) -> Result<()> {
                     continue;
                 }
                 DONE => break,
+                crate::picker::REQUEST => {
+                    if let Ok(request) = picker_rx.try_recv() {
+                        crate::picker::handle(owner.hwnd, request, *tx.borrow());
+                    }
+                    continue;
+                }
+                crate::picker::CANCEL => { crate::picker::cancel_active(Some(msg.wParam)); continue; }
                 RECREATE => {
                     if let Err(e) = owner.add_icon() {
                         result = Err(e.context("restore notification icon after Explorer restart"));

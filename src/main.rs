@@ -16,6 +16,8 @@ mod service;
 mod tray;
 #[cfg(windows)]
 mod startup;
+#[cfg(windows)]
+mod picker;
 
 #[cfg(windows)]
 fn main() {
@@ -85,7 +87,7 @@ fn run(interactive: bool) -> anyhow::Result<()> {
                 config::record_url(&lock, url)?;
                 println!("Process Monitor is ready.");
                 Ok(())
-            }, || { lock.set_len(0)?; Ok(()) }, web::Mode::Foreground))
+            }, || { lock.set_len(0)?; Ok(()) }, None, web::Mode::Foreground))
         }
         _ => anyhow::bail!("unknown command"),
     }

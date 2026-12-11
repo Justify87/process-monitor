@@ -1,22 +1,17 @@
-"""Temporary second M09 A probe, not product acceptance or a new test harness."""
+"""Native Windows product validation. Playwright owns the browser side of pickers."""
 import ctypes as C
 from ctypes import wintypes as W
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
-import queue
 import re
 import shutil
 import subprocess
 import sys
-import tempfile
-import threading
 import time
 import urllib.parse
 import urllib.request
 
-from playwright.sync_api import sync_playwright, expect
 from smoke_test import desktop_root
 from m09_desktop_probe import (U, K, EVIDENCE, bind, require, window_identity,
                                find_window, visible, cli, browser_executable,
@@ -78,18 +73,6 @@ def search_icon(hwnd, name, label):
         return None
     require(p.returncode == 0 and count == 1, "tray icon query failed or was ambiguous")
     return hwnd
-
-
-def fixture_process(exe, kind):
-    return subprocess.Popen([str(exe), kind], stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, encoding="utf-8",
-                            creationflags=subprocess.CREATE_NO_WINDOW)
-
-
-def cleanup(process):
-    if process.poll() is None:
-        process.kill()
-    process.communicate(timeout=10)
 
 
 def product_tray_exit(process_pid, browser_window, close_control, still_running, wait_exit):
@@ -171,123 +154,34 @@ def flatten(items):
         yield from flatten(item.get("children", []))
 
 
-def picker_case(fixture, folder):
-    requests = queue.Queue()
-    pending = []
-    html = b"""<!doctype html><meta charset=utf-8><title>M09 native picker fixture</title>
-<button id=file>Choose file</button><button id=folder>Choose folder</button>
-<output id=result></output><script>
-for (const kind of ['file','folder']) document.getElementById(kind).onclick=async()=>{
-  result.textContent='Pending'; result.dataset.status='pending';
-  try {const response=await fetch('/pick/'+kind,{method:'POST'});
-    if(!response.ok) throw Error('native picker failed');
-    const data=await response.json(); result.textContent=data.path===null?'Cancelled':data.path;
-    result.dataset.status=data.status;
-  } catch(e) {result.textContent='Error';result.dataset.status='error';}
-};
-</script>"""
-    class Handler(BaseHTTPRequestHandler):
-        def log_message(self, *_):
-            pass
-        def respond(self, status, content, mime):
-            self.send_response(status)
-            self.send_header("Content-Type", mime)
-            self.send_header("Content-Length", str(len(content)))
-            self.end_headers()
-            self.wfile.write(content)
-        def do_GET(self):
-            if self.path == "/":
-                self.respond(200, html, "text/html; charset=utf-8")
-            else:
-                self.respond(404, b"", "text/plain")
-        def do_POST(self):
-            if self.path not in ("/pick/file", "/pick/folder"):
-                self.respond(404, b"", "text/plain")
-                return
-            kind = self.path.rsplit("/", 1)[1]
-            child = fixture_process(fixture, kind)
-            pending.append(child)
-            requests.put((kind, child))
-            try:
-                out, err = child.communicate(timeout=100)
-                if child.returncode == 0:
-                    payload = {"status": "selected", "path": out.rstrip("\r\n")}
-                elif child.returncode == 2:
-                    require(not out.strip(), "cancel returned a path")
-                    payload = {"status": "cancelled", "path": None}
-                else:
-                    print("native fixture failed", child.returncode, err, flush=True)
-                    self.respond(500, b"", "text/plain")
-                    return
-                self.respond(200, json.dumps(payload).encode(), "application/json")
-            except subprocess.TimeoutExpired:
-                cleanup(child)
-                self.respond(500, b"", "text/plain")
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    worker = threading.Thread(target=server.serve_forever, daemon=True)
-    worker.start()
-    target_file = folder / "Datei ü 雪.txt"
-    target_dir = folder / "Ordner ü 雪"
-    target_file.write_text("fixture", encoding="utf-8")
-    target_dir.mkdir()
-    try:
-        with sync_playwright() as pw:
-            browser = pw.chromium.launch(headless=True)
-            page = browser.new_page()
-            page.goto(f"http://127.0.0.1:{server.server_port}/")
-            result = page.locator("#result")
-            for kind, selection in (("file", target_file), ("file", None),
-                                    ("folder", target_dir), ("folder", None)):
-                label = f"picker-{kind}-{'select' if selection else 'cancel'}"
-                # Real browser interaction starts the real native STA dialog.
-                page.get_by_role("button", name=f"Choose {kind}").click()
-                expect(result).to_have_attribute("data-status", "pending")
-                received_kind, child = requests.get(timeout=15)
-                require(received_kind == kind, "picker request correlation mismatch")
-                def locate():
-                    hwnd = find_window("#32770", "Process Monitor M09 picker " + kind)
-                    if hwnd and visible(hwnd):
-                        require(window_identity(hwnd)["pid"] == child.pid, "foreign native picker")
-                        return hwnd
-                    require(child.poll() is None, "picker exited before it appeared")
-                    return None
-                hwnd = until(locate, "native picker not visible")
-                target = ("-w", str(hwnd))
-                raw = cli(label + "-inspect", "ui", "inspect", *target, "--depth", "12", "--json")
-                capture(label, hwnd)
-                if selection:
-                    elements = list(flatten([e for w in json.loads(raw)["windows"]
-                                             for e in w["elements"]]))
-                    edits = [e for e in elements if e.get("type") == "Edit" and
-                             e.get("isEnabled") and not e.get("isOffscreen") and
-                             ("fixture path" in e.get("name", "").lower() or
-                              e.get("automationId") == "1001")]
-                    require(len(edits) == 1 and edits[0].get("selector"),
-                            "native picker path edit not uniquely resolved")
-                    cli(label + "-path", "ui", "set-value", edits[0]["selector"],
-                        str(selection), *target, "--json")
-                    cli(label + "-select", "ui", "click", "Select fixture",
-                        *target, "--type", "Button", "--json")
-                    expect(result).to_have_attribute("data-status", "selected", timeout=20000)
-                    actual = result.text_content()
-                    require(actual == str(selection),
-                            f"native picker returned {actual!r}, expected {str(selection)!r}")
-                    require(Path(actual).samefile(selection), "selected filesystem object differs")
-                else:
-                    cli(label + "-cancel", "ui", "click", "Cancel",
-                        *target, "--type", "Button", "--json")
-                    expect(result).to_have_attribute("data-status", "cancelled", timeout=20000)
-                    expect(result).to_have_text("Cancelled")
-                print(label, "actual browser result verified", flush=True)
-            browser.close()
-    finally:
-        for child in pending:
-            if child.poll() is None:
-                child.kill()
-                child.wait(timeout=10)
-        server.shutdown()
-        server.server_close()
-        worker.join(timeout=10)
+def choose_picker(pid, kind, selection=None):
+    """Drive the actual IFileDialog opened by the running Rust product."""
+    EVIDENCE.mkdir(exist_ok=True)
+    label = f"product-picker-{kind}-{'select' if selection else 'cancel'}"
+    title = "Process Monitor - select " + ("application" if kind == "file" else "working directory")
+    def locate():
+        hwnd = find_window("#32770", title)
+        if hwnd and visible(hwnd):
+            require(window_identity(hwnd)["pid"] == pid, "foreign native picker")
+            return hwnd
+        return None
+    hwnd = until(locate, "actual native picker not visible")
+    target = ("-w", str(hwnd))
+    raw = cli(label + "-inspect", "ui", "inspect", *target, "--depth", "12", "--json")
+    capture(label, hwnd)
+    if selection:
+        elements = list(flatten([e for w in json.loads(raw)["windows"] for e in w["elements"]]))
+        edits = [e for e in elements if e.get("type") == "Edit" and
+                 e.get("isEnabled") and not e.get("isOffscreen") and
+                 ("path:" in e.get("name", "").lower() or e.get("automationId") == "1001")]
+        require(len(edits) == 1 and edits[0].get("selector"),
+                "native picker path edit not uniquely resolved")
+        cli(label + "-path", "ui", "set-value", edits[0]["selector"], str(selection), *target, "--json")
+        cli(label + "-select", "ui", "click", "Select", *target, "--type", "Button", "--json")
+    else:
+        cli(label + "-cancel", "ui", "click", "Cancel", *target, "--type", "Button", "--json")
+    until(lambda: not visible(hwnd), "native picker did not close")
+    print(label, "actual native interaction completed", flush=True)
 
 
 class ShellExecuteInfo(C.Structure):
@@ -473,31 +367,10 @@ def shell_case(exe):
 
 
 def main():
-    # CI pipes may default to cp1252; preserve Unicode diagnostics on failure.
     sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
     sys.stderr.reconfigure(encoding="utf-8", errors="backslashreplace")
     EVIDENCE.mkdir(exist_ok=True)
-    exe = Path(sys.argv[1]).resolve()
-    with tempfile.TemporaryDirectory(prefix="pm-native-fixture-") as directory:
-        # Resolve the runner TEMP short-name alias before constructing expected paths.
-        root = Path(directory).resolve(strict=True)
-        fixture = root / "NativeFixture.exe"
-        compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET" / "Framework64" / "v4.0.30319" / "csc.exe"
-        require(compiler.is_file(), "inbox native fixture compiler missing")
-        subprocess.run([str(compiler), "/nologo", "/target:exe", "/out:" + str(fixture),
-                        "/r:System.Windows.Forms.dll", "/r:System.Drawing.dll",
-                        str(Path(__file__).with_name("m09_native_fixture.cs"))],
-                       check=True, timeout=60)
-        failures = []
-        # Independent surfaces: gather each actual result, but any failure fails CI.
-        for name, run in (("pickers", lambda: picker_case(fixture, root)),
-                          ("actual shell", lambda: shell_case(exe))):
-            try:
-                run()
-            except Exception as exc:
-                failures.append(name)
-                print(f"{name}: {type(exc).__name__}: {exc}", flush=True)
-        require(not failures, "Native capability checks failed: " + ", ".join(failures))
+    shell_case(Path(sys.argv[1]).resolve())
 
 
 if __name__ == "__main__":
