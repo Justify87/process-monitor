@@ -462,7 +462,7 @@ def shell_case(exe):
                 observed[str(hwnd)] = record
                 # Accept reused browser windows too: the new unique loopback
                 # origin and actual product title, not a new HWND, prove navigation.
-                payload, status = native_query(hwnd, "inspect", "--depth", "7")
+                payload, status = native_query(hwnd, "inspect", "--depth", "12")
                 record["inspect"] = status
                 if not payload:
                     continue

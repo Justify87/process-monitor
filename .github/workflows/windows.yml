@@ -81,6 +81,12 @@ jobs:
         with:
           version: v0.8.0
           sha256: 67a8e1d39421a5ef5309c7017327c6a70ea6215a0e56e47ec22a7e9ec3b914e6
+      # Disposable hosted runner only: suppress Edge's unrelated first-run wizard.
+      # https://learn.microsoft.com/deployedge/microsoft-edge-policies/hidefirstrunexperience
+      - name: Prepare standard browser for native CI
+        run: |
+          reg add "HKCU\Software\Policies\Microsoft\Edge" /v HideFirstRunExperience /t REG_DWORD /d 1 /f || exit /b 1
+          reg query "HKCU\Software\Policies\Microsoft\Edge" /v HideFirstRunExperience || exit /b 1
       - name: M09 initial native desktop feasibility
         env:
           WINAPP_CLI_TELEMETRY_OPTOUT: '1'
