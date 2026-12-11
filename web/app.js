@@ -43,6 +43,7 @@ function clearDraft(){
 }
 function showPanel(name){
   panel=name;
+  history.replaceState(null,'',location.pathname+(['settings','diagnostics'].includes(name)?'?view='+name:''));
   for(const p of ['process','editor','settings','diagnostics'])$(p+'-panel').hidden=p!==name;
   for(const [id,p] of [['show-processes','process'],['show-settings','settings'],['show-diagnostics','diagnostics']]){
     if(p===name||(name==='editor'&&p==='process'))$(id).setAttribute('aria-current','page');else $(id).removeAttribute('aria-current');
@@ -323,7 +324,7 @@ $('quit').onclick=()=>{
 };
 window.addEventListener('beforeunload',event=>{if(dirty()||busy||pickerPending){event.preventDefault();event.returnValue='';}});
 const initialView=new URLSearchParams(location.search).get('view'),fragment=location.hash.slice(1);
-if(location.hash||location.search)history.replaceState(null,'',location.pathname);
+if(location.hash||location.search)history.replaceState(null,'',location.pathname+(['settings','diagnostics'].includes(initialView)?'?view='+initialView:''));
 let credential=/^[0-9a-f]{64}$/i.test(fragment)?fragment:'';
 if(!credential){try{credential=sessionStorage.getItem('pm-token')||'';}catch{}}
 if(credential)connect(credential,initialView);

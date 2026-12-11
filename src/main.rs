@@ -67,8 +67,9 @@ fn run(interactive: bool) -> anyhow::Result<()> {
             let lock = match config::acquire(&config) {
                 Ok(lock) => lock,
                 Err(e) if interactive && is_locked(&e) => {
+                    let url = config::existing_url(&config)?;
                     if !open_on_start || desktop::browser_suppressed() { return Ok(()); }
-                    return desktop::open_browser(&config::existing_url(&config)?);
+                    return desktop::open_browser(&url);
                 }
                 Err(e) => return Err(e),
             };

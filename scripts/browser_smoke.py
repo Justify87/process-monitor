@@ -25,11 +25,14 @@ def main():
     blocker.bind(("127.0.0.1",8787))
     blocker.listen()
     proc=subprocess.Popen([str(exe)],env=env)
+    # Concurrent first activation: only one owner, second call must wait for a
+    # verified published endpoint even with browser opening suppressed.
+    contender=subprocess.Popen([str(exe)],env=env)
     try:
         path=root/"config.toml"
         lock=root/"monitor.lock"
         def ready():
-            if proc.poll() is not None: raise AssertionError(f"No-argument startup exited: {proc.returncode}")
+            if proc.poll() is not None and contender.poll() is not None: raise AssertionError("both startup contenders exited")
             if not path.is_file() or not lock.is_file(): return None
             record=lock.read_text(encoding="utf-8")
             if not record.endswith("\n") or len(record.splitlines()) != 3: return None
@@ -40,6 +43,10 @@ def main():
                     if response.status==200: return url
             except OSError: return None
         url=wait(ready)
+        owner_pid=int(lock.read_text(encoding="utf-8").splitlines()[1])
+        if owner_pid==contender.pid: proc,contender=contender,proc
+        assert owner_pid==proc.pid and contender.wait(timeout=10)==0, "concurrent activation failed"
+        assert proc.poll() is None
         config=tomllib.loads(path.read_text(encoding="utf-8"))
         assert config["port"]==0 and len(config["token"])==64 and config.get("process",[])==[]
         assert urllib.parse.urlsplit(url).port not in (0,8787)
@@ -203,6 +210,7 @@ def main():
         print("No-argument startup, automatic and occupied preferred ports, reopened instance and real browser CRUD passed")
     finally:
         blocker.close()
+        if contender.poll() is None: contender.kill(); contender.wait(timeout=10)
         if proc.poll() is None: proc.kill(); proc.wait(timeout=10)
         if (root/"monitor.log").exists():
             print((root/"monitor.log").read_text(encoding="utf-8",errors="replace")[-2000:])
