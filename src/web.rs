@@ -126,10 +126,11 @@ async fn get_settings(State(app): State<Shared>) -> Response {
     Json(settings_view(&app, state)).into_response()
 }
 
-fn apply_settings(state: &mut SettingsState, update: SettingsUpdate, path: &Path, logs: &Path) -> Result<()> {
+fn apply_settings(state: &mut SettingsState, update: SettingsUpdate, path: &Path, logs: &Path, service: bool) -> Result<()> {
     let candidate = Config { port: update.port, token: state.config.token.clone(), debug: update.debug, process: update.process };
     candidate.validate()?;
     for p in &candidate.process {
+        if service { crate::service_security::workload(p)?; }
         if !state.config.process.iter().any(|old| old == p) {
             anyhow::ensure!(p.program.is_file(), "{}: application file not found.", p.name);
             anyhow::ensure!(p.cwd.is_dir(), "{}: working directory not found.", p.name);
@@ -147,7 +148,7 @@ fn apply_settings(state: &mut SettingsState, update: SettingsUpdate, path: &Path
     state.entries = candidate.process.iter().map(|p| {
         if let Some(i) = previous.iter().position(|e| e.config() == p) {
             previous.swap_remove(i)
-        } else { Entry::new_idle(p.clone(), logs) }
+        } else { Entry::new_idle(p.clone(), logs).for_service(service) }
     }).collect();
     state.config = candidate;
     state.revision += 1;
@@ -169,7 +170,7 @@ async fn save_settings(State(app): State<Shared>, Json(update): Json<SettingsUpd
         && std::net::TcpListener::bind(("127.0.0.1", update.port)).is_err() {
         return (StatusCode::BAD_REQUEST, "The selected port is already in use. Choose another.").into_response();
     }
-    if let Err(e) = apply_settings(state, update, &app.config_path, &app.logs) {
+    if let Err(e) = apply_settings(state, update, &app.config_path, &app.logs, app.mode == Mode::Service) {
         return (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response();
     }
     Json(settings_view(&app, state)).into_response()
@@ -275,7 +276,10 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
     };
     let logs = config_path.parent().context("configuration directory")?.join("logs");
     std::fs::create_dir_all(&logs).context("create logs directory")?;
-    if !interactive { config.validate_service_port()?; }
+    if !interactive {
+        config.validate_service_port()?;
+        for entry in &config.process { crate::service_security::workload(entry)?; }
+    }
     let listener = match tokio::net::TcpListener::bind(("127.0.0.1", config.port)).await {
         Ok(listener) => listener,
         // Windows exclusive/reserved port conflicts may appear as WSAEACCES.
@@ -295,7 +299,7 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
     // The automatic browser credential expires with this monitor instance.
     let session_token = crate::config::random_token()?;
     let url = format!("http://{host}/#{session_token}");
-    let entries = config.process.iter().cloned().map(|p| Entry::new(p, &logs)).collect();
+    let entries = config.process.iter().cloned().map(|p| Entry::new(p, &logs).for_service(mode == Mode::Service)).collect();
     let app = Arc::new(App {
         token: config.token.clone(),
         session_token,

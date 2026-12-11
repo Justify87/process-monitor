@@ -198,6 +198,120 @@ def smoke(exe, service):
             for log in root.glob("*.log"):
                 print(log.name, log.read_text(encoding="utf-8",errors="replace")[-2000:])
 
+def protected_service_smoke(exe):
+    """Actual protected product-owned service provisioning and ownership.
+    Only the external operator staging directory is prepared by this test."""
+    import hashlib
+    import shutil
+    import tomllib
+    check(os.environ.get("GITHUB_ACTIONS")=="true" and os.environ.get("RUNNER_ENVIRONMENT")=="github-hosted",
+          "protected service test requires a disposable hosted runner")
+    program_files=Path(os.environ["ProgramFiles"])
+    product=program_files/"ProcessMonitor.Service"
+    check(not product.exists(),"refusing to alter an existing protected installation")
+    check(subprocess.run(["sc.exe","query","ProcessMonitor"],capture_output=True).returncode==1060,
+          "refusing to modify an existing service")
+    system=Path(os.environ["SystemRoot"])/"System32"
+    staged=Path(tempfile.mkdtemp(prefix="pm-operator-",dir=program_files))
+    image=staged/"process-monitor.exe"
+    source=staged/"config.toml"
+    fixed_port=port()
+    # Ordinary service workloads are intentionally staged by the operator.
+    script=staged/"child.cmd"
+    script.write_text('@echo off\r\nstart "" /b "%SystemRoot%\\System32\\PING.EXE" -n 120 127.0.0.1\r\n',encoding="ascii")
+    shutil.copyfile(exe,image)
+    rows=[f"port={fixed_port}",f'token="{secrets.token_hex(32)}"',"[[process]]",
+          'id="child"','name="Owned child tree"',f'program={json.dumps(str(script))}',
+          f'cwd={json.dumps(str(staged))}',"args=[]","autostart=true","autorestart=false"]
+    source.write_text("\n".join(rows)+"\n",encoding="utf-8")
+    # Explicit trusted operator staging, not grants on the product directory.
+    command("icacls",str(staged),"/inheritance:r","/grant:r","*S-1-5-32-544:(OI)(CI)F",
+            "*S-1-5-18:(OI)(CI)F","*S-1-5-19:(OI)(CI)RX","/T")
+    command("icacls",str(staged),"/setowner","*S-1-5-32-544","/T")
+    installed=False
+    def raw(*args):
+        return subprocess.run([str(x) for x in args],capture_output=True,text=True,timeout=40)
+    def failed(*args):
+        value=raw(*args)
+        check(value.returncode!=0,"unsafe operation unexpectedly succeeded")
+    try:
+        # Original tested binary in the user-writable checkout must not be
+        # registered as a privileged service image.
+        failed(exe,"install-service",source)
+        check(not product.exists(),"unsafe install created product storage")
+        command(str(image),"install-service",str(source))
+        installed=True
+        actual_image=product/"process-monitor.exe"
+        actual_config=product/"data"/"config.toml"
+        check(hashlib.sha256(actual_image.read_bytes()).digest()==hashlib.sha256(exe.read_bytes()).digest(),
+              "service image differs from tested binary")
+        check(actual_config.is_file(),"protected config was not created")
+        config=tomllib.loads(actual_config.read_text(encoding="utf-8"))
+        check(config["token"]!=tomllib.loads(source.read_text(encoding="utf-8"))["token"],
+              "service reused desktop/import token")
+        token=config["token"]
+        check(config["port"]==fixed_port,"service port changed")
+        qc=command("sc.exe","qc","ProcessMonitor")
+        check(str(actual_image).lower() in qc.lower() and str(actual_config).lower() in qc.lower()
+              and "LocalService".lower() in qc.lower() and "DEMAND_START" in qc,
+              "SCM image/account/start type mismatch")
+        # Independent ACL observation: no Users/Everyone/Authenticated Users
+        # grant in the private data directory; LocalService may not replace EXE.
+        acl_image=command("icacls",str(actual_image))
+        acl_data=command("icacls",str(product/"data"))
+        check("LOCAL SERVICE:(RX)" in acl_image.upper(),"image service permission not read/execute")
+        check("LOCAL SERVICE" in acl_data.upper() and not any(x in acl_data.upper() for x in
+              ("EVERYONE:","AUTHENTICATED USERS:","BUILTIN\\USERS:")),"service data ACL is not private")
+        failed(image,"install-service",source)
+        def api(path,method="GET",body=None,credential=token):
+            headers={"Authorization":"Bearer "+credential}
+            if body is not None:headers["Content-Type"]="application/json"
+            req=urllib.request.Request(f"http://127.0.0.1:{fixed_port}"+path,headers=headers,
+                data=None if body is None else json.dumps(body).encode(),method=method)
+            with urllib.request.urlopen(req,timeout=4) as response:return json.load(response)
+        def child():
+            item=api("/api/processes")[0]
+            return item if item.get("active_processes",0) and item.get("phase")=="running" else None
+        command("sc.exe","start","ProcessMonitor")
+        wait(lambda:service_state()==4)
+        wait(child)
+        try:api("/api/settings",credential=tomllib.loads(source.read_text(encoding="utf-8"))["token"])
+        except urllib.error.HTTPError as e:check(e.code==401,"import token was not rejected")
+        else:raise AssertionError("import token authenticated to service")
+        # Stop the old tree before changing it, then reject an unprotected
+        # workload and prove the on-disk configuration is unchanged.
+        api("/api/processes/child/stop","POST")
+        wait(lambda:api("/api/processes")[0]["active_processes"]==0)
+        settings=api("/api/settings")
+        update={k:settings[k] for k in ("instance","revision","port","debug","process")}
+        update["process"][0]["program"]=str(exe)
+        before=actual_config.read_bytes()
+        try:api("/api/settings","PUT",update)
+        except urllib.error.HTTPError as e:check(e.code==400,"unprotected workload not rejected")
+        else:raise AssertionError("unprotected service workload accepted")
+        check(actual_config.read_bytes()==before,"rejected service change altered config")
+        update["process"][0]["program"]=str(script)
+        update["process"][0]["name"]="Persisted child"
+        api("/api/settings","PUT",update)
+        api("/api/processes/child/start","POST")
+        wait(child)
+        # Observe independent OS child PID through the owned job via process
+        # listing is unnecessary; SCM stop must leave the fixed endpoint closed,
+        # and a new service instance must restore the persisted configuration.
+        command("sc.exe","stop","ProcessMonitor");wait(lambda:service_state()==1)
+        command("sc.exe","start","ProcessMonitor");wait(lambda:service_state()==4)
+        wait(child)
+        check(api("/api/settings")["process"][0]["name"]=="Persisted child","service persistence failed")
+        command(str(image),"uninstall-service");installed=False
+        check(actual_config.is_file(),"uninstall removed service data")
+        check(raw("sc.exe","query","ProcessMonitor").returncode==1060,"own service not removed")
+        print("Protected LocalService provisioning, image identity, SCM and ACL checks, workload denial, persistence and data retention passed")
+    finally:
+        if installed:raw(image,"uninstall-service")
+        # Only the disposable fixture and newly created product-owned root.
+        if product.exists():shutil.rmtree(product)
+        shutil.rmtree(staged)
+
 def desktop_startup_smoke(exe):
     """Native registry state and stored command execution, not a real logon."""
     import shutil
@@ -275,4 +389,5 @@ if __name__=="__main__":
     parser.add_argument("executable",type=Path); parser.add_argument("--service",action="store_true"); parser.add_argument("--desktop-startup",action="store_true")
     args=parser.parse_args()
     if args.desktop_startup: desktop_startup_smoke(args.executable.resolve())
-    else: smoke(args.executable.resolve(),args.service)
+    elif args.service: protected_service_smoke(args.executable.resolve())
+    else: smoke(args.executable.resolve(),False)

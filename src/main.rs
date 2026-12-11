@@ -20,6 +20,8 @@ mod startup;
 mod picker;
 #[cfg(windows)]
 mod diagnostics;
+#[cfg(windows)]
+mod service_security;
 
 #[cfg(windows)]
 fn main() {
@@ -51,13 +53,17 @@ fn run(interactive: bool) -> anyhow::Result<()> {
     if mode.as_deref() == Some(OsStr::new("uninstall-service")) && args.next().is_none() {
         return service::uninstall();
     }
+    if mode.as_deref() == Some(OsStr::new("install-service")) {
+        let source = args.next().map(PathBuf::from);
+        ensure!(args.next().is_none() && source.as_ref().is_none_or(|p| p.is_absolute()), "optional absolute service configuration path required");
+        return service::install(source.as_deref());
+    }
     let open_on_start = mode.as_deref() != Some(OsStr::new("--login"));
     let config = if interactive { desktop::default_config()? }
         else { PathBuf::from(args.next().context("usage: process-monitor.exe [run|service|install-service|open <absolute config.toml>]")?) };
     ensure!(config.is_absolute() && args.next().is_none(), "absolute config path required; no extra arguments");
     match mode.as_deref().and_then(OsStr::to_str) {
         Some("service") => service::dispatch(),
-        Some("install-service") => service::install(&config),
         Some("open") => {
             match config::acquire(&config) {
                 Ok(_) => anyhow::bail!("Monitor is not running. Start it first."),
