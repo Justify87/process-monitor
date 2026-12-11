@@ -1,22 +1,59 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Process Monitor</title><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script></head>
 <body><main>
-<header><div><p class="eyebrow">LOCAL WINDOWS SUPERVISOR</p><h1>Process Monitor</h1><p class="muted">Your background applications, in one place.</p></div><div class="session"><span id="connection" role="status">Connecting…</span><button id="logout" hidden>Lock</button></div></header>
-<section id="login"><h2>Unlock dashboard</h2><p class="muted">Open Process Monitor from the EXE, or enter your local access token.</p><form id="login-form"><label for="token">Access token</label><div class="login-row"><input id="token" type="password" required autocomplete="off" spellcheck="false"><button type="submit">Connect</button></div></form></section>
-<p id="message" role="alert" hidden></p>
-<section id="dashboard" hidden>
-<nav><button id="show-processes" class="selected">Processes</button><button id="show-settings">Settings</button><button id="show-diagnostics">Diagnostics</button><button id="quit" hidden>Exit monitor</button></nav>
-<section id="process-panel"><div class="summary"><div><span class="muted">Running</span><strong id="running">—</strong></div><div><span class="muted">Configured</span><strong id="total">—</strong></div><div><span class="muted">Needs attention</span><strong id="attention">—</strong></div></div>
-<div class="section-title"><h2>Applications</h2><button id="add-process">+ Add application</button></div><div id="processes"></div><p class="muted note">Stop/restart terminates the process tree. Running means a process exists, not that its endpoint is ready.</p></section>
-<section id="settings-panel" hidden><h2>Settings</h2><p class="muted">Changes to running or queued applications require stopping them first. Autostart and port changes take effect on the next monitor start.</p>
-<section id="startup-settings" hidden>
-<h3>Process Monitor login startup</h3>
-<p id="startup-status" role="status">Reading Windows registration…</p>
-<label><input id="startup-enabled" type="checkbox"> Start Process Monitor when I sign in</label>
-<label><input id="startup-dashboard" type="checkbox"> Open dashboard at sign-in</label>
-<button id="startup-save" type="button">Apply login startup</button>
-<p class="muted">Windows may delay or disable registered startup apps. This shows the actual Run registration, not proof of a completed login.</p>
+<header class="app-header">
+  <div class="brand"><div class="brand-mark" aria-hidden="true">PM</div><div><h1>Process Monitor</h1><p class="muted">Local Windows supervisor</p></div></div>
+  <div class="session"><span id="connection" role="status">Not connected</span><button id="logout" hidden>Lock</button></div>
+</header>
+<p id="message" role="status" hidden></p>
+<p id="operation" role="status" hidden></p>
+<section id="login" class="surface">
+  <h2>Unlock dashboard</h2><p class="muted">Open the EXE again or enter your local access token. A disconnected draft is retained until you explicitly discard it.</p>
+  <form id="login-form"><label for="token">Access token</label><div class="input-row"><input id="token" type="password" required autocomplete="off" spellcheck="false"><button class="primary" type="submit">Connect</button></div></form>
 </section>
-<form id="settings-form"><label for="port">Preferred dashboard port (0 = automatic)</label><input id="port" type="number" min="0" max="65535" required><p class="muted" id="port-status" role="status"></p><label class="field"><input id="debug" type="checkbox">Verbose diagnostics (next monitor start)</label><p class="muted" id="config-location"></p><div id="edit-processes"></div><div class="controls"><button type="button" id="append-process">+ Add application</button><button type="submit" class="primary">Save settings</button><button type="button" id="reload-settings">Discard / reload</button></div></form></section>
-<section id="diagnostics-panel" hidden><div class="section-title"><h2 id="log-title">Diagnostics</h2><div class="controls"><button id="monitor-log">Monitor log</button><button id="refresh-log">Refresh log</button></div></div><p id="log-location" class="muted"></p><pre id="diagnostic-log"></pre></section>
+<section id="dashboard" hidden>
+<nav aria-label="Main navigation">
+  <button id="show-processes" aria-current="page">Applications</button>
+  <button id="show-settings">Settings</button>
+  <button id="show-diagnostics">Diagnostics</button>
+  <button id="quit" class="exit" hidden>Exit monitor</button>
+</nav>
+<section id="process-panel" aria-labelledby="process-heading">
+  <div class="section-title"><div><h2 id="process-heading">Applications</h2><p class="muted">Manage the processes owned by this monitor.</p></div><button id="add-process" class="primary">+ Add application</button></div>
+  <div class="summary"><div><span>Running</span><strong id="running">—</strong></div><div><span>Configured</span><strong id="total">—</strong></div><div><span>Needs attention</span><strong id="attention">—</strong></div></div>
+  <div id="processes"></div>
+  <p class="muted note">Stop and restart forcibly terminate the complete owned process tree. Running indicates process existence, not application health.</p>
+</section>
+<section id="editor-panel" hidden aria-labelledby="editor-heading">
+  <div class="section-title"><div><h2 id="editor-heading">Application</h2><p class="muted">Changes to an active or queued application require stopping it first.</p></div><button id="cancel-editor">Back to applications</button></div>
+  <form id="editor-form" class="surface">
+    <div id="edit-processes"></div>
+    <div class="form-actions"><span id="editor-draft" class="muted" role="status"></span><button type="button" id="reload-editor">Discard / reload</button><button type="submit" class="primary">Save application</button></div>
+  </form>
+</section>
+<section id="settings-panel" hidden aria-labelledby="settings-heading">
+  <div class="section-title"><div><h2 id="settings-heading">General settings</h2><p class="muted">Preferences for Process Monitor itself.</p></div></div>
+  <section id="startup-settings" class="surface" hidden>
+    <h3>Windows sign-in</h3><p id="startup-status" class="muted" role="status">Reading Windows registration…</p>
+    <form id="startup-form"><fieldset id="startup-controls">
+      <label class="check"><input id="startup-enabled" type="checkbox">Start Process Monitor when I sign in</label>
+      <label class="check"><input id="startup-dashboard" type="checkbox">Open dashboard at sign-in</label>
+      <p class="muted note">Windows may delay or disable startup apps. Registration is not proof of a completed login.</p>
+      <div class="form-actions"><span id="startup-draft" class="muted" role="status"></span><button id="startup-save" type="submit">Apply login startup</button></div>
+    </fieldset></form>
+  </section>
+  <form id="settings-form" class="surface">
+    <h3>Dashboard and logging</h3>
+    <label for="port">Preferred dashboard port</label><input id="port" type="number" min="0" max="65535" required>
+    <p id="port-status" class="muted" role="status"></p>
+    <label class="check"><input id="debug" type="checkbox">Verbose diagnostics</label>
+    <p class="muted note">Port and diagnostic level changes apply on the next monitor start.</p>
+    <div class="form-actions"><span id="general-draft" class="muted" role="status"></span><button type="button" id="reload-settings">Discard / reload</button><button type="submit" class="primary">Save settings</button></div>
+  </form>
+  <section class="surface"><h3>Data location</h3><p id="config-location" class="path"></p></section>
+</section>
+<section id="diagnostics-panel" hidden aria-labelledby="log-title">
+  <div class="section-title"><div><h2 id="log-title">Diagnostics</h2><p id="log-location" class="muted path"></p></div><div class="controls"><button id="monitor-log">Monitor log</button><button id="refresh-log">Refresh log</button><button id="copy-log">Copy log</button></div></div>
+  <pre id="diagnostic-log" tabindex="0" aria-label="Recent log entries"></pre>
+</section>
 </section></main></body></html>

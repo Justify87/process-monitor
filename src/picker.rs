@@ -2,7 +2,7 @@
 //! arbitrary path access, or UI dependencies in foreground/service mode.
 use anyhow::{Context, Result, ensure};
 use std::{cell::Cell, ffi::{c_void, OsString}, os::windows::ffi::OsStringExt,
-    path::PathBuf, ptr::{null, null_mut}, sync::{Arc, atomic::{AtomicUsize, Ordering}, mpsc}};
+    path::PathBuf, ptr::null_mut, sync::{Arc, atomic::{AtomicUsize, Ordering}, mpsc}};
 use tokio::sync::{Semaphore, OwnedSemaphorePermit, oneshot};
 use windows_sys::{core::GUID, Win32::{
     Foundation::HWND, System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER},

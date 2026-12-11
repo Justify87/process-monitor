@@ -1,297 +1,329 @@
 'use strict';
 const $ = id => document.getElementById(id);
-let token = '';
-let revision = null;
-let instance = null;
-let nativePicker = false;
-let pickerPending = false;
-let panel = 'process';
-let dirty = false;
-let selectedLog = null;
-let generation = 0;
-let busy = false;
-let timer;
 const phases = {running:'Running', stopped:'Stopped', stopping:'Stopping', restart_wait:'Restart scheduled', exited:'Exited', failed:'Failed', unknown:'Unknown'};
-
-function message(text) {
-  $('message').textContent = text;
-  $('message').hidden = !text;
+let token='', panel='process', base=null, editorId=null, selectedLog=null;
+let generalDirty=false, editorDirty=false, startupDirty=false, startupAvailable=false;
+let busy=false, generation=0, timer, refreshing=false, pickerPending=false, closing=false;
+const dirty=()=>generalDirty||editorDirty||startupDirty;
+const el=(tag,text,cls)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n;};
+function notice(text,kind='info'){
+  $('message').textContent=text;$('message').dataset.kind=kind;$('message').hidden=!text;
 }
-function lock() {
-  generation++;
-  token = '';
-  try { sessionStorage.removeItem('pm-token'); } catch {}
-  busy = false;
+function remember(value){
+  token=value;try{if(value)sessionStorage.setItem('pm-token',value);else sessionStorage.removeItem('pm-token');}catch{}
+}
+class HttpError extends Error{constructor(status,text){super(text||'HTTP '+status);this.status=status;}}
+async function request(path,method='GET',body,signal=AbortSignal.timeout(8000),credential=token){
+  const res=await fetch(path,{method,headers:{Authorization:'Bearer '+credential,...(body===undefined?{}:{'Content-Type':'application/json'})},body:body===undefined?undefined:JSON.stringify(body),cache:'no-store',credentials:'omit',signal});
+  if(!res.ok)throw new HttpError(res.status,res.status===401?'Access expired or invalid. Reconnect to retain your draft.':await res.text());
+  return res.json();
+}
+function connected(){
+  $('connection').textContent='Connected';$('login').hidden=true;$('dashboard').hidden=false;$('logout').hidden=false;
+}
+function disconnected(error){
+  $('connection').textContent='Disconnected';
+  if(error?.status===401){remember('');$('login').hidden=false;}
+  $('processes').replaceChildren(el('p','Status unavailable. Reconnect or wait for the monitor.','empty'));
+  for(const id of ['running','total','attention'])$(id).textContent='—';
+}
+function schedule(){
   clearTimeout(timer);
-  $('token').value = '';
-  $('processes').replaceChildren();
-  $('edit-processes').replaceChildren(); $('diagnostic-log').textContent=''; revision=null; dirty=false; selectedLog=null; showPanel('process');
-  $('login').hidden = false;
-  $('dashboard').hidden = true;
-  $('logout').hidden = true;
-  $('connection').textContent = 'Not connected';
+  if(token&&!busy&&!closing)timer=setTimeout(refresh,2000);
 }
-async function request(path, method = 'GET', body, signal = AbortSignal.timeout(8000)) {
-  const response = await fetch(path, {method, headers:{Authorization:'Bearer ' + token, ...(body ? {'Content-Type':'application/json'} : {})}, body: body ? JSON.stringify(body) : undefined, cache:'no-store', credentials:'omit', signal});
-  if (response.status === 401) throw new Error('Invalid token');
-  if (!response.ok) throw new Error((await response.text()) || 'HTTP ' + response.status);
-  return response.json();
+function reportDraft(){
+  $('editor-draft').textContent=editorDirty?'Unsaved application changes':'No unsaved changes';
+  $('general-draft').textContent=generalDirty?'Unsaved preferences':'No unsaved changes';
+  $('startup-draft').textContent=startupDirty?'Unapplied registration':'No unapplied changes';
 }
-function el(tag, text, cls) {
-  const n = document.createElement(tag);
-  if (text !== undefined) n.textContent = text;
-  if (cls) n.className = cls;
-  return n;
+function mayLeave(){return !dirty()||confirm('Discard unsaved changes?');}
+function clearDraft(){
+  base=null;editorId=null;generalDirty=editorDirty=startupDirty=false;
+  $('edit-processes').replaceChildren();reportDraft();
 }
-function uptime(seconds) {
-  if (seconds == null) return '—';
-  return Math.floor(seconds/3600) + 'h ' + Math.floor(seconds%3600/60) + 'm ' + seconds%60 + 's';
+function showPanel(name){
+  panel=name;
+  for(const p of ['process','editor','settings','diagnostics'])$(p+'-panel').hidden=p!==name;
+  for(const [id,p] of [['show-processes','process'],['show-settings','settings'],['show-diagnostics','diagnostics']]){
+    if(p===name||(name==='editor'&&p==='process'))$(id).setAttribute('aria-current','page');else $(id).removeAttribute('aria-current');
+  }
 }
-function render(items) {
-  $('running').textContent = items.filter(p => p.phase === 'running').length;
-  $('total').textContent = items.length;
-  $('attention').textContent = items.filter(p => ['failed','unknown','restart_wait'].includes(p.phase)).length;
-  const focused=document.activeElement?.dataset;
-  const focusKey=focused?.controlKey;
-  const rows = items.map(p => {
-    const row = el('article', undefined, 'process');
-    const info = el('div', undefined, 'info');
-    const h = el('h3', p.name);
-    const status = el('span', phases[p.phase] || p.phase, 'phase ' + p.phase);
-    const title = el('div', undefined, 'process-title');
-    title.append(h,status);
-    info.append(title, el('p', 'Root PID: ' + (p.root_pid ?? '—') + ' · Tree: ' + (p.active_processes ?? '—') + ' · Uptime: ' + uptime(p.uptime_seconds), 'muted'),
-      el('p', 'Last root exit: ' + (p.last_exit ?? '—') + ' · Auto-restart: ' + (p.autorestart ? 'On (' + p.retries + '/5)' : 'Off'), 'muted'));
-    if (p.error) info.append(el('p', p.error, 'error'));
-    const controls = el('div', undefined, 'controls');
-    for (const [action,label] of [['start','Start'],['stop','Stop'],['restart','Restart']]) {
-      const b = el('button',label);
-      b.disabled = busy || (action === 'start' && ['running','stopping','unknown'].includes(p.phase)) ||
-        (action === 'stop' && ['stopped','exited'].includes(p.phase));
-      b.dataset.controlKey=p.id+':'+action;
-      b.addEventListener('click', () => act(p.id, action));
+function canQuit(s){$('quit').hidden=!s.can_quit;}
+// One user operation owns the view and all mutable controls at a time.
+// Polling is read-only and generation-fenced; old replies cannot restore stale UI.
+// Failed navigation or a failed save never clears the existing draft.
+async function exclusive(label,work){
+  if(busy||closing)return;
+  busy=true;generation++;clearTimeout(timer);
+  const focus=document.activeElement;
+  $('dashboard').inert=true;$('login').inert=true;$('logout').disabled=true;
+  $('operation').textContent=label;$('operation').hidden=false;
+  try{await work();}
+  catch(e){if(e.status===401)disconnected(e);notice(e.message||String(e),'error');}
+  finally{
+    busy=false;$('dashboard').inert=false;$('login').inert=false;$('logout').disabled=false;
+    $('operation').hidden=true;
+    reportDraft();
+    if(focus?.isConnected&&focus.getClientRects().length)focus.focus({preventScroll:true});
+    else if(!closing){const heading=$(panel+'-panel').querySelector('h2');heading.tabIndex=-1;heading.focus({preventScroll:true});}
+    if(!closing)refresh();
+  }
+}
+function uptime(s){return s==null?'—':Math.floor(s/3600)+'h '+Math.floor(s%3600/60)+'m '+s%60+'s';}
+function render(items){
+  $('running').textContent=items.filter(p=>p.phase==='running').length;
+  $('total').textContent=items.length;
+  $('attention').textContent=items.filter(p=>['failed','unknown','restart_wait'].includes(p.phase)).length;
+  const focusKey=document.activeElement?.dataset.controlKey;
+  const rows=items.map(p=>{
+    const row=el('article',undefined,'process'),info=el('div',undefined,'info'),title=el('div',undefined,'process-title'),controls=el('div',undefined,'controls');
+    title.append(el('h3',p.name),el('span',phases[p.phase]||p.phase,'phase '+p.phase));
+    info.append(title,el('p','Root PID: '+(p.root_pid??'—')+' · Tree: '+(p.active_processes??'—')+' · Uptime: '+uptime(p.uptime_seconds),'muted'),
+      el('p','Last root exit: '+(p.last_exit??'—')+' · Auto-restart: '+(p.autorestart?'On ('+p.retries+'/5)':'Off'),'muted'));
+    if(p.error)info.append(el('p',p.error,'error'));
+    function button(action,label,handler,disabled=false,cls=''){
+      const b=el('button',label,cls);b.dataset.controlKey=p.id+':'+action;b.disabled=disabled;b.onclick=handler;
+      if(disabled&&['edit','remove'].includes(action))b.title='Stop this application and cancel queued restarts first';
       controls.append(b);
     }
-    for (const [action,label,handler] of [['edit','Edit',()=>settings(false,p.id)],['logs','Logs',()=>diagnostics(p.id)]]) {
-      const b=el('button',label); b.dataset.controlKey=p.id+':'+action; b.addEventListener('click',handler); controls.append(b);
-    }
-    row.append(info,controls);
-    return row;
+    button('start','Start',()=>act(p.id,'start'),['running','stopping','unknown'].includes(p.phase),'primary');
+    button('stop','Stop',()=>act(p.id,'stop'),['stopped','exited'].includes(p.phase));
+    button('restart','Restart',()=>act(p.id,'restart'));
+    button('edit','Edit',()=>openEditor(p.id),!p.editable);
+    button('remove','Remove',()=>removeApplication(p.id),!p.editable,'danger');
+    button('logs','Logs',()=>diagnostics(p.id));
+    row.append(info,controls);return row;
   });
-  $('processes').replaceChildren(...(rows.length ? rows : [el('p','No applications yet. Click Add application to get started.','muted')]));
-  if(focusKey)Array.from($('processes').querySelectorAll('[data-control-key]')).find(b=>b.dataset.controlKey===focusKey)?.focus({preventScroll:true});
+  if(!rows.length){const empty=el('div',undefined,'empty');empty.append(el('h3','No applications yet'),el('p','Choose Add application to configure your first background application.','muted'));rows.push(empty);}
+  $('processes').replaceChildren(...rows);
+  if(focusKey&&!busy)Array.from($('processes').querySelectorAll('[data-control-key]')).find(b=>b.dataset.controlKey===focusKey)?.focus({preventScroll:true});
 }
-async function refresh(g = generation) {
-  if (!token || busy || g !== generation) return;
-  try {
-    const data = await request('/api/processes');
-    if (g !== generation || busy) return;
-    render(data);
-    $('connection').textContent = 'Connected';
-    $('login').hidden = true;
-    $('dashboard').hidden = false;
-    $('logout').hidden = false;
-  } catch(e) {
-    if (g !== generation) return;
-    $('connection').textContent = 'Disconnected';
-    if (e.message === 'Invalid token') { lock(); message(e.message); return; }
-    $('processes').replaceChildren(el('p','Status unavailable; no stale status shown.','muted'));
-    for (const id of ['running','total','attention']) $(id).textContent = '—';
-    message(e.message);
-  } finally {
-    if (g === generation && token && !busy) { clearTimeout(timer); timer = setTimeout(() => refresh(g), 2000); }
-  }
+async function refresh(){
+  if(!token||busy||closing)return;
+  if(refreshing){schedule();return;}
+  const epoch=generation;refreshing=true;
+  try{
+    const rows=await request('/api/processes');
+    if(epoch!==generation||busy||closing)return;
+    render(rows);connected();
+  }catch(e){if(epoch===generation&&!busy&&!closing){disconnected(e);notice(e.message,'error');}}
+  finally{refreshing=false;schedule();}
 }
-async function act(id, action) {
-  if (busy) return;
-  const g = ++generation;
-  busy = true;
-  clearTimeout(timer);
-  $('processes').querySelectorAll('button').forEach(b => b.disabled = true);
-  let error;
-  try { await request('/api/processes/' + encodeURIComponent(id) + '/' + action, 'POST'); }
-  catch(e) { error = e.message; }
-  finally {
-    if (g === generation) {
-      busy = false;
-      await refresh(g);
-      if (g === generation && error) message(error);
-    }
-  }
-}
-$('login-form').addEventListener('submit', e => {
-  e.preventDefault();
-  clearTimeout(timer);
-  token = $('token').value.trim();
-  try { sessionStorage.setItem('pm-token', token); } catch {}
-  $('token').value = '';
-  generation++;
-  refresh(); request('/api/settings').then(s=>{$('quit').hidden=!s.can_quit;}).catch(()=>{});
-});
-$('logout').addEventListener('click', () => { lock(); message(''); });
-
-function showPanel(name) {
-  if(pickerPending)return false;
-  if(panel==='settings' && name!=='settings' && dirty && !confirm('Discard unsaved settings?'))return false;
-  if(name!=='settings') dirty=false;
-  panel = name;
-  for (const p of ['process','settings','diagnostics']) {
-    $(p+'-panel').hidden = p !== name;
-    $('show-'+(p === 'process' ? 'processes' : p)).classList.toggle('selected', p === name);
-  }
-  return true;
-}
-function field(parent, label, value, type='text') {
-  const wrapper = el('label',label,'field');
-  const input = el('input');
-  input.type=type;
-  if(type==='checkbox') input.checked=!!value; else input.value=value??'';
-  wrapper.append(input); parent.append(wrapper); return input;
-}
-function unquote(s){return s.length>=2 && s.startsWith('"') && s.endsWith('"') ? s.slice(1,-1) : s;}
-function addEditor(p={id:crypto.randomUUID(),name:'',program:'',cwd:'',args:[],autostart:false,autorestart:false}) {
-  const item=el('fieldset',undefined,'edit-item');
-  item.dataset.id=p.id;
-  item.append(el('legend',p.name||'New application'));
-  const name=field(item,'Display name',p.name); name.dataset.key='name'; name.required=true;
-  const program=field(item,'Executable or batch file (absolute path)',p.program); program.dataset.key='program'; program.required=true;
-  const cwd=field(item,'Working directory',p.cwd); cwd.dataset.key='cwd'; cwd.required=true;
-  // Update suggestions on program input, not on blur into the working-directory
-  // field; otherwise focus and typing can race with the automatic value.
-  let suggestedCwd=null;
-  program.addEventListener('input',()=>{
-    const path=unquote(program.value.trim());
-    const end=Math.max(path.lastIndexOf('\\'),path.lastIndexOf('/'));
-    if(end>1 && (!cwd.value || cwd.value===suggestedCwd)){
-      suggestedCwd=/^[A-Za-z]:[\\/]/.test(path)&&end===2?path.slice(0,3):path.slice(0,end);cwd.value=suggestedCwd;
-    }
+async function connect(value,initial=null){
+  await exclusive('Connecting…',async()=>{
+    const s=await request('/api/settings','GET',undefined,undefined,value);
+    const rows=await request('/api/processes','GET',undefined,undefined,value);
+    remember(value);canQuit(s);render(rows);connected();
+    notice('Connected.');
+    if(initial==='settings'||initial==='diagnostics')await loadView(initial);
   });
-  program.addEventListener('change',()=>{program.value=unquote(program.value.trim());});
-  cwd.addEventListener('input',()=>{suggestedCwd=null;});
-  if(nativePicker){
-    function browse(label, kind, input){
-      const button=el('button',label);button.type='button';button.dataset.picker='1';
-      input.parentElement.append(button);
-      button.onclick=async()=>{
-        if(pickerPending)return;
+}
+$('login-form').onsubmit=e=>{e.preventDefault();const value=$('token').value.trim();$('token').value='';connect(value);};
+$('logout').onclick=()=>{
+  if(busy||!mayLeave())return;
+  generation++;clearTimeout(timer);remember('');clearDraft();showPanel('process');
+  $('processes').replaceChildren();$('diagnostic-log').textContent='';
+  $('login').hidden=false;$('dashboard').hidden=true;$('logout').hidden=true;$('connection').textContent='Not connected';notice('');
+};
+function unquote(s){return s.length>=2&&s.startsWith('"')&&s.endsWith('"')?s.slice(1,-1):s;}
+function parentDirectory(s){
+  const path=unquote(s.trim()),end=Math.max(path.lastIndexOf('\\'),path.lastIndexOf('/'));
+  if(end<2)return '';
+  if(/^[A-Za-z]:[\\/]/.test(path)&&end===2)return path.slice(0,3);
+  return path.slice(0,end);
+}
+function field(parent,label,key,value,kind=null){
+  const id='edit-'+key,input=el('input');input.id=id;input.dataset.key=key;
+  if(kind==='checkbox'){
+    input.type='checkbox';input.checked=!!value;
+    const wrapper=el('label',undefined,'check');wrapper.htmlFor=id;wrapper.append(input,document.createTextNode(label));parent.append(wrapper);return input;
+  }
+  input.value=value??'';input.required=true;
+  const title=el('label',label);title.htmlFor=id;
+  const row=el('div',undefined,'input-row');row.append(input);parent.append(title,row);
+  return input;
+}
+function addEditor(p){
+  const item=el('fieldset',undefined,'edit-item');item.dataset.id=p.id;
+  const name=field(item,'Display name','name',p.name);
+  const program=field(item,'Executable or batch file','program',p.program);
+  const cwd=field(item,'Working directory','cwd',p.cwd);
+  let suggested=parentDirectory(p.program||'');
+  if(cwd.value!==suggested)suggested=null;
+  program.oninput=()=>{
+    if(!cwd.value||cwd.value===suggested){const next=parentDirectory(program.value);if(next){cwd.value=next;suggested=next;}}
+  };
+  program.onchange=()=>{program.value=unquote(program.value.trim());};
+  cwd.oninput=()=>{suggested=null;};
+  if(base.desktop){
+    for(const [label,kind,input] of [['Browse application…','file',program],['Browse folder…','folder',cwd]]){
+      const b=el('button',label);b.type='button';input.parentElement.append(b);
+      b.onclick=()=>exclusive('Waiting for the native Windows selection dialog…',async()=>{
         pickerPending=true;
-        const controls=Array.from($('settings-form').querySelectorAll('input,button'));
-        const previous=controls.map(n=>n.disabled);
-        controls.forEach(n=>n.disabled=true);
-        const epoch=generation;
         try{
           const result=await request('/api/picker/'+kind,'POST',undefined,new AbortController().signal);
-          if(epoch===generation && item.isConnected && result.path!==null){
-            input.value=result.path;input.dispatchEvent(new Event('input',{bubbles:true}));
-          }
-        }catch(e){if(epoch===generation)message(e.message);}
-        finally{
-          pickerPending=false;
-          controls.forEach((n,i)=>n.disabled=previous[i]);
-          if(button.isConnected)button.focus();
-        }
-      };
+          if(result.path!==null){input.value=result.path;input.dispatchEvent(new Event('input',{bubbles:true}));}
+        }finally{pickerPending=false;}
+      });
     }
-    browse('Browse application…','file',program);
-    browse('Browse folder…','folder',cwd);
   }
-  const args=el('div',undefined,'arguments'); args.append(el('p','Arguments (EXE only; one field per argument)','muted'));
-  function arg(value='') {
-    const row=el('div',undefined,'arg-row'); const input=el('input'); input.value=value; input.dataset.arg='1'; input.setAttribute('aria-label','Argument');
-    const remove=el('button','Remove'); remove.type='button'; remove.addEventListener('click',()=>row.remove());
-    row.append(input,remove); args.insertBefore(row,add);
+  const args=el('div',undefined,'arguments');args.append(el('p','Arguments — one field per argument (EXE only)','muted'));
+  const add=el('button','+ Argument');add.type='button';
+  function arg(value=''){
+    const row=el('div',undefined,'arg-row'),input=el('input'),remove=el('button','Remove');
+    input.value=value;input.dataset.arg='1';input.setAttribute('aria-label','Argument');remove.type='button';
+    remove.onclick=()=>{row.remove();editorDirty=true;reportDraft();};
+    row.append(input,remove);args.insertBefore(row,add);
+    return input;
   }
-  const add=el('button','+ Argument'); add.type='button'; add.addEventListener('click',()=>arg()); args.append(add);
-  for(const a of p.args) arg(a);
+  args.append(add);for(const value of p.args)arg(value);
+  add.onclick=()=>{arg().focus();editorDirty=true;reportDraft();};
   item.append(args);
-  field(item,'Start when monitor starts',p.autostart,'checkbox').dataset.key='autostart';
-  field(item,'Restart after exit',p.autorestart,'checkbox').dataset.key='autorestart';
-  const remove=el('button','Remove application'); remove.type='button'; remove.addEventListener('click',()=>item.remove()); item.append(remove);
-  $('edit-processes').append(item); return name;
+  field(item,'Start when monitor starts','autostart',p.autostart,'checkbox');
+  field(item,'Restart automatically after exit','autorestart',p.autorestart,'checkbox');
+  const batchNotice=el('p','Batch files cannot receive arguments directly. Remove all arguments or use an EXE.','muted note');item.append(batchNotice);
+  const updateBatch=()=>{batchNotice.hidden=!/\.(bat|cmd)$/i.test(unquote(program.value.trim()));};
+  program.addEventListener('input',updateBatch);updateBatch();
+  $('edit-processes').replaceChildren(item);return name;
 }
-function renderStartup(s) {
-  $('startup-status').textContent = s.state === 'enabled' ? 'Registered with Windows' :
-    s.state === 'stale' ? 'Outdated or unrecognized registration. Apply to repair or remove it.' : 'Not registered';
-  $('startup-enabled').checked = s.state === 'enabled';
-  $('startup-enabled').disabled = !s.can_enable && s.state !== 'enabled' && s.state !== 'stale';
-  $('startup-dashboard').checked = s.open_dashboard;
-  $('startup-dashboard').disabled = !$('startup-enabled').checked;
+function renderEditor(s,id){
+  const p=id?s.process.find(p=>p.id===id):{id:crypto.randomUUID(),name:'',program:'',cwd:'',args:[],autostart:false,autorestart:false};
+  if(!p)throw new Error('Application no longer exists. Your draft was not discarded.');
+  clearDraft();base=s;editorId=id;canQuit(s);addEditor(p);
+  $('editor-heading').textContent=id?'Edit application':'Add application';showPanel('editor');
 }
-async function loadStartup() {
-  $('startup-status').textContent='Reading Windows registration…';
-  $('startup-save').disabled=true;
-  try { renderStartup(await request('/api/startup')); $('startup-save').disabled=false; }
-  catch(e) { $('startup-status').textContent=e.message; }
+function readEditor(){
+  const item=$('edit-processes').firstElementChild;
+  const value={id:item.dataset.id,args:Array.from(item.querySelectorAll('[data-arg]'),x=>x.value)};
+  for(const input of item.querySelectorAll('[data-key]'))value[input.dataset.key]=input.type==='checkbox'?input.checked:unquote(input.value.trim());
+  if(/\.(bat|cmd)$/i.test(value.program)&&value.args.length)throw new Error('Batch files require an empty argument list.');
+  return value;
 }
+const payload=(s,process=s.process,port=s.port,debug=s.debug)=>({instance:s.instance,revision:s.revision,port,debug,process});
+async function openEditor(id=null){
+  if(busy||!mayLeave())return;
+  await exclusive('Loading application…',async()=>{
+    const s=await request('/api/settings');
+    renderEditor(s,id);notice('');
+  });
+}
+$('editor-form').oninput=()=>{editorDirty=true;reportDraft();};
+$('editor-form').onsubmit=e=>{
+  e.preventDefault();
+  exclusive('Saving application…',async()=>{
+    const edited=readEditor(),process=base.process.slice();
+    if(editorId){const i=process.findIndex(p=>p.id===editorId);if(i<0)throw new Error('Application no longer exists.');process[i]=edited;}else process.push(edited);
+    await request('/api/settings','PUT',payload(base,process));
+    clearDraft();showPanel('process');notice('Application saved. It will remain stopped until started.','success');
+  });
+};
+$('reload-editor').onclick=()=>{
+  if(busy||!mayLeave())return;
+  exclusive('Reloading application…',async()=>{const s=await request('/api/settings');renderEditor(s,editorId);notice('Application reloaded.');});
+};
+$('cancel-editor').onclick=()=>navigate('process');
+$('add-process').onclick=()=>openEditor();
+async function removeApplication(id){
+  if(busy)return;
+  await exclusive('Checking application…',async()=>{
+    const s=await request('/api/settings'),p=s.process.find(p=>p.id===id);
+    if(!p)throw new Error('Application no longer exists.');
+    if(!confirm('Remove '+p.name+' from Process Monitor? Its files will not be deleted.'))return;
+    await request('/api/settings','PUT',payload(s,s.process.filter(p=>p.id!==id)));
+    notice('Application removed.','success');
+  });
+}
+async function act(id,action){
+  if(busy)return;
+  if(action!=='start'&&!confirm((action==='stop'?'Stop':'Restart')+' this application and forcibly terminate its current process tree?'))return;
+  await exclusive('Sending '+action+' request…',async()=>{
+    await request('/api/processes/'+encodeURIComponent(id)+'/'+action,'POST');notice('Request accepted. See current process status.');
+  });
+}
+function renderStartup(s){
+  startupAvailable=true;$('startup-controls').disabled=false;
+  $('startup-status').textContent=s.state==='enabled'?'Registered with Windows':s.state==='stale'?'Outdated or unrecognized registration. Apply to repair or remove it.':'Not registered';
+  $('startup-enabled').checked=s.state==='enabled';
+  $('startup-enabled').disabled=!s.can_enable&&s.state!=='enabled'&&s.state!=='stale';
+  $('startup-dashboard').checked=s.open_dashboard;$('startup-dashboard').disabled=!$('startup-enabled').checked;
+  startupDirty=false;
+}
+function renderGeneral(s,startup,error){
+  clearDraft();base=s;canQuit(s);
+  $('port').value=s.port;$('port').min=s.can_quit?'0':'1';$('debug').checked=s.debug;
+  $('config-location').textContent=s.config_path;
+  portStatus(s);
+  $('startup-settings').hidden=!s.desktop;
+  if(s.desktop){
+    if(startup)renderStartup(startup);
+    else{startupAvailable=false;$('startup-controls').disabled=true;$('startup-status').textContent=error||'Registration unavailable.';}
+  }
+  showPanel('settings');
+}
+function portStatus(s){
+  $('port-status').textContent='Active endpoint: http://127.0.0.1:'+s.active_port+' · '+(s.port===0?'Automatic port':s.port===s.active_port?'Fixed port':'Preferred port '+s.port+' unavailable at startup or not yet applied.');
+}
+$('settings-form').oninput=()=>{generalDirty=true;reportDraft();};
+$('settings-form').onsubmit=e=>{
+  e.preventDefault();
+  exclusive('Saving preferences…',async()=>{
+    const s=await request('/api/settings','PUT',payload(base,base.process,Number($('port').value),$('debug').checked));
+    base=s;generalDirty=false;portStatus(s);notice('Settings saved. Port and diagnostic level apply after restart.','success');
+  });
+};
 $('startup-enabled').onchange=()=>{
   $('startup-dashboard').disabled=!$('startup-enabled').checked;
   if(!$('startup-enabled').checked)$('startup-dashboard').checked=false;
 };
-$('startup-save').onclick=async()=>{
-  $('startup-save').disabled=true;
-  const enabled=$('startup-enabled').checked, open_dashboard=$('startup-dashboard').checked;
-  try { renderStartup(await request('/api/startup','PUT',{enabled,open_dashboard})); message('Windows login startup updated.'); }
-  catch(e) { message(e.message); await loadStartup(); }
-  finally { $('startup-save').disabled=false; }
-};
-async function loadSettings() {
-  const s=await request('/api/settings'); revision=s.revision; instance=s.instance; nativePicker=s.desktop;
-  $('startup-settings').hidden=!s.desktop;
-  if(s.desktop) await loadStartup();
-  $('port').value=s.port; $('debug').checked=s.debug; $('config-location').textContent='Configuration: '+s.config_path;
-  $('log-location').textContent=s.log_path; $('quit').hidden=!s.can_quit;
-  $('edit-processes').replaceChildren(); for(const p of s.process) addEditor(p);
-  $('port').min=s.can_quit?'0':'1';
-  $('port-status').textContent='Active endpoint: http://127.0.0.1:'+s.active_port+' · '+(s.port===0?'Automatic port':s.port===s.active_port?'Fixed port':'Preferred port '+s.port+' unavailable at startup; using an automatic port for this session.');
-  dirty=false;
-}
-async function settings(add=false,id=null) {
-  if(panel==='settings'){if(add){addEditor().focus();dirty=true;}return;}
-  try{await loadSettings(); showPanel('settings'); if(add){addEditor().focus();dirty=true;}else if(id){Array.from($('edit-processes').children).find(x=>x.dataset.id===id)?.querySelector('input')?.focus();}}catch(e){message(e.message);}
-}
-$('show-processes').onclick=()=>showPanel('process');
-$('show-settings').onclick=()=>settings();
-$('add-process').onclick=()=>settings(true);
-$('append-process').onclick=()=>{addEditor().focus();dirty=true;};
-$('settings-form').addEventListener('input',()=>{dirty=true;});
-$('settings-form').addEventListener('click',e=>{if(e.target.type==='button' && !e.target.dataset.picker && !['reload-settings'].includes(e.target.id))dirty=true;});
-$('reload-settings').onclick=async()=>{if(!confirm('Discard unsaved changes?'))return;try{await loadSettings();message('Settings reloaded.');}catch(e){message(e.message);}};
-$('settings-form').onsubmit=async e=>{
-  e.preventDefault();
-  if(pickerPending)return;
-  const process=Array.from($('edit-processes').children,item=>{
-    const value={id:item.dataset.id,args:Array.from(item.querySelectorAll('[data-arg]'),x=>x.value)};
-    for(const input of item.querySelectorAll('[data-key]')) value[input.dataset.key]=input.type==='checkbox'?input.checked: (['program','cwd'].includes(input.dataset.key)?unquote(input.value.trim()):input.value.trim());
-    return value;
+$('startup-form').oninput=()=>{startupDirty=true;reportDraft();};
+$('startup-form').onsubmit=e=>{
+  e.preventDefault();if(!startupAvailable)return;
+  exclusive('Updating Windows registration…',async()=>{
+    const enabled=$('startup-enabled').checked,open_dashboard=$('startup-dashboard').checked;
+    try{renderStartup(await request('/api/startup','PUT',{enabled,open_dashboard}));notice('Windows login registration updated.','success');}
+    catch(e){
+      // Report observed OS state, but retain the unapplied user choice.
+      try{const actual=await request('/api/startup');$('startup-status').textContent='Actual registration: '+actual.state+(actual.open_dashboard?' (open dashboard)':'');}catch{}
+      throw e;
+    }
   });
-  const button=e.submitter; if(button)button.disabled=true;
-  try{
-    const s=await request('/api/settings','PUT',{instance,revision,port:Number($('port').value),debug:$('debug').checked,process});
-    instance=s.instance;revision=s.revision;dirty=false;message('Settings saved. Port, autostart and verbose diagnostics changes apply on the next monitor start.');showPanel('process');await refresh();
-  }catch(e){message(e.message);}finally{if(button)button.disabled=false;}
 };
-async function diagnostics(id=null){
-  if(panel==='settings' && dirty && !confirm('Discard unsaved settings?'))return;
-  try {
-    const s=await request('/api/settings');
+async function loadView(name,id=null){
+  if(name==='process'){clearDraft();showPanel(name);return;}
+  const s=await request('/api/settings');
+  if(name==='settings'){
+    let startup=null,error=null;
+    if(s.desktop){try{startup=await request('/api/startup');}catch(e){error=e.message;}}
+    renderGeneral(s,startup,error);
+  }else if(name==='diagnostics'){
     const entry=id?s.process.find(p=>p.id===id):null;
     if(id&&!entry)throw new Error('Application no longer exists.');
     const log=await request(id?'/api/processes/'+encodeURIComponent(id)+'/log':'/api/diagnostics');
-    selectedLog=id; dirty=false;
+    clearDraft();selectedLog=id;canQuit(s);
     $('log-title').textContent=entry?entry.name+' — application log':'Diagnostics';
     $('log-location').textContent=entry?s.log_path.replace(/monitor\.log$/,'logs\\process-'+id+'.log'):s.log_path;
-    $('diagnostic-log').textContent=log;
-    showPanel('diagnostics');
-  }catch(e){message(e.message);}
+    $('diagnostic-log').textContent=log;showPanel('diagnostics');
+  }
 }
+async function navigate(name,id=null,force=false){
+  if(busy||(!force&&panel===name&&name!=='diagnostics')||!mayLeave())return;
+  await exclusive('Loading '+name+'…',async()=>{await loadView(name,id);notice('');});
+}
+function diagnostics(id=null){return navigate('diagnostics',id,true);}
+$('show-processes').onclick=()=>navigate('process');$('show-settings').onclick=()=>navigate('settings');
+$('reload-settings').onclick=()=>navigate('settings',null,true);
 $('show-diagnostics').onclick=()=>diagnostics();$('monitor-log').onclick=()=>diagnostics();$('refresh-log').onclick=()=>diagnostics(selectedLog);
-$('quit').onclick=async()=>{if(!confirm('Exit Process Monitor and stop all managed applications?'))return;
-  try{await request('/api/quit','POST');lock();message('Shutdown requested. Process Monitor will stop its managed applications and exit.');}catch(e){message(e.message);}
+$('copy-log').onclick=()=>exclusive('Copying log…',async()=>{await navigator.clipboard.writeText($('diagnostic-log').textContent);notice('Log copied.','success');});
+$('quit').onclick=()=>{
+  if(busy||!confirm('Exit Process Monitor and stop all managed applications?'+(dirty()?' Unsaved changes will be discarded.':'')))return;
+  exclusive('Requesting shutdown…',async()=>{
+    await request('/api/quit','POST');closing=true;clearDraft();remember('');$('dashboard').hidden=true;$('logout').hidden=true;$('login').hidden=true;
+    $('connection').textContent='Shutdown requested';notice('Shutdown requested. Process Monitor will stop its managed applications and exit. Open the EXE again to reconnect.');
+  });
 };
-window.addEventListener('beforeunload',event=>{if(dirty||pickerPending){event.preventDefault();event.returnValue='';}});
-const initialView=new URLSearchParams(location.search).get('view');
-const fragment=location.hash.slice(1);
-if(/^[0-9a-f]{64}$/i.test(fragment)){
-  token=fragment;history.replaceState(null,'',location.pathname);try { sessionStorage.setItem('pm-token',token); } catch {}
-}else{try { token=sessionStorage.getItem('pm-token')||''; } catch {}}
-if(token){refresh();request('/api/settings').then(s=>{$('quit').hidden=!s.can_quit;if(initialView==='settings')return settings();if(initialView==='diagnostics')return diagnostics();}).catch(()=>{});}
+window.addEventListener('beforeunload',event=>{if(dirty()||busy||pickerPending){event.preventDefault();event.returnValue='';}});
+const initialView=new URLSearchParams(location.search).get('view'),fragment=location.hash.slice(1);
+if(location.hash||location.search)history.replaceState(null,'',location.pathname);
+let credential=/^[0-9a-f]{64}$/i.test(fragment)?fragment:'';
+if(!credential){try{credential=sessionStorage.getItem('pm-token')||'';}catch{}}
+if(credential)connect(credential,initialView);

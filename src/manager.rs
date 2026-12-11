@@ -22,6 +22,7 @@ pub struct Snapshot {
     error: Option<String>,
     autorestart: bool,
     retries: u8,
+    editable: bool,
 }
 
 pub struct Entry {
@@ -190,7 +191,7 @@ impl Entry {
             root_pid:self.pid, active_processes:self.active,
             uptime_seconds:self.started.map(|s| s.elapsed().as_secs()),
             last_exit:self.exit, error:self.observation_error.clone().or_else(|| self.error.clone()), autorestart:self.config.autorestart,
-            retries:self.retries,
+            retries:self.retries, editable:self.editable(),
         }
     }
 }

@@ -75,6 +75,8 @@ jobs:
           path: |
             desktop-smoke.png
             desktop-settings.png
+            desktop-general.png
+            desktop-narrow-dark.png
           if-no-files-found: warn
       - name: Native shell and tray product validation
         env:
