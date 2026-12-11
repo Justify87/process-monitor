@@ -31,4 +31,4 @@ Native Windows Job Objects own complete launched process trees. Start/stop/resta
 
 ## Development
 
-Windows Rust stable: cargo test --locked, cargo build --release --locked. CI uses Python standard-library smoke tests and packaging, plus a pinned Playwright Chromium browser test; Python is not shipped with or required by the app. Release procedure: [Release guide](docs/RELEASING.md). See [development rules](AGENTS.md) and [product contract](.project/PRODUCT.md) for development and intended behavior; this README describes the current implementation.
+Windows Rust stable (MSVC and installed Windows SDK): cargo test --locked, cargo build --release --locked. CI uses Python standard-library smoke tests and packaging, plus a pinned Playwright Chromium browser test; Python is not shipped with or required by the app. Release procedure: [Release guide](docs/RELEASING.md). See [development rules](AGENTS.md) and [product contract](.project/PRODUCT.md) for development and intended behavior; this README describes the current implementation.

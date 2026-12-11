@@ -98,7 +98,8 @@ impl Owner {
             icon.uID = 1;
             icon.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
             icon.uCallbackMessage = TRAY;
-            icon.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
+            icon.hIcon = LoadIconW(instance, 101usize as *const u16);
+            ensure!(!icon.hIcon.is_null(), "embedded Process Monitor icon unavailable");
             icon.szTip[..title.len()].copy_from_slice(&title);
             let owner = Self { hwnd, icon };
             owner.add_icon()?;

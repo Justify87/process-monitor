@@ -10,6 +10,36 @@ import sys
 root=Path(__file__).resolve().parents[1]
 exe=root/"target/release/process-monitor.exe"
 identity=root/"target"/"tested-exe.json"
+def icon_sizes(path):
+    import ctypes as c
+    from ctypes import wintypes as w
+    k=c.WinDLL("kernel32",use_last_error=True)
+    k.LoadLibraryExW.argtypes=[w.LPCWSTR,w.HANDLE,w.DWORD];k.LoadLibraryExW.restype=w.HANDLE
+    k.FindResourceW.argtypes=[w.HANDLE,c.c_void_p,c.c_void_p];k.FindResourceW.restype=w.HANDLE
+    k.SizeofResource.argtypes=[w.HANDLE,w.HANDLE];k.SizeofResource.restype=w.DWORD
+    k.LoadResource.argtypes=[w.HANDLE,w.HANDLE];k.LoadResource.restype=w.HANDLE
+    k.LockResource.argtypes=[w.HANDLE];k.LockResource.restype=c.c_void_p
+    k.FreeLibrary.argtypes=[w.HANDLE];k.FreeLibrary.restype=w.BOOL
+    module=k.LoadLibraryExW(str(path),None,0x22)
+    if not module:raise c.WinError(c.get_last_error())
+    try:
+        group=k.FindResourceW(module,101,14)
+        if not group:raise SystemExit("Required embedded RT_GROUP_ICON is missing")
+        size=k.SizeofResource(module,group)
+        data=c.string_at(k.LockResource(k.LoadResource(module,group)),size)
+        reserved,kind,count=struct.unpack_from("<HHH",data)
+        if reserved or kind!=1 or count!=4 or len(data)!=6+14*count:raise SystemExit("Invalid icon group")
+        sizes=[]
+        for i in range(count):
+            width,height,_,_,planes,bits,length,rid=struct.unpack_from("<BBBBHHIH",data,6+14*i)
+            resource=k.FindResourceW(module,rid,3)
+            if width!=height or planes!=1 or bits!=32 or not resource or k.SizeofResource(module,resource)!=length:
+                raise SystemExit("Invalid individual icon resource")
+            sizes.append(width)
+        if sorted(sizes)!=[16,32,48,64]:raise SystemExit("Missing required icon resolutions")
+        return sorted(sizes)
+    finally:k.FreeLibrary(module)
+
 def inspect_binary(path):
     data=path.read_bytes()
     if data[:2]!=b"MZ":raise SystemExit("Not a PE executable")
@@ -20,7 +50,7 @@ def inspect_binary(path):
     magic=struct.unpack_from("<H",data,optional)[0]
     subsystem=struct.unpack_from("<H",data,optional+68)[0]
     if (machine,magic,subsystem)!=(0x8664,0x20b,2):raise SystemExit("Expected Windows x64 GUI executable")
-    return dict(sha256=hashlib.sha256(data).hexdigest(),bytes=len(data),machine=machine,subsystem=subsystem)
+    return dict(sha256=hashlib.sha256(data).hexdigest(),bytes=len(data),machine=machine,subsystem=subsystem,icon_sizes=icon_sizes(path))
 if sys.argv[1:]==["--record-tested-binary"]:
     value=inspect_binary(exe)
     identity.write_text(json.dumps(value),encoding="utf-8")
