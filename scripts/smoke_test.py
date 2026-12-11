@@ -77,7 +77,11 @@ def port():
         return s.getsockname()[1]
 
 def command(*args):
-    return subprocess.check_output(args, stderr=subprocess.STDOUT, text=True, timeout=40)
+    result=subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,encoding="utf-8",errors="replace",timeout=40)
+    if result.returncode:
+        diagnostic=re.sub(r"(?i)[0-9a-f]{64}","[redacted]",result.stdout)[-4000:]
+        raise AssertionError(f"Native command failed ({result.returncode}): {diagnostic}")
+    return result.stdout
 
 def service_state():
     result = command("sc.exe", "query", "ProcessMonitor")
