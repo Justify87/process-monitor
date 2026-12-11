@@ -236,7 +236,10 @@ for (const kind of ['file','folder']) document.getElementById(kind).onclick=asyn
                     cli(label + "-select", "ui", "click", "Select fixture",
                         *target, "--type", "Button", "--json")
                     expect(result).to_have_attribute("data-status", "selected", timeout=20000)
-                    expect(result).to_have_text(str(selection))
+                    actual = result.text_content()
+                    require(actual == str(selection),
+                            f"native picker returned {actual!r}, expected {str(selection)!r}")
+                    require(Path(actual).samefile(selection), "selected filesystem object differs")
                 else:
                     cli(label + "-cancel", "ui", "click", "Cancel",
                         *target, "--type", "Button", "--json")
@@ -355,10 +358,14 @@ def shell_case(exe):
 
 
 def main():
+    # CI pipes may default to cp1252; preserve Unicode diagnostics on failure.
+    sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="backslashreplace")
     EVIDENCE.mkdir(exist_ok=True)
     exe = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory(prefix="pm-native-fixture-") as directory:
-        root = Path(directory)
+        # Resolve the runner TEMP short-name alias before constructing expected paths.
+        root = Path(directory).resolve(strict=True)
         fixture = root / "NativeFixture.exe"
         compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET" / "Framework64" / "v4.0.30319" / "csc.exe"
         require(compiler.is_file(), "inbox native fixture compiler missing")
