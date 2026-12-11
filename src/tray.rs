@@ -24,11 +24,30 @@ static TASKBAR: AtomicU32 = AtomicU32::new(0);
 thread_local! {
     static STOP: RefCell<Option<watch::Sender<bool>>> = const { RefCell::new(None) };
     static PENDING: Cell<u8> = const { Cell::new(0) };
+    static MODAL_BUTTON: Cell<i32> = const { Cell::new(0) };
 }
 
 fn wide(s: &str) -> Vec<u16> { OsStr::new(s).encode_wide().chain(Some(0)).collect() }
 
 fn stop() { STOP.with(|slot| { if let Some(tx) = slot.borrow().as_ref() { tx.send_replace(true); } }); }
+
+// Close only a message box owned by this HWND, using its non-destructive
+// button. DONE can arrive in the native modal pump before the outer loop.
+fn cancel_modal(hwnd: HWND) {
+    MODAL_BUTTON.with(|id| {
+        let id = id.get();
+        if id == 0 { return; }
+        unsafe {
+            let popup = GetWindow(hwnd, GW_ENABLEDPOPUP);
+            if !popup.is_null() && popup != hwnd && GetWindow(popup, GW_OWNER) == hwnd {
+                let button = GetDlgItem(popup, id);
+                if !button.is_null() {
+                    PostMessageW(popup, WM_COMMAND, id as WPARAM, button as LPARAM);
+                }
+            }
+        }
+    });
+}
 
 unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     // No Rust state pointer is borrowed across nested native message loops.
@@ -36,17 +55,17 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
     unsafe {
         match message {
             WM_QUERYENDSESSION => 1,
-            WM_ENDSESSION => { if wp != 0 { stop(); EndMenu(); crate::picker::cancel_active(None); } 0 }
+            WM_ENDSESSION => { if wp != 0 { stop(); EndMenu(); crate::picker::cancel_active(None); cancel_modal(hwnd); } 0 }
             crate::picker::CANCEL => { crate::picker::cancel_active(Some(wp)); 0 }
             READY | DONE | RECREATE | crate::picker::REQUEST => {
                 // Nested modal message loops can dispatch posted messages.
                 // Retain notifications until the outer owner loop resumes.
                 let bit = match message { READY => 1, DONE => 2, RECREATE => 4, _ => 8 };
                 PENDING.with(|p| p.set(p.get() | bit));
-                if message == DONE { EndMenu(); crate::picker::cancel_active(None); }
+                if message == DONE { EndMenu(); crate::picker::cancel_active(None); cancel_modal(hwnd); }
                 0
             }
-            WM_CLOSE => { stop(); crate::picker::cancel_active(None); 0 }
+            WM_CLOSE => { stop(); EndMenu(); crate::picker::cancel_active(None); cancel_modal(hwnd); 0 }
             WM_DESTROY => { PostQuitMessage(0); 0 }
             TRAY => {
                 match (lp as u32) & 0xffff {
@@ -143,11 +162,23 @@ impl Owner {
             result
         }
     }
-    fn confirm_exit(&self) -> bool {
+    fn message(&self, text: &str, flags: u32, cancel_button: i32) -> i32 {
+        if STOP.with(|slot| slot.borrow().as_ref().is_some_and(|tx| *tx.borrow())) {
+            return cancel_button;
+        }
         let title = wide("Process Monitor");
-        let text = wide("Exit Process Monitor and stop all managed applications?\n\nUnsaved browser settings are not applied.");
-        unsafe { MessageBoxW(self.hwnd, text.as_ptr(), title.as_ptr(),
-            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES }
+        let text = wide(text);
+        MODAL_BUTTON.with(|id| id.set(cancel_button));
+        let result = unsafe { MessageBoxW(self.hwnd, text.as_ptr(), title.as_ptr(), flags) };
+        MODAL_BUTTON.with(|id| id.set(0));
+        result
+    }
+    fn confirm_exit(&self) -> bool {
+        self.message("Exit Process Monitor and stop all managed applications?\n\nUnsaved browser settings are not applied.",
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2, IDNO) == IDYES
+    }
+    fn error(&self, text: &str) {
+        self.message(text, MB_OK | MB_ICONERROR, IDOK);
     }
 }
 impl Drop for Owner {
@@ -156,14 +187,14 @@ impl Drop for Owner {
     }
 }
 
-fn open(url: &str, panel: Option<&str>) {
+fn open(owner: &Owner, url: &str, panel: Option<&str>) {
     let target = match panel {
         Some(panel) => url.replacen("/#", &format!("/?view={panel}#"), 1),
         None => url.to_owned(),
     };
     if let Err(e) = crate::desktop::open_browser(&target) {
         tracing::warn!(error = %e, "automatic browser launch failed");
-        crate::desktop::show_error("Windows could not open the default browser. Process Monitor is still running. Check the browser association and use Open dashboard again from the tray.");
+        owner.error("Windows could not open the default browser. Process Monitor is still running. Check the browser association and use Open dashboard again from the tray.");
     }
 }
 
@@ -216,7 +247,7 @@ pub fn run(config: PathBuf, lock: File, open_on_start: bool) -> Result<()> {
                 READY => {
                     match ready_rx.try_recv() {
                         Ok(url) => {
-                            if open_on_start && !*tx.borrow() && !crate::desktop::browser_suppressed() { open(&url, None); }
+                            if open_on_start && !*tx.borrow() && !crate::desktop::browser_suppressed() { open(&owner, &url, None); }
                             endpoint = Some(url);
                         }
                         Err(e) => { result = Err(e.into()); break; }
@@ -242,7 +273,7 @@ pub fn run(config: PathBuf, lock: File, open_on_start: bool) -> Result<()> {
                     continue;
                 }
                 OPEN => {
-                    if !*tx.borrow() { if let Some(url) = &endpoint { open(url, None); } }
+                    if !*tx.borrow() { if let Some(url) = &endpoint { open(&owner, url, None); } }
                     continue;
                 }
                 MENU => {
@@ -251,10 +282,10 @@ pub fn run(config: PathBuf, lock: File, open_on_start: bool) -> Result<()> {
                             Ok(4) if owner.confirm_exit() => { tx.send_replace(true); }
                             Ok(id @ 1..=3) => if !*tx.borrow() {
                                 if let Some(url) = &endpoint {
-                                    open(url, match id { 2 => Some("settings"), 3 => Some("diagnostics"), _ => None });
+                                    open(&owner, url, match id { 2 => Some("settings"), 3 => Some("diagnostics"), _ => None });
                                 }
                             },
-                            Err(e) => crate::desktop::show_error(&format!("Could not open tray menu: {e:#}")),
+                            Err(e) => owner.error(&format!("Could not open tray menu: {e:#}")),
                             _ => {}
                         }
                     }

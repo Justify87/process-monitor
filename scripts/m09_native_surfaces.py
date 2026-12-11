@@ -154,24 +154,29 @@ def restart_explorer():
     print("Real Explorer restart verified with different shell PID", flush=True)
 
 
+def tray_action(process_pid, still_running, label, action):
+    name = "Process Monitor"
+    target = current_tray(label, still_running)
+    capture(label+"-surface", target)
+    cli(label + "-open", "ui", "click", name, "-w", str(target),
+        "--type", "Button", "--right", "--json")
+    def menu_window():
+        found = [w for w in windows(process_pid) if w["class"] == "#32768"]
+        require(len(found) <= 1, "ambiguous product tray menu")
+        return found[0]["hwnd"] if found else None
+    hwnd = until(menu_window, "actual product tray context menu missing")
+    raw = cli(label + "-inspect", "ui", "inspect", "-w", str(hwnd), "--json")
+    for item in ("Open dashboard", "Settings", "Diagnostics", "Exit Process Monitor"):
+        require(item in raw, "missing product tray action: " + item)
+    capture(label, hwnd)
+    cli(label + "-action", "ui", "invoke", action, "-w", str(hwnd), "--json")
+    until(lambda: not visible(hwnd), "native tray menu did not dismiss")
+
+
 def product_tray_exit(process_pid, browser_window, close_control, still_running, wait_exit, observe_browser):
     name = "Process Monitor"
     def menu(label, action):
-        target = current_tray(label, still_running)
-        capture(label+"-surface", target)
-        cli(label + "-open", "ui", "click", name, "-w", str(target),
-            "--type", "Button", "--right", "--json")
-        def menu_window():
-            found = [w for w in windows(process_pid) if w["class"] == "#32768"]
-            require(len(found) <= 1, "ambiguous product tray menu")
-            return found[0]["hwnd"] if found else None
-        hwnd = until(menu_window, "actual product tray context menu missing")
-        raw = cli(label + "-inspect", "ui", "inspect", "-w", str(hwnd), "--json")
-        for item in ("Open dashboard", "Settings", "Diagnostics", "Exit Process Monitor"):
-            require(item in raw, "missing product tray action: " + item)
-        capture(label, hwnd)
-        cli(label + "-action", "ui", "invoke", action, "-w", str(hwnd), "--json")
-        until(lambda: not visible(hwnd), "native tray menu did not dismiss")
+        tray_action(process_pid, still_running, label, action)
     def confirm():
         hwnd = find_window("#32770", "Process Monitor")
         if hwnd and visible(hwnd) and window_identity(hwnd)["pid"] == process_pid:
@@ -275,12 +280,17 @@ def recovery_case(exe):
                 "recovery did not create clean configuration")
         backups=list(root.glob("config.invalid-*.toml"))
         require(len(backups)==2 and all(b.read_bytes()==original for b in backups),"backup data changed")
+        # A concurrent accepted web shutdown must also unwind an already
+        # visible native confirmation; do not click Yes/No after requesting it.
+        tray_action(process.pid,lambda:process.poll() is None,"shutdown-modal","Exit Process Monitor")
+        modal=dialog("shutdown-modal-before","Process Monitor")
         req=urllib.request.Request(endpoint+"/api/quit",method="POST",
             headers={"Authorization":"Bearer "+current["token"]})
         with urllib.request.urlopen(req,timeout=4) as response:
             require(response.status==202,"recovered monitor rejected shutdown")
-        require(process.wait(timeout=15)==0,"recovered monitor shutdown failed")
-        print("Actual native recovery cancel, failed replacement with intact backup, verified reset passed",flush=True)
+        require(process.wait(timeout=15)==0,"recovered monitor shutdown blocked by native modal")
+        require(not visible(modal),"native confirmation survived owner exit")
+        print("Actual native recovery and concurrent HTTP shutdown during native confirmation passed",flush=True)
     finally:
         if process and process.poll() is None:
             process.kill();process.wait(timeout=10)
