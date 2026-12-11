@@ -77,13 +77,24 @@ def search_icon(hwnd, name, label):
 
 
 def current_tray(label, still_running):
-    taskbar = find_window("Shell_TrayWnd", None)
-    shell_pid = window_identity(taskbar)["pid"]
-    require(still_running(), "actual desktop owner exited")
     name = "Process Monitor"
-    direct = search_icon(taskbar, name, label + "-direct")
+
+    def ready_taskbar():
+        require(still_running(), "actual desktop owner exited")
+        hwnd = find_window("Shell_TrayWnd", None)
+        if not hwnd or not visible(hwnd):
+            return None
+        if search_icon(hwnd, name, label + "-direct"):
+            return hwnd, True
+        if search_icon(hwnd, "Show Hidden Icons", label + "-overflow-button"):
+            return hwnd, False
+        return None
+
+    taskbar, direct = until(ready_taskbar, "replacement taskbar controls unavailable")
     if direct:
-        return direct
+        return taskbar
+    shell_pid = window_identity(taskbar)["pid"]
+
     def overflow():
         for item in windows(shell_pid):
             if "overflow" in item["class"].lower():
@@ -91,9 +102,12 @@ def current_tray(label, still_running):
                 if found:
                     return found
         return None
-    existing = overflow()
-    if existing:
-        return existing
+
+    # Browser/menu dismissal can leave a transient overflow HWND behind.
+    # Do not reuse it: wait for dismissal before opening a fresh surface.
+    until(lambda: not any("overflow" in item["class"].lower()
+                          for item in windows(shell_pid)),
+          "previous tray overflow did not dismiss")
     cli(label + "-overflow-open", "ui", "click", "Show Hidden Icons",
         "-w", str(taskbar), "--type", "Button", "--json")
     return until(lambda: overflow() or search_icon(taskbar, name, label + "-taskbar-search"),
