@@ -191,6 +191,13 @@ def product_tray_exit(process_pid, browser_window, close_control, still_running,
     until(lambda: not visible(dialog), "native exit cancellation did not dismiss confirmation")
     require(still_running(), "cancelled native exit stopped monitor")
     close_browser(browser_window,close_control)
+    target=current_tray("product-tray-keyboard",still_running)
+    # UIA focuses the actual button; SendInput delivers genuine Enter.
+    cli("product-tray-keyboard-enter","ui","send-keys","enter","--target",name,
+        "-w",str(target),"--via","send-input","--json")
+    opened,control=observe_browser("")
+    close_browser(opened,control)
+    print("Actual native keyboard activation verified",flush=True)
     restart_explorer()
     require(still_running(), "Explorer restart stopped monitor")
     # Prove the replacement shell can interact with the real re-registered
@@ -200,13 +207,6 @@ def product_tray_exit(process_pid, browser_window, close_control, still_running,
         opened,control=observe_browser(view)
         close_browser(opened,control)
         print("Re-registered native tray opened",view,flush=True)
-    target=current_tray("product-tray-keyboard",still_running)
-    # UIA focuses the actual button; SendInput delivers genuine Enter.
-    cli("product-tray-keyboard-enter","ui","send-keys","enter","--target",name,
-        "-w",str(target),"--via","send-input","--json")
-    opened,control=observe_browser("")
-    close_browser(opened,control)
-    print("Actual native keyboard activation verified",flush=True)
     menu("product-tray-menu-confirm","Exit Process Monitor")
     dialog=until(confirm,"actual exit confirmation not shown")
     cli("product-tray-accept","ui","click","Yes","-w",str(dialog),"--type","Button","--json")
