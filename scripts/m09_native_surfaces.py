@@ -280,102 +280,6 @@ def image_name(pid):
         close_handle(handle)
 
 
-def neutral_shell_case():
-    """Discriminate browser/runner failure from product failure. No credentials."""
-    received = threading.Event()
-    visits = []
-    class Handler(BaseHTTPRequestHandler):
-        def log_message(self, *_):
-            pass
-        def do_GET(self):
-            if self.path != "/m09-neutral":
-                self.send_error(404)
-                return
-            body = b"<!doctype html><meta charset=utf-8><title>M09 neutral shell probe</title><h1>M09 neutral shell probe</h1>"
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-            visits.append(self.headers.get("User-Agent", "")[:300])
-            received.set()
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    worker = threading.Thread(target=server.serve_forever, daemon=True)
-    worker.start()
-    browser = browser_executable("http")
-    require(browser and browser.is_file(), "missing HTTP browser executable")
-    browser_name = browser.name.lower()
-    before = {w["hwnd"]: w["pid"] for w in windows()}
-    shell = C.WinDLL("shell32", use_last_error=True)
-    execute = bind(shell, "ShellExecuteExW", W.BOOL, C.POINTER(ShellExecuteInfo))
-    hung = bind(U, "IsHungAppWindow", W.BOOL, W.HWND)
-    iconic = bind(U, "IsIconic", W.BOOL, W.HWND)
-    rect = bind(U, "GetWindowRect", W.BOOL, W.HWND, C.POINTER(W.RECT))
-    request = ShellExecuteInfo()
-    request.cbSize = C.sizeof(request)
-    request.fMask = 0x140
-    request.lpVerb = "open"
-    request.lpFile = f"http://127.0.0.1:{server.server_port}/m09-neutral"
-    request.nShow = 1
-    observed = {}
-    captured = set()
-    summary = {"browser": browser_name, "shell_execute": False, "http_received": False}
-    try:
-        require(execute(C.byref(request)), "neutral ShellExecuteExW failed")
-        summary["shell_execute"] = True
-        def observe():
-            for item in windows():
-                hwnd = item["hwnd"]
-                if before.get(hwnd) == item["pid"] or image_name(item["pid"]) != browser_name:
-                    continue
-                if item["session"] != session_id(os.getpid()):
-                    continue
-                bounds = W.RECT()
-                rect(hwnd, C.byref(bounds))
-                observed[hwnd] = {**item, "title": re.sub(r"(?i)[0-9a-f]{64}", "[redacted]", item["title"])[:200],
-                                  "hung": bool(hung(hwnd)), "minimized": bool(iconic(hwnd)),
-                                  "bounds": [bounds.left, bounds.top, bounds.right, bounds.bottom]}
-                if hwnd not in captured:
-                    captured.add(hwnd)
-                    # Only the neutral URL has been shell-launched in this
-                    # disposable profile. No product credential exists yet.
-                    try:
-                        cli(f"neutral-{hwnd}-inspect", "ui", "inspect", "-w", str(hwnd),
-                            "--depth", "7", "--json")
-                        capture(f"neutral-{hwnd}", hwnd)
-                    except (RuntimeError, subprocess.TimeoutExpired) as exc:
-                        observed[hwnd]["capture_error"] = type(exc).__name__
-                if received.is_set() and "M09 neutral shell probe" in item["title"]:
-                    return item
-            return None
-        deadline = time.monotonic() + 30
-        shown = None
-        while time.monotonic() < deadline:
-            shown = observe()
-            if shown:
-                break
-            time.sleep(.5)
-        summary["neutral_title_visible"] = bool(shown)
-        summary["http_received"] = received.is_set()
-        require(shown and received.is_set(), "neutral shell URL did not reach visible browser page")
-        print("Neutral ShellExecute URL reached real browser and HTTP server", flush=True)
-    finally:
-        summary["http_received"] = received.is_set()
-        summary["visits"] = visits
-        summary["windows"] = list(observed.values())
-        (EVIDENCE / "neutral-shell.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-        print("Neutral shell observation:", json.dumps(summary, ensure_ascii=True), flush=True)
-        for item in observed.values():
-            identity = {k: item[k] for k in ("hwnd", "pid", "session")}
-            if before.get(item["hwnd"]) != item["pid"] and window_identity(item["hwnd"]) == identity:
-                post(item["hwnd"], 0x0010, 0, 0)
-        if request.hProcess:
-            close_handle(request.hProcess)
-        server.shutdown()
-        server.server_close()
-        worker.join(timeout=10)
-
-
 def shell_case(exe):
     # Existing product already supplies shell launch. Do not substitute a fixture.
     root = Path(os.environ["LOCALAPPDATA"]) / "ProcessMonitor"
@@ -385,6 +289,7 @@ def shell_case(exe):
     require(browser and browser.is_file(), "missing HTTP browser executable")
     expected_browser = browser.name.lower()
     before = {w["hwnd"]: w["pid"] for w in windows()}
+    # No browser priming or policy modification: test the actual cold product launch.
     shell = C.WinDLL("shell32", use_last_error=True)
     execute = bind(shell, "ShellExecuteExW", W.BOOL, C.POINTER(ShellExecuteInfo))
     wait = bind(K, "WaitForSingleObject", W.DWORD, W.HANDLE, W.DWORD)
@@ -543,7 +448,6 @@ def main():
         # Independent surfaces: gather each actual result, but any failure fails CI.
         for name, run in (("tray", lambda: tray_case(fixture)),
                           ("pickers", lambda: picker_case(fixture, root)),
-                          ("neutral shell", neutral_shell_case),
                           ("actual shell", lambda: shell_case(exe))):
             try:
                 run()

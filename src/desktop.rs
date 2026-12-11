@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
-use std::{ffi::OsStr, os::windows::ffi::OsStrExt, path::{Path, PathBuf}, ptr::null_mut};
-use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::{MessageBoxW, MB_OK, MB_ICONERROR, SW_SHOWNORMAL}};
+use std::{ffi::{OsStr, OsString}, os::windows::ffi::{OsStrExt, OsStringExt}, path::{Path, PathBuf}, ptr::null_mut};
+use windows_sys::Win32::UI::{Shell::{ShellExecuteW, AssocQueryStringW, ASSOCF_IS_PROTOCOL, ASSOCSTR_EXECUTABLE}, WindowsAndMessaging::{MessageBoxW, MB_OK, MB_ICONERROR, SW_SHOWNORMAL}};
 
 fn wide(s: &OsStr) -> Vec<u16> { s.encode_wide().chain(Some(0)).collect() }
 
@@ -10,12 +10,71 @@ pub fn default_config() -> Result<PathBuf> {
     Ok(dir.join("ProcessMonitor").join("config.toml"))
 }
 
+// Respect the current user's HTTP protocol association, not a hardcoded
+// installation path or a registry UserChoice implementation detail.
+fn http_handler() -> Option<PathBuf> {
+    let protocol = wide(OsStr::new("http"));
+    let verb = wide(OsStr::new("open"));
+    let mut buffer = vec![0u16; 32768];
+    let mut len = buffer.len() as u32;
+    let hr = unsafe {
+        AssocQueryStringW(ASSOCF_IS_PROTOCOL, ASSOCSTR_EXECUTABLE,
+            protocol.as_ptr(), verb.as_ptr(), buffer.as_mut_ptr(), &mut len)
+    };
+    if hr != 0 || len < 2 || len as usize > buffer.len() { return None; }
+    let end = buffer.iter().position(|&c| c == 0)?;
+    let path = PathBuf::from(OsString::from_wide(&buffer[..end]));
+    path.is_absolute().then_some(path)
+}
+
+fn edge_parameters(url: &str) -> Result<String> {
+    // All callers use an internal loopback URL with a per-run hex fragment.
+    // Reject unexpected data before constructing a Windows argument string.
+    let (port, fragment) = url.strip_prefix("http://127.0.0.1:")
+        .and_then(|s| s.split_once("/#")).context("invalid browser endpoint")?;
+    ensure!(!port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|p| p != 0)
+        && fragment.len() == 64 && fragment.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid browser endpoint");
+    Ok(format!("--no-first-run \"{url}\""))
+}
+
 pub fn open_browser(url: &str) -> Result<()> {
     let verb = wide(OsStr::new("open"));
-    let url = wide(OsStr::new(url));
-    let result = unsafe { ShellExecuteW(null_mut(), verb.as_ptr(), url.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
+    // Owner requirement: every explicit Edge launch includes --no-first-run,
+    // including the initial dashboard, repeat activation and CLI open.
+    // Other handlers retain the ordinary native protocol invocation.
+    let edge = http_handler().filter(|path| path.file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("msedge.exe")));
+    let (target, parameters) = match edge {
+        Some(path) => {
+            ensure!(path.is_file(), "registered Edge executable is unavailable");
+            (wide(path.as_os_str()), Some(wide(OsStr::new(&edge_parameters(url)?))))
+        }
+        None => (wide(OsStr::new(url)), None),
+    };
+    // Never log the argument/URL, which carries a temporary session credential.
+    // Native browser launch (including normal URL association) can expose this
+    // fragment in the browser process command line to the same user.
+    let result = unsafe { ShellExecuteW(null_mut(), verb.as_ptr(), target.as_ptr(),
+        parameters.as_ref().map_or(std::ptr::null(), |p| p.as_ptr()),
+        std::ptr::null(), SW_SHOWNORMAL) };
     ensure!(result as isize > 32, "Windows could not open the default browser (code {})", result as isize);
     Ok(())
+}
+
+#[cfg(test)]
+mod browser_tests {
+    use super::*;
+
+    #[test]
+    fn edge_receives_first_run_switch_and_exact_loopback_url() {
+        let url = format!("http://127.0.0.1:12345/#{}", "ab".repeat(32));
+        assert_eq!(edge_parameters(&url).unwrap(), format!("--no-first-run \"{url}\""));
+        assert!(edge_parameters("https://example.org").is_err());
+        assert!(edge_parameters(&format!("{url}\" --other")).is_err());
+        assert!(edge_parameters(&url.replace(":12345", ":0")).is_err());
+    }
 }
 
 pub fn show_error(error: &str) {
