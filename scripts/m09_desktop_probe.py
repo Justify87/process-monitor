@@ -8,7 +8,6 @@ import platform
 import shutil
 import subprocess
 import sys
-import time
 
 U = C.WinDLL("user32", use_last_error=True)
 K = C.WinDLL("kernel32", use_last_error=True)
@@ -42,7 +41,6 @@ token_info = bind(A, "GetTokenInformation", W.BOOL, W.HANDLE, C.c_int, C.c_void_
                   W.DWORD, C.POINTER(W.DWORD))
 sid_count = bind(A, "GetSidSubAuthorityCount", C.POINTER(C.c_ubyte), C.c_void_p)
 sid_authority = bind(A, "GetSidSubAuthority", C.POINTER(W.DWORD), C.c_void_p, W.DWORD)
-msgbox = bind(U, "MessageBoxW", C.c_int, W.HWND, W.LPCWSTR, W.LPCWSTR, W.UINT)
 assoc = bind(S, "AssocQueryStringW", C.c_long, W.DWORD, C.c_int, W.LPCWSTR,
              W.LPCWSTR, W.LPWSTR, C.POINTER(W.DWORD))
 

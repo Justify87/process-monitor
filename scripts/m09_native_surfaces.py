@@ -73,7 +73,8 @@ def search_icon(hwnd, name, label):
     if p.returncode == 1 and count == 0:
         return None
     require(p.returncode == 0 and count == 1, "tray icon query failed or was ambiguous")
-    return hwnd
+    match = result["matches"][0]
+    return None if match.get("isOffscreen") else match
 
 
 def current_tray(label, still_running):
@@ -85,35 +86,32 @@ def current_tray(label, still_running):
         if not hwnd or not visible(hwnd):
             return None
         if search_icon(hwnd, name, label + "-direct"):
-            return hwnd, True
-        if search_icon(hwnd, "Show Hidden Icons", label + "-overflow-button"):
-            return hwnd, False
-        return None
+            return hwnd, None
+        toggle = search_icon(hwnd, "Show Hidden Icons", label + "-overflow-button")
+        return (hwnd, toggle) if toggle else None
 
-    taskbar, direct = until(ready_taskbar, "replacement taskbar controls unavailable")
-    if direct:
+    taskbar, toggle = until(ready_taskbar, "replacement taskbar controls unavailable")
+    if toggle is None:
         return taskbar
     shell_pid = window_identity(taskbar)["pid"]
 
     def overflow():
+        require(still_running(), "actual desktop owner exited")
         for item in windows(shell_pid):
             if "overflow" in item["class"].lower():
-                found = search_icon(item["hwnd"], name, label + "-overflow-search")
-                if found:
-                    return found
+                if search_icon(item["hwnd"], name, label + "-overflow-search"):
+                    return item["hwnd"]
         return None
 
-    # The shell may leave the overflow open after an owner exits. Close
-    # the actual open surface via its toggle before resolving a fresh one.
-    def open_overflow():
-        return any("overflow" in item["class"].lower() for item in windows(shell_pid))
-    if open_overflow():
-        cli(label+"-overflow-dismiss","ui","click","Show Hidden Icons",
-            "-w",str(taskbar),"--type","Button","--json")
-    until(lambda: not open_overflow(), "previous tray overflow did not dismiss")
-    cli(label + "-overflow-open", "ui", "click", "Show Hidden Icons",
-        "-w", str(taskbar), "--type", "Button", "--json")
-    return until(lambda: overflow() or search_icon(taskbar, name, label + "-taskbar-search"),
+    # An open overflow can survive the preceding owner. Its Win32 window
+    # visibility is not the toggle state. Reuse an actual visible icon, or
+    # open the closed surface once; never force an unrelated close/reopen.
+    if toggle["name"].endswith("Hide"):
+        return until(overflow, "actual product tray icon missing from open overflow")
+    cli(label + "-overflow-open", "ui", "click", toggle["selector"],
+        "-w", str(taskbar), "--json")
+    return until(lambda: overflow() or
+                 (taskbar if search_icon(taskbar, name, label + "-taskbar-search") else None),
                  "actual product tray icon not found")
 
 
