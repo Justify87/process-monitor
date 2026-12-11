@@ -225,7 +225,10 @@ pub fn run(config: PathBuf, lock: File, open_on_start: bool) -> Result<()> {
                 DONE => break,
                 crate::picker::REQUEST => {
                     if let Ok(request) = picker_rx.try_recv() {
-                        crate::picker::handle(owner.hwnd, request, *tx.borrow());
+                        // Drop the watch read guard before entering COM\'s modal pump;
+                        // shutdown must be able to publish while the dialog is open.
+                        let stopping = *tx.borrow();
+                        crate::picker::handle(owner.hwnd, request, stopping);
                     }
                     continue;
                 }

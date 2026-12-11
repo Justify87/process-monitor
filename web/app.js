@@ -170,7 +170,7 @@ function addEditor(p={id:crypto.randomUUID(),name:'',program:'',cwd:'',args:[],a
   cwd.addEventListener('input',()=>{suggestedCwd=null;});
   if(nativePicker){
     function browse(label, kind, input){
-      const button=el('button',label);button.type='button';
+      const button=el('button',label);button.type='button';button.dataset.picker='1';
       input.parentElement.append(button);
       button.onclick=async()=>{
         if(pickerPending)return;
@@ -254,7 +254,7 @@ $('show-settings').onclick=()=>settings();
 $('add-process').onclick=()=>settings(true);
 $('append-process').onclick=()=>{addEditor().focus();dirty=true;};
 $('settings-form').addEventListener('input',()=>{dirty=true;});
-$('settings-form').addEventListener('click',e=>{if(e.target.type==='button' && !['reload-settings'].includes(e.target.id))dirty=true;});
+$('settings-form').addEventListener('click',e=>{if(e.target.type==='button' && !e.target.dataset.picker && !['reload-settings'].includes(e.target.id))dirty=true;});
 $('reload-settings').onclick=async()=>{if(!confirm('Discard unsaved changes?'))return;try{await loadSettings();message('Settings reloaded.');}catch(e){message(e.message);}};
 $('settings-form').onsubmit=async e=>{
   e.preventDefault();
