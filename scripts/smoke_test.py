@@ -247,6 +247,7 @@ def desktop_startup_smoke(exe):
         check(kind == winreg.REG_SZ and command == f'"{exe}" --login', "wrong silent Run command")
         api(base, token, "/api/quit", "POST")
         check(proc.wait(timeout=15) == 0, "desktop shutdown failed")
+        check((root / "monitor.lock").read_bytes() == b"", "orderly shutdown left a published endpoint")
         # Invoke exact stored registry command, not a reconstruction of arguments.
         proc = subprocess.Popen(command, env=env)
         base, token = wait(endpoint)
@@ -255,6 +256,7 @@ def desktop_startup_smoke(exe):
         check(update(False, False)["state"] == "disabled", "disable is not idempotent")
         api(base, token, "/api/quit", "POST")
         check(proc.wait(timeout=15) == 0, "stored command shutdown failed")
+        check((root / "monitor.lock").read_bytes() == b"", "stored command shutdown left endpoint published")
         print("Native HKCU Run registration, exact stored command launch and removal passed (not actual logon)")
     finally:
         if proc and proc.poll() is None:

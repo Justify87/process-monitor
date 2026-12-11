@@ -62,7 +62,7 @@ fn run(interactive: bool) -> anyhow::Result<()> {
             }
         }
         None | Some("run" | "--login" | "--login-dashboard") => {
-            let mut lock = match config::acquire(&config) {
+            let lock = match config::acquire(&config) {
                 Ok(lock) => lock,
                 Err(e) if interactive && is_locked(&e) => {
                     if !open_on_start || desktop::browser_suppressed() { return Ok(()); }
@@ -82,10 +82,10 @@ fn run(interactive: bool) -> anyhow::Result<()> {
                 let _ = tokio::signal::ctrl_c().await;
                 stop_on_signal.send_replace(true);
             }, |url| {
-                config::record_url(&mut lock, url)?;
+                config::record_url(&lock, url)?;
                 println!("Process Monitor is ready.");
                 Ok(())
-            }, || Ok(()), web::Mode::Foreground))
+            }, || { lock.set_len(0)?; Ok(()) }, web::Mode::Foreground))
         }
         _ => anyhow::bail!("unknown command"),
     }

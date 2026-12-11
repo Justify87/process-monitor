@@ -165,7 +165,7 @@ fn open(url: &str, panel: Option<&str>) {
     }
 }
 
-pub fn run(config: PathBuf, mut lock: File, open_on_start: bool) -> Result<()> {
+pub fn run(config: PathBuf, lock: File, open_on_start: bool) -> Result<()> {
     let _apartment = Apartment::new()?;
     let owner = Owner::create()?;
     let (tx, mut rx) = watch::channel(false);
@@ -180,11 +180,11 @@ pub fn run(config: PathBuf, mut lock: File, open_on_start: bool) -> Result<()> {
             runtime.block_on(crate::web::run(&config, worker_stop, async move {
                 if !*rx.borrow() { let _ = rx.changed().await; }
             }, |url| {
-                crate::config::record_url(&mut lock, url)?;
+                crate::config::record_url(&lock, url)?;
                 ready_tx.send(url.to_owned()).context("desktop owner exited")?;
                 ensure!(unsafe { PostMessageW(window as HWND, READY, 0, 0) } != 0, "notify desktop readiness");
                 Ok(())
-            }, || Ok(()), crate::web::Mode::Desktop))
+            }, || { lock.set_len(0)?; Ok(()) }, crate::web::Mode::Desktop))
         })();
         unsafe { PostMessageW(window as HWND, DONE, 0, 0); }
         result

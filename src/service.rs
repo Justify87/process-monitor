@@ -54,17 +54,18 @@ fn run_service() -> Result<()> {
         .map_err(anyhow::Error::from).inspect_err(write_error)?;
     let result = (|| -> Result<()> {
         let path = PathBuf::from(std::env::args_os().nth(2).context("missing config path")?);
-        let mut lock = crate::config::acquire(&path)?;
+        let lock = crate::config::acquire(&path)?;
         crate::desktop::diagnostics(&path)?;
         let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
         let result = runtime.block_on(crate::web::run(&path, stop, async move {
             if !*rx.borrow() { let _ = rx.changed().await; }
         }, |url| {
-            crate::config::record_url(&mut lock, url)?;
+            crate::config::record_url(&lock, url)?;
             handle.set_service_status(status(ServiceState::Running, 0))?;
             Ok(())
         }, || {
             handle.set_service_status(status(ServiceState::StopPending, 0))?;
+            lock.set_len(0)?;
             Ok(())
         }, crate::web::Mode::Service));
         drop(runtime);

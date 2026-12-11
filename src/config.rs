@@ -200,7 +200,7 @@ pub fn existing_url(path: &Path) -> Result<String> {
     }
 }
 
-pub fn record_url(lock: &mut std::fs::File, url: &str) -> Result<()> {
+pub fn record_url(mut lock: &std::fs::File, url: &str) -> Result<()> {
     use std::io::{Write, Seek, SeekFrom};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let created = process_creation(unsafe { GetCurrentProcess() })?;
