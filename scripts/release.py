@@ -116,7 +116,7 @@ def identity(value, sha, run_id, preview):
     version(value)
     require(re.fullmatch(r"[a-f0-9]{40}", sha), "Invalid source commit")
     require(re.fullmatch(r"[0-9]+", run_id), "Invalid workflow run ID")
-    require(value != "0.1.0" or preview, "v0.1.0 is a preview until target-PC acceptance")
+    require(value not in ("0.1.0", "0.2.0") or preview, "v0.1.0 and v0.2.0 are previews until target-PC acceptance")
     return {"version": value, "sha": sha, "run": run_id, "prerelease": preview}
 
 
@@ -202,7 +202,7 @@ def preflight(api, expected, root):
 
 
 def assets_for(dist, expected):
-    name = "process-monitor-" + expected["version"] + "-windows-x64.zip"
+    name = "process-monitor-" + expected["version"] + "-windows-x64.exe"
     paths = {name: dist / name, "SHA256SUMS.txt": dist / "SHA256SUMS.txt"}
     records = {}
     for filename, path in paths.items():
@@ -211,7 +211,7 @@ def assets_for(dist, expected):
         records[filename] = {"size": len(data), "digest": "sha256:" + hashlib.sha256(data).hexdigest()}
     require(paths["SHA256SUMS.txt"].read_bytes() ==
             (records[name]["digest"][7:] + "  " + name + "\n").encode("ascii"),
-            "Checksum file does not describe exactly the versioned ZIP")
+            "Checksum file does not describe exactly the versioned EXE")
     build_info = json.loads((dist / "build-info.json").read_text(encoding="utf-8-sig"))
     require(build_info["sha"] == expected["sha"] and build_info["arch"] == "X64"
             and build_info["os"] == "Windows" and isinstance(build_info["rustc"], str)

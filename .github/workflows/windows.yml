@@ -19,18 +19,21 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Release regression tests (no GitHub writes)
         run: python3 -m unittest discover -s scripts/tests -v
   windows:
     runs-on: windows-2025
-    timeout-minutes: 15
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: cmd
     outputs:
       version: ${{ steps.package.outputs.version }}
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Rust toolchain
@@ -40,20 +43,64 @@ jobs:
       - name: Release build
         run: cargo +stable build --release --locked
       - name: HTTP and crash cleanup smoke
-        shell: pwsh
-        run: ./scripts/Smoke-Test.ps1 -Executable ./target/release/process-monitor.exe
+        shell: cmd
+        run: python scripts/smoke_test.py target/release/process-monitor.exe
       - name: Native Windows service smoke
-        shell: pwsh
-        run: ./scripts/Smoke-Test.ps1 -Executable ./target/release/process-monitor.exe -ServiceMode
+        shell: cmd
+        run: python scripts/smoke_test.py target/release/process-monitor.exe --service
+      - name: Install browser test tooling (CI only)
+        run: |
+          python -m pip install playwright==1.65.3
+          python -m playwright install chromium --only-shell
+      - name: No-argument startup and real browser UI
+        run: python scripts/browser_smoke.py target/release/process-monitor.exe
+      - name: Browser evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-ui-evidence
+          path: |
+            desktop-smoke.png
+            desktop-settings.png
+          if-no-files-found: warn
       - name: Package and verify release assets
         id: package
-        shell: pwsh
+        shell: cmd
         env:
           EXPECTED_VERSION: ${{ inputs.expected_version }}
-        run: ./scripts/Package-Release.ps1 -ExpectedVersion $env:EXPECTED_VERSION
+        run: python scripts/package_release.py
       - name: Upload verified package
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: process-monitor-windows-x64
           path: dist/
           if-no-files-found: error
+
+  # Temporary PR-only real release artifact transfer probe; remove before merge.
+  artifact-transfer-probe:
+    needs: windows
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: process-monitor-windows-x64
+          path: dist
+      - name: Verify downloaded release artifact (read-only)
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          root = Path("dist")
+          files = sorted(p.name for p in root.iterdir())
+          assert len(files) == 3, files
+          manifest = (root / "SHA256SUMS.txt").read_text(encoding="ascii").strip().split()
+          assert len(manifest) == 2, manifest
+          digest, filename = manifest
+          assert files == sorted(["SHA256SUMS.txt", "build-info.json", filename]), files
+          assert filename == "process-monitor-0.2.0-windows-x64.exe", filename
+          assert hashlib.sha256((root / filename).read_bytes()).hexdigest() == digest
+          info = json.loads((root / "build-info.json").read_text(encoding="utf-8"))
+          assert info["sha"] == os.environ["GITHUB_SHA"], info
+          print("Cross-job release artifact download, checksum and source identity verified")
+          PY
