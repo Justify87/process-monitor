@@ -1,0 +1,23 @@
+# Product contract
+
+Process Monitor is a small native Windows 10/11 x64 supervisor: one portable Rust EXE with an embedded loopback browser dashboard, interactive per-user notification-area mode and optional native SCM service mode. This describes the intended product, not a claim that every feature is already implemented. See the [README](../README.md) for delivered behavior.
+
+## User experience and lifecycle
+- Double-click startup with no separate installer, runtime scripts or prerequisites beyond Windows and a supported installed browser; no persistent console. First launch creates safe current-user configuration; a second launch opens the existing monitor, not another supervisor. The tray remains accessible when the browser closes; recover after Explorer restarts and handle logoff/shutdown. No hidden unusable instance.
+- Intuitive complete UI for applications, general settings, service management, diagnostics and About/licenses; accessible keyboard/focus, readable responsive light/dark presentation, meaningful loading/error/disconnected states. Native file/folder selection for interactive use, manual path fallback and truthful cancellation. Protect unsaved edits, validated saves, conflicts and failures without losing data.
+- Own Windows logon autostart is opt-in and silent by default, distinct from managed-app autostart and SCM automatic start; reflect actual registration, support disable and recovery. No elevation for ordinary desktop use. Explicit exit is truthful about shutdown and protects dirty settings.
+
+## Process ownership and data
+- Start, stop and restart configured EXE and BAT/CMD entries; display stopped/running/stopping/failed/restart-wait, root PID, active tree count and last root exit (not app health). Windows Job Objects own the complete tree from creation, without breakaway/orphan descendants or overlapping generations. No unmanaged process adoption. Bounded automatic recovery; explicit stop cancels queued restarts; observation alone never launches. Shutdown blocks new operations, cancels retries, terminates owned trees and reports actual completion or failure. Stop/restart is forceful, not app-specific graceful shutdown.
+- Validated local TOML configuration with safe automatic initialization, exclusive ownership, atomic persistence and recovery with explicit backup/reset of invalid data; preserve valid data, existing process identities and unchanged running entries. Reject active/queued edits requiring stop, no implicit start or interruption. Preserve manual path/argument intent. Desktop automatic port by default, persisted nonzero preference and safe conflict recovery with visible active endpoint; service mode uses fixed nonzero port, never silent fallback. Real readiness before announcing usable access.
+
+## Service and security
+- Native SCM install/start/stop/shutdown/start-type/remove, guided setup with explicit elevation, least privilege and dedicated non-admin account option. Separate protected service storage and explicit account context, app-owned minimum ACLs; no arbitrary permission changes or duplicate workload ownership. Uninstall retains data by default. No interactive service GUI or tray in Session 0.
+- Loopback-only authenticated API, Host/Origin checks and safe browser content; no remote or arbitrary command execution, generic elevated web endpoint or secret disclosure. Use trusted configured local paths; protect credentials/config/logs and keep real user paths/secrets out of public repository and evidence. Native privileged operations require explicit local user consent; no passwords in browser, CLI arguments or logs. Same-user malware is outside the threat model.
+
+## Diagnostics and distribution
+- Persistent useful structured diagnostics, accessible monitor/application logs and actionable startup/recovery errors. Bounded monitor log retention during uptime; explicit child-log retention policy; visible safe degradation if diagnostics fail. Redact secrets and preserve usable operation and config integrity.
+- Single tested EXE with embedded UI, recognizable icon, MIT and required third-party notices accessible in UI/CLI; optional separate SHA-256 metadata, no extra runtime files. Keep resource footprint modest. Release procedure and external product acceptance are defined in [RELEASING.md](../docs/RELEASING.md).
+
+## Non-goals
+Remote administration, database, external installer, runtime scripting/frontend build chain, unnecessary runtime dependencies, generic privileged execution, third-party SCM adoption, health probes, in-app resource monitoring, online updates, app-specific graceful shutdown or interactive Session 0 UI.
