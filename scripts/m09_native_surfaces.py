@@ -354,12 +354,12 @@ def shell_case(exe):
         (EVIDENCE / "actual-shell-launch.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
         print("Shell launch observation (redacted):", json.dumps(summary, ensure_ascii=True), flush=True)
         # Close only a window created by this invocation with confirmed PID.
-        if owned_browser and before.get(owned_browser["hwnd"]) != owned_browser["pid"]:
+        if owned_browser and not summary.get("product_tray_exit_verified") and visible(owned_browser["hwnd"]) and before.get(owned_browser["hwnd"]) != owned_browser["pid"]:
             if window_identity(owned_browser["hwnd"]) == {
                     k: owned_browser[k] for k in ("hwnd", "pid", "session")}:
                 post(owned_browser["hwnd"], 0x0010, 0, 0)
         if wait(request.hProcess, 0) == 258:
-            require(terminate(request.hProcess, 0), "fixture process termination failed")
+            require(terminate(request.hProcess, 0), "shell-started product termination failed")
             require(wait(request.hProcess, 10000) == 0, "shell-started EXE did not exit")
         close_handle(request.hProcess)
         if root.exists():
