@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -284,8 +285,10 @@ def shell_case(exe):
     root = Path(os.environ["LOCALAPPDATA"]) / "ProcessMonitor"
     require(not root.exists(), "refusing to alter a pre-existing default monitor directory")
     require(os.environ.get("PM_NO_BROWSER") != "1", "headless opt-out unexpectedly set")
-    expected_browser = browser_executable().name.lower()
-    before = {w["hwnd"] for w in windows()}
+    browser = browser_executable("http")
+    require(browser and browser.is_file(), "missing HTTP browser executable")
+    expected_browser = browser.name.lower()
+    before = {w["hwnd"]: w["pid"] for w in windows()}
     shell = C.WinDLL("shell32", use_last_error=True)
     execute = bind(shell, "ShellExecuteExW", W.BOOL, C.POINTER(ShellExecuteInfo))
     wait = bind(K, "WaitForSingleObject", W.DWORD, W.HANDLE, W.DWORD)
@@ -298,16 +301,46 @@ def shell_case(exe):
     request.nShow = 1
     require(execute(C.byref(request)) and request.hProcess, "actual shell EXE launch failed")
     owned_browser = None
+    observed = {}
+    summary = {"browser": expected_browser, "endpoint_ready": False,
+               "navigation_verified": False}
+    # Titles/selector diagnostics are useful, but never store raw URL, token or
+    # whole browser UI tree. The fragment may be visible during first navigation.
+    def redact(value):
+        return re.sub(r"(?i)[0-9a-f]{64}", "[redacted]", str(value))[:200]
+
+    def chrome_elements(items):
+        for item in items:
+            if item.get("type") == "Document":
+                continue
+            yield item
+            yield from chrome_elements(item.get("children", []))
+
+    def native_query(hwnd, *args):
+        try:
+            result = subprocess.run([shutil.which("winapp"), "ui", *args,
+                                     "-w", str(hwnd), "--json"], capture_output=True,
+                                    encoding="utf-8", errors="replace", timeout=10)
+            try:
+                payload = json.loads(result.stdout)
+            except ValueError:
+                return None, {"exit": result.returncode, "json": False}
+            return (payload if result.returncode == 0 else None,
+                    {"exit": result.returncode,
+                     "error": redact(payload.get("errorCode", payload.get("code", "")))})
+        except subprocess.TimeoutExpired:
+            return None, {"timeout": True}
+
     try:
         pid = pid_of(request.hProcess)
         require(pid and session_id(pid) == session_id(os.getpid()), "unexpected launched EXE session")
+        summary["product_pid"] = pid
         def ready():
             require(wait(request.hProcess, 0) == 258, "actual shell-started EXE exited")
             lock = root / "monitor.lock"
             if not lock.is_file():
                 return None
             try:
-                # Read only; never log the secret URL fragment.
                 url = urllib.parse.urlsplit(lock.read_text(encoding="utf-8"))
                 if url.hostname != "127.0.0.1" or not url.port or not url.fragment:
                     return None
@@ -316,39 +349,76 @@ def shell_case(exe):
             except (OSError, ValueError):
                 return None
         port = until(ready, "actual product endpoint not ready", 30)
+        summary.update(endpoint_ready=True, endpoint_port=port)
         def observe():
             for window in windows():
-                if window["hwnd"] in before or "Process Monitor" not in window["title"]:
+                if window["pid"] == pid:
+                    if window["class"] == "#32770":
+                        summary["product_modal"] = True
                     continue
                 if image_name(window["pid"]) != expected_browser:
                     continue
-                # Native browser chrome only, never inspect browser DOM or persist
-                # the raw address: it can contain a per-run credential.
-                command = [shutil.which("winapp"), "ui", "get-value",
-                           "Address and search bar", "-w", str(window["hwnd"]),
-                           "--type", "Edit", "--json"]
-                try:
-                    output = subprocess.run(command, capture_output=True, encoding="utf-8",
-                                            errors="replace", timeout=10)
-                    if output.returncode:
-                        continue
-                    value = json.loads(output.stdout).get("text", "")
-                    address = urllib.parse.urlsplit(value if "://" in value else "http://" + value)
-                    if address.hostname == "127.0.0.1" and address.port == port and not address.fragment:
-                        return window
-                except (ValueError, subprocess.TimeoutExpired):
+                hwnd = window["hwnd"]
+                if window["session"] != session_id(os.getpid()):
                     continue
+                record = {"hwnd": hwnd, "pid": window["pid"], "class": window["class"],
+                          "title": redact(window["title"]), "new_window": before.get(hwnd) != window["pid"]}
+                observed[str(hwnd)] = record
+                # Accept reused browser windows too: the new unique loopback
+                # origin and actual product title, not a new HWND, prove navigation.
+                payload, status = native_query(hwnd, "inspect", "--depth", "7")
+                record["inspect"] = status
+                if not payload:
+                    continue
+                elements = list(chrome_elements([e for w in payload.get("windows", [])
+                                                 for e in w.get("elements", [])]))
+                # Record only native chrome labels for diagnosis, never UIA Values.
+                record["chrome"] = [{"type": e.get("type"), "name": redact(e.get("name", "")),
+                                     "id": redact(e.get("automationId", ""))}
+                                    for e in elements if e.get("type") in ("Edit", "Button", "Window")
+                                    and not e.get("isOffscreen")][:40]
+                edits = [e for e in elements if e.get("type") == "Edit" and
+                         not e.get("isOffscreen") and
+                         (e.get("automationId", "").lower() == "addresseditbox" or
+                          "address" in e.get("name", "").lower())]
+                record["address_candidates"] = len(edits)
+                for edit in edits:
+                    if not edit.get("selector"):
+                        continue
+                    value, status = native_query(hwnd, "get-value", edit["selector"])
+                    record["address_query"] = status
+                    if not value:
+                        continue
+                    raw = value.get("text", "").strip()
+                    try:
+                        address = urllib.parse.urlsplit(raw if "://" in raw else "http://" + raw)
+                        matched = (address.scheme == "http" and address.hostname == "127.0.0.1"
+                                   and address.port == port and address.path in ("", "/"))
+                    except ValueError:
+                        matched = False
+                        address = None
+                    record["target_origin"] = matched
+                    record["fragment_absent"] = bool(address is not None and not address.fragment)
+                    if matched and not address.fragment and "Process Monitor" in window["title"]:
+                        return window
             return None
         owned_browser = until(observe, "default browser did not show actual product endpoint", 45)
-        summary = {"product_pid": pid, "browser_pid": owned_browser["pid"],
-                   "browser_hwnd": owned_browser["hwnd"], "browser": expected_browser,
-                   "endpoint_port": port, "fragment_absent": True}
-        (EVIDENCE / "actual-shell-launch.json").write_text(json.dumps(summary, indent=2))
+        summary.update(navigation_verified=True, browser_pid=owned_browser["pid"],
+                       browser_hwnd=owned_browser["hwnd"], fragment_absent=True)
         print("Actual default-browser navigation matched shell-started EXE endpoint", flush=True)
     finally:
-        if owned_browser and window_identity(owned_browser["hwnd"]) == {
-                k: owned_browser[k] for k in ("hwnd", "pid", "session")}:
-            post(owned_browser["hwnd"], 0x0010, 0, 0)  # targeted WM_CLOSE cleanup
+        log = root / "monitor.log"
+        if log.is_file():
+            summary["product_reported_shell_failure"] = "automatic browser launch failed" in log.read_text(
+                encoding="utf-8", errors="replace")
+        summary["observed_browser_windows"] = list(observed.values())
+        (EVIDENCE / "actual-shell-launch.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        print("Shell launch observation (redacted):", json.dumps(summary, ensure_ascii=True), flush=True)
+        # Close only a window created by this invocation with confirmed PID.
+        if owned_browser and before.get(owned_browser["hwnd"]) != owned_browser["pid"]:
+            if window_identity(owned_browser["hwnd"]) == {
+                    k: owned_browser[k] for k in ("hwnd", "pid", "session")}:
+                post(owned_browser["hwnd"], 0x0010, 0, 0)
         if wait(request.hProcess, 0) == 258:
             require(terminate(request.hProcess, 0), "fixture process termination failed")
             require(wait(request.hProcess, 10000) == 0, "shell-started EXE did not exit")

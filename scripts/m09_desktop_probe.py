@@ -103,10 +103,10 @@ def integrity():
         close_handle(token)
 
 
-def browser_executable():
+def browser_executable(scheme="http"):
     size = W.DWORD(32768)
     buf = C.create_unicode_buffer(size.value)
-    hr = assoc(0x1000, 2, "https", None, buf, C.byref(size))
+    hr = assoc(0x1000, 2, scheme, None, buf, C.byref(size))
     return Path(buf.value) if hr == 0 and buf.value else None
 
 
@@ -118,7 +118,8 @@ def preflight():
     finally:
         if handle:
             close_desktop(handle)
-    browser = browser_executable()
+    browser = browser_executable("http")
+    https_browser = browser_executable("https")
     result = {
         "os": platform.platform(),
         "machine": platform.machine(),
@@ -133,8 +134,10 @@ def preflight():
         "input_desktop_error": input_error,
         "shell": window_identity(get_shell()),
         "taskbar": window_identity(find_window("Shell_TrayWnd", None)),
-        "https_browser": browser.name if browser else None,
-        "https_browser_exists": bool(browser and browser.is_file()),
+        "http_browser": browser.name if browser else None,
+        "http_browser_exists": bool(browser and browser.is_file()),
+        "https_browser": https_browser.name if https_browser else None,
+        "https_browser_exists": bool(https_browser and https_browser.is_file()),
     }
     (EVIDENCE / "preflight.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     print(json.dumps(result, indent=2), flush=True)
@@ -145,7 +148,7 @@ def preflight():
     for surface in ("shell", "taskbar"):
         require(result[surface] and result[surface]["session"] == result["session"],
                 f"{surface} is absent or not in runner session")
-    require(result["https_browser_exists"], "HTTPS association has no existing executable")
+    require(result["http_browser_exists"], "HTTP association has no existing executable")
     return result
 
 
