@@ -193,6 +193,13 @@ fn tail_log(path: &Path) -> Response {
     }
 }
 
+#[derive(Serialize)]
+struct DiagnosticStatus { lost_writes: u64 }
+
+async fn diagnostic_status() -> Json<DiagnosticStatus> {
+    Json(DiagnosticStatus { lost_writes: crate::diagnostics::lost_writes() })
+}
+
 async fn diagnostic_log(State(app): State<Shared>) -> Response {
     tail_log(&app.config_path.with_file_name("monitor.log"))
 }
@@ -309,6 +316,7 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         .route("/api/processes", get(list))
         .route("/api/settings", get(get_settings).put(save_settings))
         .route("/api/diagnostics", get(diagnostic_log))
+        .route("/api/diagnostics/status", get(diagnostic_status))
         .route("/api/processes/{id}/log", get(process_log))
         .route("/api/picker/{kind}", post(choose_path))
         .route("/api/startup", get(get_startup).put(set_startup))

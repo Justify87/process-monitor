@@ -42,6 +42,8 @@ jobs:
         run: cargo +stable test --locked
       - name: Release build
         run: cargo +stable build --release --locked
+      - name: Record tested binary identity
+        run: python scripts/package_release.py --record-tested-binary
       - name: HTTP and crash cleanup smoke
         shell: cmd
         run: python scripts/smoke_test.py target/release/process-monitor.exe

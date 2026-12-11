@@ -105,8 +105,11 @@ async function refresh(){
   const epoch=generation;refreshing=true;
   try{
     const rows=await request('/api/processes');
+    const logStatus=await request('/api/diagnostics/status');
     if(epoch!==generation||busy||closing)return;
     render(rows);connected();
+    $('log-warning').hidden=logStatus.lost_writes===0;
+    $('log-warning').textContent=logStatus.lost_writes?('Some monitor diagnostic writes failed ('+logStatus.lost_writes+'). Check disk access and free space. Process supervision can continue.'):'';
   }catch(e){if(epoch===generation&&!busy&&!closing){disconnected(e);notice(e.message,'error');}}
   finally{refreshing=false;schedule();}
 }
@@ -123,7 +126,7 @@ $('login-form').onsubmit=e=>{e.preventDefault();const value=$('token').value.tri
 $('logout').onclick=()=>{
   if(busy||!mayLeave())return;
   generation++;clearTimeout(timer);remember('');clearDraft();showPanel('process');
-  $('processes').replaceChildren();$('diagnostic-log').textContent='';
+  $('processes').replaceChildren();$('diagnostic-log').textContent='';$('log-warning').hidden=true;
   $('login').hidden=false;$('dashboard').hidden=true;$('logout').hidden=true;$('connection').textContent='Not connected';notice('');
 };
 function unquote(s){return s.length>=2&&s.startsWith('"')&&s.endsWith('"')?s.slice(1,-1):s;}

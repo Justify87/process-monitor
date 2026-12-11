@@ -18,6 +18,8 @@ mod tray;
 mod startup;
 #[cfg(windows)]
 mod picker;
+#[cfg(windows)]
+mod diagnostics;
 
 #[cfg(windows)]
 fn main() {
@@ -74,7 +76,7 @@ fn run(interactive: bool) -> anyhow::Result<()> {
                 Err(e) => return Err(e),
             };
             if interactive && !desktop::recover_config(&config)? { return Ok(()); }
-            desktop::diagnostics(&config)?;
+            diagnostics::initialize(&config)?;
             if interactive {
                 return tray::run(config, lock, open_on_start);
             }

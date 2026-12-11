@@ -55,7 +55,7 @@ fn run_service() -> Result<()> {
     let result = (|| -> Result<()> {
         let path = PathBuf::from(std::env::args_os().nth(2).context("missing config path")?);
         let lock = crate::config::acquire(&path)?;
-        crate::desktop::diagnostics(&path)?;
+        crate::diagnostics::initialize(&path)?;
         let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
         let result = runtime.block_on(crate::web::run(&path, stop, async move {
             if !*rx.borrow() { let _ = rx.changed().await; }

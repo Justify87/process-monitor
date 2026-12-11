@@ -107,32 +107,6 @@ pub fn show_error(error: &str) {
     unsafe { MessageBoxW(null_mut(), message.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR); }
 }
 
-pub fn diagnostics(path: &Path) -> Result<()> {
-    use std::{fs::{self, OpenOptions}, sync::Mutex};
-    let dir = path.parent().context("missing diagnostics directory")?;
-    fs::create_dir_all(dir)?;
-    let log = dir.join("monitor.log");
-    if fs::metadata(&log).is_ok_and(|m| m.len() > 2 * 1024 * 1024) {
-        fs::rename(&log, dir.join("monitor.previous.log")).context("rotate monitor log")?;
-    }
-    let file = OpenOptions::new().create(true).append(true).open(&log).context("open monitor.log")?;
-    let level = match std::env::var("PM_LOG").as_deref() {
-        Ok("debug") => tracing::Level::DEBUG,
-        Ok("trace") => tracing::Level::TRACE,
-        _ if crate::config::Config::load(path).is_ok_and(|config| config.debug) => tracing::Level::DEBUG,
-        _ => tracing::Level::INFO,
-    };
-    tracing_subscriber::fmt().with_ansi(false).with_target(false)
-        .with_max_level(level).with_writer(Mutex::new(file)).try_init()
-        .map_err(|e| anyhow::anyhow!("initialize diagnostics: {e}"))?;
-    std::panic::set_hook(Box::new(|info| {
-        // Record location, not arbitrary panic payloads (which may contain secrets).
-        tracing::error!(location = ?info.location(), "unexpected panic");
-    }));
-    tracing::info!(version = env!("CARGO_PKG_VERSION"), "monitor starting");
-    Ok(())
-}
-
 pub fn browser_suppressed() -> bool {
     std::env::var("PM_NO_BROWSER").as_deref() == Ok("1")
 }

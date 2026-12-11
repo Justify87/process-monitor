@@ -17,7 +17,7 @@ Own Windows login startup is optional and disabled by default. Enable it under S
 
 ## Diagnostics
 
-Open **Diagnostics** in the UI for recent monitor events, including startup, configuration saves, process launches, exits and failures. The `monitor.log` file is written by tracing/tracing-subscriber; a previous file is retained on startup rotation above 2 MiB. Enable Verbose diagnostics in Settings (applies after restart), or set PM_LOG=debug (or trace) before launching. Each application has a Logs button for recent stdout/stderr. A startup error is shown in a Windows dialog instead of silently closing. Per-application stdout/stderr is in `logs\process-ID.log`; logs are append-only and should be archived while the process is stopped.
+Open **Diagnostics** in the UI for recent monitor events, including startup, configuration saves, process launches, exits and failures. The `monitor.log` file is written by tracing/tracing-subscriber; size-based rotation during operation keeps a current and previous file of at most 2 MiB each. Unavailable monitor diagnostics are reported in the dashboard without stopping supervision. Enable Verbose diagnostics in Settings (applies after restart), or set PM_LOG=debug (or trace) before launching. Each application has a Logs button for recent stdout/stderr. A startup error is shown in a Windows dialog instead of silently closing. Per-application stdout/stderr is in `logs\process-ID.log`; logs are append-only and should be archived while the process is stopped.
 
 ## Optional native Windows service
 
