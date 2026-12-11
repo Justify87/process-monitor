@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 #[cfg(windows)]
 mod config;
 #[cfg(windows)]
@@ -10,14 +12,21 @@ mod manager;
 mod web;
 #[cfg(windows)]
 mod service;
+#[cfg(windows)]
+mod tray;
 
 #[cfg(windows)]
 fn main() {
     let desktop = std::env::args_os().len() == 1;
+    if !desktop && std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new("service")) {
+        // Preserve redirected streams (including CI). Attach only when the
+        // GUI-subsystem process has no stdout/stderr supplied by its caller.
+        desktop::attach_cli_console();
+    }
     if let Err(e) = run(desktop) {
         tracing::error!(error = %e, "monitor failed");
         eprintln!("{e:#}");
-        if desktop { desktop::show_error(&format!("Process Monitor could not start.\n\n{e:#}\n\nSee monitor.log in %LOCALAPPDATA%\\ProcessMonitor.")); }
+        if desktop { desktop::show_error(&format!("Process Monitor could not start or complete shutdown.\n\n{e:#}\n\nSee monitor.log in the ProcessMonitor folder under LocalAppData.")); }
         std::process::exit(1);
     }
 }
@@ -42,52 +51,44 @@ fn run(interactive: bool) -> anyhow::Result<()> {
         Some("service") => service::dispatch(),
         Some("install-service") => service::install(&config),
         Some("open") => {
-            // Only open a monitor which actually owns this configuration lock.
             match config::acquire(&config) {
                 Ok(_) => anyhow::bail!("Monitor is not running. Start it first."),
-                Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| matches!(e.raw_os_error(), Some(32 | 33))) => {
-                    desktop::open_browser(&config::existing_url(&config)?)
-                }
+                Err(e) if is_locked(&e) => desktop::open_browser(&config::existing_url(&config)?),
                 Err(e) => Err(e),
             }
         }
         None | Some("run") => {
             let mut lock = match config::acquire(&config) {
                 Ok(lock) => lock,
-                Err(e) if interactive && e.downcast_ref::<std::io::Error>().is_some_and(|e| matches!(e.raw_os_error(), Some(32 | 33))) => {
-                    return open_interactive(&config::existing_url(&config)?);
+                Err(e) if interactive && is_locked(&e) => {
+                    let url = config::existing_url(&config)?;
+                    return if desktop::browser_suppressed() { Ok(()) } else { desktop::open_browser(&url) };
                 }
                 Err(e) => return Err(e),
             };
             desktop::diagnostics(&config)?;
+            if interactive {
+                return tray::run(config, lock);
+            }
             let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-            runtime.block_on(web::run(&config, async {
+            let (stop, _) = tokio::sync::watch::channel(false);
+            let stop_on_signal = stop.clone();
+            runtime.block_on(web::run(&config, stop, async move {
                 let _ = tokio::signal::ctrl_c().await;
+                stop_on_signal.send_replace(true);
             }, |url| {
                 config::record_url(&mut lock, url)?;
                 println!("Process Monitor is ready.");
-                if interactive {
-                    match open_interactive(url) {
-                        Ok(()) => desktop::hide_private_console(),
-                        Err(e) => {
-                            tracing::warn!(error = %e, "automatic browser launch failed");
-                            desktop::show_error(&format!("The monitor is ready, but Windows could not open your browser.\n\nOpen this address manually after closing this dialog:\n{url}"));
-                        }
-                    }
-                }
                 Ok(())
-            }, || Ok(()), true))?;
-            Ok(())
+            }, || Ok(()), web::Mode::Foreground))
         }
         _ => anyhow::bail!("unknown command"),
     }
 }
 
 #[cfg(windows)]
-fn open_interactive(url: &str) -> anyhow::Result<()> {
-    // Documented opt-out for headless use; tests exercise the real no-args startup.
-    if std::env::var("PM_NO_BROWSER").as_deref() == Ok("1") { return Ok(()); }
-    desktop::open_browser(url)
+fn is_locked(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<std::io::Error>().is_some_and(|e| matches!(e.raw_os_error(), Some(32 | 33)))
 }
 
 #[cfg(not(windows))]

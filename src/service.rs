@@ -39,9 +39,10 @@ fn status(state: ServiceState, code: u32) -> ServiceStatus {
 
 fn run_service() -> Result<()> {
     let (tx, mut rx) = tokio::sync::watch::channel(false);
+    let stop = tx.clone();
     let handler = move |control| match control {
         ServiceControl::Stop | ServiceControl::Shutdown => {
-            let _ = tx.send(true);
+            tx.send_replace(true);
             ServiceControlHandlerResult::NoError
         }
         ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
@@ -56,7 +57,7 @@ fn run_service() -> Result<()> {
         let mut lock = crate::config::acquire(&path)?;
         crate::desktop::diagnostics(&path)?;
         let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-        let result = runtime.block_on(crate::web::run(&path, async move {
+        let result = runtime.block_on(crate::web::run(&path, stop, async move {
             if !*rx.borrow() { let _ = rx.changed().await; }
         }, |url| {
             crate::config::record_url(&mut lock, url)?;
@@ -65,7 +66,7 @@ fn run_service() -> Result<()> {
         }, || {
             handle.set_service_status(status(ServiceState::StopPending, 0))?;
             Ok(())
-        }, false));
+        }, crate::web::Mode::Service));
         drop(runtime);
         result
     })();

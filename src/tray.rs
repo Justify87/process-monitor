@@ -1,0 +1,238 @@
+//! Single interactive owner. The hidden top-level HWND receives Explorer's
+//! TaskbarCreated broadcast; native controls and STA COM stay on this thread.
+use anyhow::{Context, Result, ensure};
+use std::{cell::RefCell, ffi::OsStr, fs::File, mem::{size_of, zeroed},
+    os::windows::ffi::OsStrExt, path::PathBuf, ptr::{null, null_mut},
+    sync::{atomic::{AtomicU32, Ordering}, mpsc}, thread};
+use tokio::sync::watch;
+use windows_sys::Win32::{
+    Foundation::{HWND, LPARAM, LRESULT, WPARAM, POINT},
+    System::{Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED},
+        LibraryLoader::GetModuleHandleW},
+    UI::{Shell::{Shell_NotifyIconW, NOTIFYICONDATAW, NIM_ADD, NIM_DELETE, NIM_SETVERSION,
+        NIF_MESSAGE, NIF_ICON, NIF_TIP, NIF_SHOWTIP, NIN_SELECT, NOTIFYICON_VERSION_4},
+        WindowsAndMessaging::*},
+};
+
+const TRAY: u32 = WM_APP + 1;
+const READY: u32 = WM_APP + 2;
+const DONE: u32 = WM_APP + 3;
+const RECREATE: u32 = WM_APP + 4;
+const OPEN: u32 = WM_APP + 5;
+const MENU: u32 = WM_APP + 6;
+static TASKBAR: AtomicU32 = AtomicU32::new(0);
+thread_local! { static STOP: RefCell<Option<watch::Sender<bool>>> = const { RefCell::new(None) }; }
+
+fn wide(s: &str) -> Vec<u16> { OsStr::new(s).encode_wide().chain(Some(0)).collect() }
+
+fn stop() { STOP.with(|slot| { if let Some(tx) = slot.borrow().as_ref() { tx.send_replace(true); } }); }
+
+unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // No Rust state pointer is borrowed across nested native message loops.
+    // Modal UI can dispatch window messages reentrantly.
+    unsafe {
+        match message {
+            WM_QUERYENDSESSION => 1,
+            WM_ENDSESSION => { if wp != 0 { stop(); } 0 }
+            WM_CLOSE => { stop(); 0 }
+            WM_DESTROY => { PostQuitMessage(0); 0 }
+            TRAY => {
+                match (lp as u32) & 0xffff {
+                    NIN_SELECT | 1025 /* NIN_KEYSELECT */ => { PostMessageW(hwnd, OPEN, 0, 0); }
+                    WM_CONTEXTMENU => { PostMessageW(hwnd, MENU, wp, 0); }
+                    _ => {}
+                }
+                0
+            }
+            msg if msg == TASKBAR.load(Ordering::Relaxed) => { PostMessageW(hwnd, RECREATE, 0, 0); 0 }
+            _ => DefWindowProcW(hwnd, message, wp, lp),
+        }
+    }
+}
+
+struct Apartment;
+impl Apartment {
+    fn new() -> Result<Self> {
+        let hr = unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
+        ensure!(hr >= 0, "initialize native desktop COM ({hr:#x})");
+        Ok(Self)
+    }
+}
+impl Drop for Apartment { fn drop(&mut self) { unsafe { CoUninitialize(); } } }
+
+struct Owner { hwnd: HWND, icon: NOTIFYICONDATAW }
+impl Owner {
+    fn create() -> Result<Self> {
+        let class = wide("ProcessMonitor.DesktopOwner");
+        let title = wide("Process Monitor");
+        let taskbar = wide("TaskbarCreated");
+        unsafe {
+            let msg = RegisterWindowMessageW(taskbar.as_ptr());
+            ensure!(msg != 0, "register TaskbarCreated");
+            TASKBAR.store(msg, Ordering::Relaxed);
+            let instance = GetModuleHandleW(null());
+            ensure!(!instance.is_null(), "get desktop module");
+            let mut wc: WNDCLASSW = zeroed();
+            wc.hInstance = instance;
+            wc.lpfnWndProc = Some(window_proc);
+            wc.lpszClassName = class.as_ptr();
+            ensure!(RegisterClassW(&wc) != 0, "register native desktop window: {}", std::io::Error::last_os_error());
+            let hwnd = CreateWindowExW(0, class.as_ptr(), title.as_ptr(), 0, 0, 0, 0, 0,
+                null_mut(), null_mut(), instance, null());
+            ensure!(!hwnd.is_null(), "create native desktop window: {}", std::io::Error::last_os_error());
+            let mut icon: NOTIFYICONDATAW = zeroed();
+            icon.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+            icon.hWnd = hwnd;
+            icon.uID = 1;
+            icon.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+            icon.uCallbackMessage = TRAY;
+            icon.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
+            icon.szTip[..title.len()].copy_from_slice(&title);
+            let owner = Self { hwnd, icon };
+            owner.add_icon()?;
+            Ok(owner)
+        }
+    }
+    fn add_icon(&self) -> Result<()> {
+        let mut data = self.icon;
+        unsafe {
+            ensure!(Shell_NotifyIconW(NIM_ADD, &data) != 0, "Windows notification area unavailable");
+            data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+            if Shell_NotifyIconW(NIM_SETVERSION, &data) == 0 {
+                Shell_NotifyIconW(NIM_DELETE, &data);
+                anyhow::bail!("Windows notification icon version could not be set");
+            }
+        }
+        Ok(())
+    }
+    fn menu(&self, packed: WPARAM, ready: bool) -> Result<u32> {
+        unsafe {
+            let menu = CreatePopupMenu();
+            ensure!(!menu.is_null(), "create tray menu");
+            let mut result = Ok(0);
+            for (id, label) in [(1, "Open dashboard"), (2, "Settings"), (3, "Diagnostics"), (4, "Exit Process Monitor")] {
+                let label = wide(label);
+                let flags = MF_STRING | if id != 4 && !ready { MF_GRAYED } else { 0 };
+                if AppendMenuW(menu, flags, id, label.as_ptr()) == 0 {
+                    result = Err(anyhow::anyhow!("create tray menu entry"));
+                    break;
+                }
+            }
+            if result.is_ok() {
+                let mut point = POINT { x: (packed as u16 as i16) as i32, y: ((packed >> 16) as u16 as i16) as i32 };
+                if point.x == -1 && point.y == -1 { GetCursorPos(&mut point); }
+                SetForegroundWindow(self.hwnd);
+                result = Ok(TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                    point.x, point.y, 0, self.hwnd, null()) as u32);
+                PostMessageW(self.hwnd, WM_NULL, 0, 0);
+            }
+            DestroyMenu(menu);
+            result
+        }
+    }
+    fn confirm_exit(&self) -> bool {
+        let title = wide("Process Monitor");
+        let text = wide("Exit Process Monitor and stop all managed applications?\n\nUnsaved browser settings are not applied.");
+        unsafe { MessageBoxW(self.hwnd, text.as_ptr(), title.as_ptr(),
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES }
+    }
+}
+impl Drop for Owner {
+    fn drop(&mut self) {
+        unsafe { Shell_NotifyIconW(NIM_DELETE, &self.icon); DestroyWindow(self.hwnd); }
+    }
+}
+
+fn open(url: &str, panel: Option<&str>) {
+    let target = match panel {
+        Some(panel) => url.replacen("/#", &format!("/?view={panel}#"), 1),
+        None => url.to_owned(),
+    };
+    if let Err(e) = crate::desktop::open_browser(&target) {
+        tracing::warn!(error = %e, "automatic browser launch failed");
+        crate::desktop::show_error("Windows could not open the default browser. Process Monitor is still running. Check the browser association and use Open dashboard again from the tray.");
+    }
+}
+
+pub fn run(config: PathBuf, mut lock: File) -> Result<()> {
+    let _apartment = Apartment::new()?;
+    let owner = Owner::create()?;
+    let (tx, mut rx) = watch::channel(false);
+    STOP.with(|slot| *slot.borrow_mut() = Some(tx.clone()));
+    let (ready_tx, ready_rx) = mpsc::channel();
+    // HWND is an opaque handle; only this owner thread mutates its window.
+    let window = owner.hwnd as usize;
+    let worker_stop = tx.clone();
+    let worker = thread::Builder::new().name("monitor-runtime".into()).spawn(move || {
+        let result = (|| -> Result<()> {
+            let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+            runtime.block_on(crate::web::run(&config, worker_stop, async move {
+                if !*rx.borrow() { let _ = rx.changed().await; }
+            }, |url| {
+                crate::config::record_url(&mut lock, url)?;
+                ready_tx.send(url.to_owned()).context("desktop owner exited")?;
+                ensure!(unsafe { PostMessageW(window as HWND, READY, 0, 0) } != 0, "notify desktop readiness");
+                Ok(())
+            }, || Ok(()), crate::web::Mode::Desktop))
+        })();
+        unsafe { PostMessageW(window as HWND, DONE, 0, 0); }
+        result
+    })?;
+    let mut endpoint = None::<String>;
+    let mut result = Ok(());
+    let mut msg: MSG = unsafe { zeroed() };
+    loop {
+        let status = unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) };
+        if status <= 0 {
+            if status < 0 { result = Err(std::io::Error::last_os_error().into()); }
+            break;
+        }
+        if msg.hwnd == owner.hwnd {
+            match msg.message {
+                READY => {
+                    match ready_rx.try_recv() {
+                        Ok(url) => {
+                            if !*tx.borrow() && !crate::desktop::browser_suppressed() { open(&url, None); }
+                            endpoint = Some(url);
+                        }
+                        Err(e) => { result = Err(e.into()); break; }
+                    }
+                    continue;
+                }
+                DONE => break,
+                RECREATE => {
+                    if let Err(e) = owner.add_icon() {
+                        result = Err(e.context("restore notification icon after Explorer restart"));
+                        break;
+                    }
+                    continue;
+                }
+                OPEN => {
+                    if !*tx.borrow() { if let Some(url) = &endpoint { open(url, None); } }
+                    continue;
+                }
+                MENU => {
+                    if !*tx.borrow() {
+                        match owner.menu(msg.wParam, endpoint.is_some()) {
+                            Ok(4) if owner.confirm_exit() => { tx.send_replace(true); }
+                            Ok(id @ 1..=3) => if !*tx.borrow() {
+                                if let Some(url) = &endpoint {
+                                    open(url, match id { 2 => Some("settings"), 3 => Some("diagnostics"), _ => None });
+                                }
+                            },
+                            Err(e) => crate::desktop::show_error(&format!("Could not open tray menu: {e:#}")),
+                            _ => {}
+                        }
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        unsafe { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    }
+    tx.send_replace(true);
+    let worker_result = worker.join().map_err(|_| anyhow::anyhow!("monitor runtime panicked"))?;
+    STOP.with(|slot| *slot.borrow_mut() = None);
+    result.and(worker_result)
+}

@@ -4,18 +4,19 @@ from pathlib import Path
 import socket
 import subprocess
 import sys
-import tempfile
+import shutil
 import time
 import tomllib
 import urllib.request
 import urllib.parse
 from playwright.sync_api import sync_playwright, expect
-from smoke_test import wait
+from smoke_test import wait, desktop_root
 
 exe=Path(sys.argv[1]).resolve()
-with tempfile.TemporaryDirectory(prefix="pm-desktop-") as directory:
-    env={**os.environ,"LOCALAPPDATA":directory,"PM_NO_BROWSER":"1"}
-    root=Path(directory)/"ProcessMonitor"
+def main():
+    env={**os.environ,"PM_NO_BROWSER":"1"}
+    root=desktop_root()
+    assert not root.exists(), "refusing to alter pre-existing desktop configuration"
     blocker=socket.socket()
     blocker.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1)
     blocker.bind(("127.0.0.1",8787))
@@ -112,3 +113,7 @@ with tempfile.TemporaryDirectory(prefix="pm-desktop-") as directory:
         if proc.poll() is None: proc.kill(); proc.wait(timeout=10)
         if (root/"monitor.log").exists():
             print((root/"monitor.log").read_text(encoding="utf-8",errors="replace")[-2000:])
+
+        if root.exists(): shutil.rmtree(root)
+
+if __name__=="__main__": main()

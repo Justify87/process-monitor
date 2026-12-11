@@ -14,6 +14,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import uuid
 
 kernel = ctypes.WinDLL("kernel32", use_last_error=True)
 kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
@@ -50,6 +51,25 @@ def kill(pid):
     if not h: raise ctypes.WinError(ctypes.get_last_error())
     try: check(kernel.TerminateProcess(h, 1), "terminate failed")
     finally: kernel.CloseHandle(h)
+
+def desktop_root():
+    # Resolve the disposable runner account's actual Windows known folder.
+    shell = ctypes.WinDLL("shell32")
+    ole = ctypes.WinDLL("ole32")
+    guid = (ctypes.c_ubyte * 16).from_buffer_copy(
+        uuid.UUID("f1b32785-6fba-4fcf-9d55-7b8e7f157091").bytes_le)
+    ptr = ctypes.c_void_p()
+    shell.SHGetKnownFolderPath.argtypes = [ctypes.c_void_p, wintypes.DWORD, wintypes.HANDLE,
+                                           ctypes.POINTER(ctypes.c_void_p)]
+    shell.SHGetKnownFolderPath.restype = ctypes.c_long
+    ole.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+    ole.CoTaskMemFree.restype = None
+    hr = shell.SHGetKnownFolderPath(ctypes.byref(guid), 0, None, ctypes.byref(ptr))
+    check(hr == 0 and ptr.value, "actual LocalAppData known folder unavailable")
+    try:
+        return Path(ctypes.wstring_at(ptr.value)) / "ProcessMonitor"
+    finally:
+        ole.CoTaskMemFree(ptr)
 
 def port():
     with socket.socket() as s:

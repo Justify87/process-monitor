@@ -17,6 +17,7 @@ import urllib.parse
 import urllib.request
 
 from playwright.sync_api import sync_playwright, expect
+from smoke_test import desktop_root
 from m09_desktop_probe import (U, K, EVIDENCE, bind, require, window_identity,
                                find_window, visible, cli, browser_executable,
                                close_handle, session_id)
@@ -91,46 +92,66 @@ def cleanup(process):
     process.communicate(timeout=10)
 
 
-def tray_case(fixture):
+def product_tray_exit(process_pid, still_running, wait_exit):
     taskbar = find_window("Shell_TrayWnd", None)
     shell_pid = window_identity(taskbar)["pid"]
-    process = fixture_process(fixture, "tray")
-    try:
-        # New notification icons usually enter overflow. Use actual UIA discovery,
-        # not fixed coordinates or modifications to the user's shell settings.
-        name = "Process Monitor M09 tray probe"
-        target = search_icon(taskbar, name, "tray-direct")
-        if not target:
-            cli("tray-overflow-open", "ui", "click", "Show Hidden Icons",
-                "-w", str(taskbar), "--type", "Button", "--json")
-            def locate():
-                require(process.poll() is None, "tray fixture exited early")
-                candidates = [w for w in windows(shell_pid)
-                              if "overflow" in w["class"].lower()]
-                for item in candidates:
-                    found = search_icon(item["hwnd"], name, "tray-overflow-search")
+    name = "Process Monitor"
+    target = search_icon(taskbar, name, "product-tray-direct")
+    if not target:
+        cli("product-tray-overflow-open", "ui", "click", "Show Hidden Icons",
+            "-w", str(taskbar), "--type", "Button", "--json")
+        def locate():
+            require(still_running(), "actual desktop owner exited early")
+            for item in windows(shell_pid):
+                if "overflow" in item["class"].lower():
+                    found = search_icon(item["hwnd"], name, "product-tray-overflow-search")
                     if found:
                         return found
-                # Some shell providers expose the open flyout from taskbar itself.
-                return search_icon(taskbar, name, "tray-open-taskbar-search")
-            target = until(locate, "tray icon not found in actual overflow")
-        print("Tray icon resolved in shell HWND", target, flush=True)
-        capture("tray-surface", target)
-        cli("tray-context-menu", "ui", "click", name, "-w", str(target),
+            return search_icon(taskbar, name, "product-tray-open-taskbar-search")
+        target = until(locate, "actual product tray icon not found")
+    capture("product-tray-surface", target)
+    def open_menu(label):
+        cli(label + "-open", "ui", "click", name, "-w", str(target),
             "--type", "Button", "--right", "--json")
         def menu_window():
-            found = [w for w in windows(process.pid) if w["class"] == "#32768"]
-            require(len(found) <= 1, "multiple fixture menu windows")
+            found = [w for w in windows(process_pid) if w["class"] == "#32768"]
+            require(len(found) <= 1, "ambiguous product tray menu")
             return found[0]["hwnd"] if found else None
-        menu = until(menu_window, "native fixture context menu did not appear")
-        cli("tray-menu-inspect", "ui", "inspect", "-w", str(menu), "--json")
-        capture("tray-menu", menu)
-        cli("tray-menu-select", "ui", "invoke", "M09 Exit fixture",
-            "-w", str(menu), "--json")
-        require(process.wait(timeout=15) == 19, "tray menu action did not exit fixture")
-        print("Actual notification icon and context menu action verified", flush=True)
-    finally:
-        cleanup(process)
+        menu = until(menu_window, "actual product tray context menu missing")
+        raw = cli(label + "-inspect", "ui", "inspect", "-w", str(menu), "--json")
+        for item in ("Open dashboard", "Settings", "Diagnostics", "Exit Process Monitor"):
+            require(item in raw, "missing product tray action: " + item)
+        capture(label, menu)
+        cli(label + "-exit", "ui", "invoke", "Exit Process Monitor", "-w", str(menu), "--json")
+        def confirm():
+            hwnd = find_window("#32770", "Process Monitor")
+            if hwnd and visible(hwnd) and window_identity(hwnd)["pid"] == process_pid:
+                return hwnd
+            return None
+        return until(confirm, "actual exit confirmation not shown")
+    dialog = open_menu("product-tray-menu")
+    capture("product-tray-confirm", dialog)
+    cli("product-tray-cancel", "ui", "click", "No", "-w", str(dialog), "--type", "Button", "--json")
+    require(still_running(), "cancelled native exit stopped monitor")
+    # Overflow may have closed while the modal was active; reacquire on demand.
+    if not search_icon(taskbar, name, "product-tray-after-cancel"):
+        if not visible(target):
+            cli("product-tray-overflow-reopen", "ui", "click", "Show Hidden Icons",
+                "-w", str(taskbar), "--type", "Button", "--json")
+        def locate_again():
+            for item in windows(shell_pid):
+                if "overflow" in item["class"].lower():
+                    found = search_icon(item["hwnd"], name, "product-tray-after-cancel-overflow")
+                    if found:
+                        return found
+            return search_icon(taskbar, name, "product-tray-after-cancel-taskbar")
+        target = until(locate_again, "tray icon missing after cancelled exit")
+    else:
+        target = taskbar
+    dialog = open_menu("product-tray-menu-confirm")
+    cli("product-tray-accept", "ui", "click", "Yes", "-w", str(dialog), "--type", "Button", "--json")
+    require(wait_exit(), "actual product did not complete native exit")
+    print("Actual product tray menu, cancelled exit and confirmed exit verified", flush=True)
 
 
 def flatten(items):
@@ -282,7 +303,7 @@ def image_name(pid):
 
 def shell_case(exe):
     # Existing product already supplies shell launch. Do not substitute a fixture.
-    root = Path(os.environ["LOCALAPPDATA"]) / "ProcessMonitor"
+    root = desktop_root()
     require(not root.exists(), "refusing to alter a pre-existing default monitor directory")
     require(os.environ.get("PM_NO_BROWSER") != "1", "headless opt-out unexpectedly set")
     browser = browser_executable("http")
@@ -295,6 +316,7 @@ def shell_case(exe):
     wait = bind(K, "WaitForSingleObject", W.DWORD, W.HANDLE, W.DWORD)
     terminate = bind(K, "TerminateProcess", W.BOOL, W.HANDLE, W.UINT)
     pid_of = bind(K, "GetProcessId", W.DWORD, W.HANDLE)
+    exit_code = bind(K, "GetExitCodeProcess", W.BOOL, W.HANDLE, C.POINTER(W.DWORD))
     request = ShellExecuteInfo()
     request.cbSize = C.sizeof(request)
     request.fMask = 0x140  # SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC
@@ -407,6 +429,11 @@ def shell_case(exe):
         summary.update(navigation_verified=True, browser_pid=owned_browser["pid"],
                        browser_hwnd=owned_browser["hwnd"], fragment_absent=True)
         print("Actual default-browser navigation matched shell-started EXE endpoint", flush=True)
+        def wait_exit():
+            value = W.DWORD()
+            return wait(request.hProcess, 15000) == 0 and exit_code(request.hProcess, C.byref(value)) and value.value == 0
+        product_tray_exit(pid, lambda: wait(request.hProcess, 0) == 258, wait_exit)
+        summary["product_tray_exit_verified"] = True
     finally:
         log = root / "monitor.log"
         if log.is_file():
@@ -446,8 +473,7 @@ def main():
                        check=True, timeout=60)
         failures = []
         # Independent surfaces: gather each actual result, but any failure fails CI.
-        for name, run in (("tray", lambda: tray_case(fixture)),
-                          ("pickers", lambda: picker_case(fixture, root)),
+        for name, run in (("pickers", lambda: picker_case(fixture, root)),
                           ("actual shell", lambda: shell_case(exe))):
             try:
                 run()

@@ -5,9 +5,29 @@ use windows_sys::Win32::UI::{Shell::{ShellExecuteW, AssocQueryStringW, ASSOCF_IS
 fn wide(s: &OsStr) -> Vec<u16> { s.encode_wide().chain(Some(0)).collect() }
 
 pub fn default_config() -> Result<PathBuf> {
-    let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is not available")?);
-    ensure!(dir.is_absolute(), "invalid LocalAppData directory");
-    Ok(dir.join("ProcessMonitor").join("config.toml"))
+    use windows_sys::Win32::{System::Com::CoTaskMemFree, UI::Shell::{SHGetKnownFolderPath, FOLDERID_LocalAppData}};
+    let mut value = null_mut();
+    let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, null_mut(), &mut value) };
+    ensure!(hr == 0 && !value.is_null(), "Windows LocalAppData known folder is unavailable ({hr:#x})");
+    let dir = unsafe {
+        let mut len = 0;
+        while *value.add(len) != 0 { len += 1; }
+        let path = PathBuf::from(OsString::from_wide(std::slice::from_raw_parts(value, len)));
+        CoTaskMemFree(value.cast());
+        path
+    };
+    ensure!(dir.is_absolute(), "invalid LocalAppData known folder");
+    let path = dir.join("ProcessMonitor").join("config.toml");
+    // Never silently ignore an existing environment-derived configuration.
+    // Canonicalization handles Windows short/long path aliases.
+    if let Some(legacy) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+        let legacy = legacy.join("ProcessMonitor").join("config.toml");
+        if legacy.is_absolute() && legacy.is_file() {
+            ensure!(legacy == path || (path.exists() && legacy.canonicalize()? == path.canonicalize()?),
+                "Existing configuration differs from the Windows known folder. No data was moved. Resolve the legacy configuration location before starting.");
+        }
+    }
+    Ok(path)
 }
 
 // Respect the current user's HTTP protocol association, not a hardcoded
@@ -30,8 +50,12 @@ fn http_handler() -> Option<PathBuf> {
 fn edge_parameters(url: &str) -> Result<String> {
     // All callers use an internal loopback URL with a per-run hex fragment.
     // Reject unexpected data before constructing a Windows argument string.
-    let (port, fragment) = url.strip_prefix("http://127.0.0.1:")
-        .and_then(|s| s.split_once("/#")).context("invalid browser endpoint")?;
+    let (port, rest) = url.strip_prefix("http://127.0.0.1:")
+        .and_then(|s| s.split_once('/')).context("invalid browser endpoint")?;
+    let fragment = rest.strip_prefix('#')
+        .or_else(|| rest.strip_prefix("?view=settings#"))
+        .or_else(|| rest.strip_prefix("?view=diagnostics#"))
+        .context("invalid browser endpoint")?;
     ensure!(!port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
         && port.parse::<u16>().is_ok_and(|p| p != 0)
         && fragment.len() == 64 && fragment.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -109,14 +133,20 @@ pub fn diagnostics(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn hide_private_console() {
-    use windows_sys::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
-    let mut processes = [0u32; 2];
+pub fn browser_suppressed() -> bool {
+    std::env::var("PM_NO_BROWSER").as_deref() == Ok("1")
+}
+
+pub fn attach_cli_console() {
+    use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE,
+        System::Console::{AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE}};
     unsafe {
-        if GetConsoleProcessList(processes.as_mut_ptr(), 2) == 1 {
-            let window = GetConsoleWindow();
-            if !window.is_null() { ShowWindow(window, SW_HIDE); }
+        let has_stream = |kind| {
+            let h = GetStdHandle(kind);
+            !h.is_null() && h != INVALID_HANDLE_VALUE
+        };
+        if !has_stream(STD_OUTPUT_HANDLE) && !has_stream(STD_ERROR_HANDLE) {
+            AttachConsole(ATTACH_PARENT_PROCESS);
         }
     }
 }

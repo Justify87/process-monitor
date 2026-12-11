@@ -20,7 +20,8 @@ struct App {
     state: Mutex<Option<SettingsState>>,
     config_path: PathBuf,
     logs: PathBuf,
-    shutdown: Option<tokio::sync::watch::Sender<bool>>,
+    shutdown: tokio::sync::watch::Sender<bool>,
+    mode: Mode,
 }
 struct SettingsState {
     config: Config,
@@ -48,6 +49,10 @@ struct SettingsUpdate {
     process: Vec<ProcessConfig>,
 }
 type Shared = Arc<App>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode { Desktop, Foreground, Service }
+impl Mode { fn can_quit(self) -> bool { self != Self::Service } }
 
 fn same_token(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |diff, (x, y)| diff | (x ^ y)) == 0
@@ -95,6 +100,7 @@ async fn list(State(app): State<Shared>) -> Response {
 
 async fn action(State(app): State<Shared>, RoutePath((id, action)): RoutePath<(String, String)>) -> Response {
     let Ok(mut guard) = app.state.lock() else { return (StatusCode::INTERNAL_SERVER_ERROR, "manager unavailable").into_response(); };
+    if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
     let Some(state) = guard.as_mut() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
     let Some(e) = state.entries.iter_mut().find(|e| e.id() == id) else { return StatusCode::NOT_FOUND.into_response(); };
     if let Err(message) = e.action(&action) {
@@ -106,7 +112,7 @@ async fn action(State(app): State<Shared>, RoutePath((id, action)): RoutePath<(S
 fn settings_view(app: &App, state: &SettingsState) -> Settings {
     Settings { revision: state.revision, port: state.config.port, config_path: app.config_path.clone(),
         log_path: app.config_path.with_file_name("monitor.log"), active_port: app.active_port, debug: state.config.debug, process: state.config.process.clone(),
-        can_quit: app.shutdown.is_some() }
+        can_quit: app.mode.can_quit() }
 }
 
 async fn get_settings(State(app): State<Shared>) -> Response {
@@ -148,7 +154,8 @@ fn apply_settings(state: &mut SettingsState, update: SettingsUpdate, path: &Path
 async fn save_settings(State(app): State<Shared>, Json(update): Json<SettingsUpdate>) -> Response {
     let Ok(mut guard) = app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
     let Some(state) = guard.as_mut() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
-    if app.shutdown.is_none() && update.port == 0 {
+    if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
+    if !app.mode.can_quit() && update.port == 0 {
         return (StatusCode::BAD_REQUEST, "Windows service requires a fixed nonzero dashboard port.").into_response();
     }
     if update.port != 0 && update.port != state.config.port && update.port != app.active_port
@@ -194,13 +201,17 @@ async fn process_log(State(app): State<Shared>, RoutePath(id): RoutePath<String>
 }
 
 async fn quit(State(app): State<Shared>) -> Response {
-    if let Some(tx) = &app.shutdown {
-        let _ = tx.send(true);
-        Json(true).into_response()
+    if app.mode.can_quit() {
+        // Serialize the exit intent with API actions; no new work after it.
+        let Ok(_guard) = app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
+        app.shutdown.send_replace(true);
+        (StatusCode::ACCEPTED, Json(true)).into_response()
     } else { (StatusCode::CONFLICT, "Stop the Windows service through Services.").into_response() }
 }
 
-pub async fn run(config_path: &Path, shutdown: impl Future<Output = ()>, ready: impl FnOnce(&str) -> Result<()>, stopping: impl FnOnce() -> Result<()>, interactive: bool) -> Result<()> {
+pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shutdown: impl Future<Output = ()>, ready: impl FnOnce(&str) -> Result<()>, stopping: impl FnOnce() -> Result<()>, mode: Mode) -> Result<()> {
+    let interactive = mode.can_quit();
+    let mut quit_rx = stop.subscribe();
     let (config, first) = match std::fs::metadata(config_path) {
         Ok(_) => (Config::load(config_path)?, false),
         Err(e) if interactive && e.kind() == std::io::ErrorKind::NotFound => (Config::initial()?, true),
@@ -225,7 +236,6 @@ pub async fn run(config_path: &Path, shutdown: impl Future<Output = ()>, ready: 
         tracing::info!("created initial configuration");
     }
     let host = format!("127.0.0.1:{active_port}");
-    let (quit_tx, mut quit_rx) = tokio::sync::watch::channel(false);
     // The automatic browser credential expires with this monitor instance.
     let session_token = crate::config::random_token()?;
     let url = format!("http://{host}/#{session_token}");
@@ -239,7 +249,8 @@ pub async fn run(config_path: &Path, shutdown: impl Future<Output = ()>, ready: 
         state: Mutex::new(Some(SettingsState { config, revision: 0, entries })),
         config_path: config_path.to_owned(),
         logs,
-        shutdown: interactive.then_some(quit_tx.clone()),
+        shutdown: stop.clone(),
+        mode,
     });
     let router = Router::new()
         .route("/", get(index))
@@ -253,32 +264,42 @@ pub async fn run(config_path: &Path, shutdown: impl Future<Output = ()>, ready: 
         .route("/api/processes/{id}/{action}", post(action))
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app.clone());
+    // Serve on the existing runtime before publishing readiness or launching
+    // the browser. Confirm an actual authenticated HTTP exchange over TCP.
+    let mut server = tokio::spawn(async move { axum::serve(listener, router).await });
+    if let Err(error) = confirm_ready(&app).await.and_then(|_| {
+        anyhow::ensure!(!*stop.borrow(), "shutdown requested during startup");
+        ready(&url)
+    }) {
+        server.abort();
+        let _ = server.await;
+        return Err(error);
+    }
     tracing::info!(host = %app.host, "dashboard ready");
-    ready(&url)?;
     let mut interval = tokio::time::interval(Duration::from_millis(500));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let server = async { axum::serve(listener, router).await };
-    tokio::pin!(server);
     tokio::pin!(shutdown);
     let result = loop {
         tokio::select! {
             biased;
             _ = &mut shutdown => break Ok(()),
-            _ = quit_rx.changed() => break Ok(()),
-            result = &mut server => break result.context("HTTP server"),
+            _ = async { if !*quit_rx.borrow() { let _ = quit_rx.changed().await; } } => break Ok(()),
+            result = &mut server => break result.context("HTTP task").and_then(|r| r.context("HTTP server")),
             _ = interval.tick() => {
                 let mut guard = match app.state.lock() {
                     Ok(guard) => guard,
                     Err(_) => break Err(anyhow::anyhow!("manager lock poisoned")),
                 };
                 if let Some(state) = guard.as_mut() {
-                    for e in state.entries.iter_mut() { e.tick(); }
+                    if !*stop.borrow() { for e in state.entries.iter_mut() { e.tick(); } }
                 }
             }
         }
     };
-    // Close the action gate atomically, then move ownership out of the mutex.
-    // The accept loop is no longer polled; existing requests see 503.
+    // Close the action gate before removing state or terminating owned jobs.
+    stop.send_replace(true);
+    server.abort();
+    // Existing accepted connections may finish, but the action gate stays closed.
     let mut entries = app.state.lock().unwrap_or_else(|e| e.into_inner()).take().map(|s| s.entries).unwrap_or_default();
     tracing::info!("monitor stopping");
     let status_result = stopping();
@@ -286,6 +307,21 @@ pub async fn run(config_path: &Path, shutdown: impl Future<Output = ()>, ready: 
     // Kill-on-close remains the fallback if a job cannot be verified in time.
     drop(entries);
     result.and(status_result).and(cleanup)
+}
+
+async fn confirm_ready(app: &App) -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", app.active_port)).await?;
+        let request = format!("GET /api/settings HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            app.host, app.session_token);
+        stream.write_all(request.as_bytes()).await?;
+        let mut response = Vec::new();
+        (&mut stream).take(4096).read_to_end(&mut response).await?;
+        anyhow::ensure!(response.starts_with(b"HTTP/1.1 200 "), "dashboard readiness authentication failed");
+        Ok::<(), anyhow::Error>(())
+    }).await.context("dashboard readiness timed out")??;
+    Ok(())
 }
 
 async fn shutdown_entries(entries: &mut [Entry]) -> Result<()> {

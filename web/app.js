@@ -227,10 +227,11 @@ async function diagnostics(id=null){
 }
 $('show-diagnostics').onclick=()=>diagnostics();$('monitor-log').onclick=()=>diagnostics();$('refresh-log').onclick=()=>diagnostics(selectedLog);
 $('quit').onclick=async()=>{if(!confirm('Exit Process Monitor and stop all managed applications?'))return;
-  try{await request('/api/quit','POST');lock();message('Monitor stopped. Open the EXE to start it again.');}catch(e){message(e.message);}
+  try{await request('/api/quit','POST');lock();message('Shutdown requested. Process Monitor will stop its managed applications and exit.');}catch(e){message(e.message);}
 };
+const initialView=new URLSearchParams(location.search).get('view');
 const fragment=location.hash.slice(1);
 if(/^[0-9a-f]{64}$/i.test(fragment)){
   token=fragment;history.replaceState(null,'',location.pathname);try { sessionStorage.setItem('pm-token',token); } catch {}
 }else{try { token=sessionStorage.getItem('pm-token')||''; } catch {}}
-if(token){refresh();request('/api/settings').then(s=>{$('quit').hidden=!s.can_quit;}).catch(()=>{});}
+if(token){refresh();request('/api/settings').then(s=>{$('quit').hidden=!s.can_quit;if(initialView==='settings')return settings();if(initialView==='diagnostics')return diagnostics();}).catch(()=>{});}
