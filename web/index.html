@@ -16,6 +16,7 @@
 <nav aria-label="Main navigation">
   <button id="show-processes" aria-current="page">Applications</button>
   <button id="show-settings">Settings</button>
+  <button id="show-service">Windows Service</button>
   <button id="show-diagnostics">Diagnostics</button>
   <button id="quit" class="exit" hidden>Exit monitor</button>
 </nav>
@@ -52,6 +53,30 @@
     <div class="form-actions"><span id="general-draft" class="muted" role="status"></span><button type="button" id="reload-settings">Discard / reload</button><button type="submit" class="primary">Save settings</button></div>
   </form>
   <section class="surface"><h3>Data location</h3><p id="config-location" class="path"></p></section>
+</section>
+<section id="service-panel" hidden aria-labelledby="service-heading">
+  <div class="section-title"><div><h2 id="service-heading">Windows Service</h2><p class="muted">Optional background supervision without a signed-in desktop.</p></div><button id="refresh-service">Refresh status</button></div>
+  <section class="surface">
+    <h3 id="service-state" role="status">Reading Windows SCM…</h3>
+    <p id="service-detail" class="muted note"></p>
+    <p id="service-account" class="path note"></p><p id="service-start-type" class="note"></p>
+    <p id="service-image" class="path note"></p><p id="service-config" class="path note"></p>
+    <div id="service-controls" class="controls note" hidden>
+      <button data-service="start" class="primary">Start service</button><button data-service="stop">Stop service</button>
+      <button data-service="automatic">Automatic startup</button><button data-service="manual">Manual startup</button>
+      <button data-service="remove" class="danger">Remove service</button>
+    </div>
+  </section>
+  <section id="service-setup" class="surface" hidden>
+    <h3>Set up service</h3>
+    <p id="service-source" class="muted note"></p>
+    <p class="note">LocalService has limited local rights. A dedicated existing local non-admin account can use its own authorized resources. Windows requests elevation and native consent; passwords are entered only in the Windows credential dialog.</p>
+    <div class="controls note"><button data-service="install-local" class="primary">Install with LocalService</button><button data-service="install-dedicated">Use dedicated account</button></div>
+  </section>
+  <section class="surface"><h3>Workload handover and access</h3>
+    <p>Stop the former supervisor and disable duplicate application startup before configuring the same applications in the service. Setup does not copy desktop workloads or access tokens. Service data remains after removal.</p>
+    <p class="muted note">Only authorized operators can access the protected configuration and service credential. Use its configured local port and token to unlock a separate service dashboard; ordinary desktop clients do not receive that token. Session 0 does not display a tray, file chooser or browser. Verify application, GPU and network access under the selected account.</p>
+  </section>
 </section>
 <section id="diagnostics-panel" hidden aria-labelledby="log-title">
   <div class="section-title"><div><h2 id="log-title">Diagnostics</h2><p id="log-location" class="muted path"></p></div><div class="controls"><button id="monitor-log">Monitor log</button><button id="refresh-log">Refresh log</button><button id="copy-log">Copy log</button></div></div>

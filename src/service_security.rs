@@ -39,7 +39,7 @@ unsafe fn from_wide(ptr: *const u16) -> OsString {
         OsString::from_wide(std::slice::from_raw_parts(ptr, len))
     }
 }
-fn sid_string(sid: *mut c_void) -> Result<String> {
+pub fn sid_string(sid: *mut c_void) -> Result<String> {
     ensure!(!sid.is_null(), "missing filesystem security principal");
     let mut ptr = null_mut();
     ensure!(unsafe { ConvertSidToStringSidW(sid, &mut ptr) } != 0,

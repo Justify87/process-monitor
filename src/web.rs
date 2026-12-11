@@ -235,6 +235,31 @@ async fn choose_path(State(app): State<Shared>, RoutePath(kind): RoutePath<Strin
     }
 }
 
+async fn service_view() -> Json<crate::service::View> {
+    Json(crate::service::view())
+}
+
+#[derive(Serialize)]
+struct ServiceOutcome { completed: bool }
+
+async fn service_action(State(app): State<Shared>, RoutePath(action): RoutePath<String>) -> Response {
+    let Some(native) = &app.picker else { return StatusCode::NOT_FOUND.into_response(); };
+    if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
+    let Some(action) = crate::service::AdminAction::parse(&action) else { return StatusCode::NOT_FOUND.into_response(); };
+    let Ok(permit) = native.reserve_native() else { return (StatusCode::CONFLICT, "Another native interaction is already open.").into_response(); };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    if std::thread::Builder::new().name("native-service-consent".into()).spawn(move || {
+        let _permit = permit;
+        let result = crate::service::request_admin(action);
+        let _ = tx.send(result);
+    }).is_err() { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); }
+    match rx.await {
+        Ok(Ok(completed)) => Json(ServiceOutcome { completed }).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
 async fn get_startup(State(app): State<Shared>) -> Response {
     if app.mode != Mode::Desktop { return StatusCode::NOT_FOUND.into_response(); }
     match crate::startup::status() {
@@ -323,6 +348,8 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         .route("/api/diagnostics/status", get(diagnostic_status))
         .route("/api/processes/{id}/log", get(process_log))
         .route("/api/picker/{kind}", post(choose_path))
+        .route("/api/service", get(service_view))
+        .route("/api/service/{action}", post(service_action))
         .route("/api/startup", get(get_startup).put(set_startup))
         .route("/api/quit", post(quit))
         .route("/api/processes/{id}/{action}", post(action))

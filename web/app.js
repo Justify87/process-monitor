@@ -43,9 +43,9 @@ function clearDraft(){
 }
 function showPanel(name){
   panel=name;
-  history.replaceState(null,'',location.pathname+(['settings','diagnostics'].includes(name)?'?view='+name:''));
-  for(const p of ['process','editor','settings','diagnostics'])$(p+'-panel').hidden=p!==name;
-  for(const [id,p] of [['show-processes','process'],['show-settings','settings'],['show-diagnostics','diagnostics']]){
+  history.replaceState(null,'',location.pathname+(['settings','service','diagnostics'].includes(name)?'?view='+name:''));
+  for(const p of ['process','editor','settings','service','diagnostics'])$(p+'-panel').hidden=p!==name;
+  for(const [id,p] of [['show-processes','process'],['show-settings','settings'],['show-service','service'],['show-diagnostics','diagnostics']]){
     if(p===name||(name==='editor'&&p==='process'))$(id).setAttribute('aria-current','page');else $(id).removeAttribute('aria-current');
   }
 }
@@ -119,7 +119,7 @@ async function connect(value,initial=null){
     const rows=await request('/api/processes','GET',undefined,undefined,value);
     remember(value);canQuit(s);render(rows);connected();
     notice('Connected.');
-    if(initial==='settings'||initial==='diagnostics')await loadView(initial);
+    if(['settings','service','diagnostics'].includes(initial))await loadView(initial);
   });
 }
 $('login-form').onsubmit=e=>{e.preventDefault();const value=$('token').value.trim();$('token').value='';connect(value);};
@@ -292,8 +292,40 @@ $('startup-form').onsubmit=e=>{
     }
   });
 };
+const serviceStates={not_installed:'Not installed',stopped:'Stopped',running:'Running',start_pending:'Starting',stop_pending:'Stopping',paused:'Paused',other:'Other SCM state',unavailable:'Unavailable'};
+function renderService(v,desktop){
+  $('service-state').textContent=serviceStates[v.state]||v.state;
+  $('service-detail').textContent=v.detail||(!desktop?'Native administration is available only in the interactive desktop monitor.':'Read directly from Windows Service Control Manager.');
+  $('service-account').textContent='Account: '+(v.account||'—');
+  $('service-start-type').textContent='Startup: '+(v.start_type||'—');
+  $('service-image').textContent='Protected image: '+(v.image_path||'Unavailable');
+  $('service-config').textContent='Protected configuration: '+(v.config_path||'Unavailable');
+  $('service-setup').hidden=!desktop||v.state!=='not_installed';
+  $('service-source').textContent=v.source_trusted?'The running EXE is in an administrator-protected location. Setup will create or reuse the verified protected service copy.':'To prevent elevation from a writable download directory, close this monitor and place the trusted EXE in a folder owned and writable only by Administrators/SYSTEM (for example Program Files), then run that copy. No service will be installed from the current location.';
+  $('service-controls').hidden=!desktop||!v.owned;
+  for(const button of document.querySelectorAll('[data-service]')){
+    const action=button.dataset.service;
+    button.disabled=action.startsWith('install-')?!v.source_trusted:
+      ['start_pending','stop_pending','unavailable','other'].includes(v.state)||
+      (action==='start'&&v.state!=='stopped')||(action==='stop'&&v.state!=='running')||
+      (action==='automatic'&&v.start_type==='automatic')||(action==='manual'&&v.start_type==='manual');
+  }
+}
+async function loadService(){
+  const s=await request('/api/settings'),v=await request('/api/service');
+  clearDraft();canQuit(s);renderService(v,s.desktop);showPanel('service');
+}
+for(const button of document.querySelectorAll('[data-service]')){
+  button.onclick=()=>exclusive('Waiting for native Windows service consent…',async()=>{
+    try{
+      const result=await request('/api/service/'+button.dataset.service,'POST',undefined,new AbortController().signal);
+      await loadService();notice(result.completed?'Native operation completed. Actual SCM state refreshed.':'Native operation cancelled. Actual SCM state refreshed.',result.completed?'success':'info');
+    }catch(e){try{await loadService();}catch{}throw e;}
+  });
+}
 async function loadView(name,id=null){
   if(name==='process'){clearDraft();showPanel(name);return;}
+  if(name==='service'){await loadService();return;}
   const s=await request('/api/settings');
   if(name==='settings'){
     let startup=null,error=null;
@@ -316,6 +348,7 @@ async function navigate(name,id=null,force=false){
 function diagnostics(id=null){return navigate('diagnostics',id,true);}
 $('show-processes').onclick=()=>navigate('process');$('show-settings').onclick=()=>navigate('settings');
 $('reload-settings').onclick=()=>navigate('settings',null,true);
+$('show-service').onclick=()=>navigate('service');$('refresh-service').onclick=()=>navigate('service',null,true);
 $('show-diagnostics').onclick=()=>diagnostics();$('monitor-log').onclick=()=>diagnostics();$('refresh-log').onclick=()=>diagnostics(selectedLog);
 $('copy-log').onclick=()=>exclusive('Copying log…',async()=>{await navigator.clipboard.writeText($('diagnostic-log').textContent);notice('Log copied.','success');});
 $('quit').onclick=()=>{
@@ -327,7 +360,7 @@ $('quit').onclick=()=>{
 };
 window.addEventListener('beforeunload',event=>{if(dirty()||busy||pickerPending){event.preventDefault();event.returnValue='';}});
 const initialView=new URLSearchParams(location.search).get('view'),fragment=location.hash.slice(1);
-if(location.hash||location.search)history.replaceState(null,'',location.pathname+(['settings','diagnostics'].includes(initialView)?'?view='+initialView:''));
+if(location.hash||location.search)history.replaceState(null,'',location.pathname+(['settings','service','diagnostics'].includes(initialView)?'?view='+initialView:''));
 let credential=/^[0-9a-f]{64}$/i.test(fragment)?fragment:'';
 if(!credential){try{credential=sessionStorage.getItem('pm-token')||'';}catch{}}
 if(credential)connect(credential,initialView);

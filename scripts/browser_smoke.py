@@ -175,6 +175,11 @@ def main():
             assert persisted.get("process",[])==[] and persisted["debug"] is True
             assert not errors, errors
             # A narrow, dark dashboard/editor must stay within the viewport.
+            page.get_by_role("button",name="Windows Service",exact=True).click()
+            expect(page.locator("#service-state")).to_have_text("Not installed")
+            expect(page.get_by_role("button",name="Install with LocalService")).to_be_disabled()
+            expect(page.locator("#service-source")).to_contain_text("administrator")
+            page.get_by_role("button",name="Applications",exact=True).click()
             page.set_viewport_size({"width":390,"height":844})
             page.emulate_media(color_scheme="dark")
             page.get_by_role("button",name="+ Add application").click()

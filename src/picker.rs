@@ -46,8 +46,11 @@ impl Drop for Cancellation {
     }
 }
 impl Client {
+    pub fn reserve_native(&self) -> std::result::Result<OwnedSemaphorePermit, Error> {
+        self.one.clone().try_acquire_owned().map_err(|_| Error::Busy)
+    }
     pub async fn pick(&self, kind: Kind) -> std::result::Result<Option<String>, Error> {
-        let permit = self.one.clone().try_acquire_owned().map_err(|_| Error::Busy)?;
+        let permit = self.reserve_native()?;
         let id = self.sequence.fetch_add(1, Ordering::Relaxed);
         let (reply, result) = oneshot::channel();
         let mut cancel = Cancellation { hwnd: self.hwnd, id, armed: true };

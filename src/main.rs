@@ -22,10 +22,20 @@ mod picker;
 mod diagnostics;
 #[cfg(windows)]
 mod service_security;
+#[cfg(windows)]
+mod service_account;
 
 #[cfg(windows)]
 fn main() {
     let args: Vec<_> = std::env::args_os().collect();
+    if args.len() == 3 && args[1] == "--service-admin" {
+        let result = args[2].to_str().and_then(service::AdminAction::parse)
+            .ok_or_else(|| anyhow::anyhow!("Unknown native service operation")).and_then(service::admin);
+        match result {
+            Ok(true) => std::process::exit(0), Ok(false) => std::process::exit(2),
+            Err(e) => { desktop::show_error(&format!("Windows service operation failed.\n\n{e:#}")); std::process::exit(1); }
+        }
+    }
     let desktop = args.len() == 1 || (args.len() == 2 && args[1].to_str().is_some_and(|s| matches!(s, "--login" | "--login-dashboard")));
     if !desktop && std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new("service")) {
         // Preserve redirected streams (including CI). Attach only when the
