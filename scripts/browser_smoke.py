@@ -57,12 +57,19 @@ def main():
         assert proc.poll() is None
         with sync_playwright() as pw:
             browser=pw.chromium.launch(headless=True)
-            page=browser.new_page(viewport={"width":1100,"height":800})
             errors=[]
+            # Capture the locked view in its own context. Navigating only the
+            # fragment of an already loaded document does not rerun startup JS.
+            locked_page=browser.new_page(viewport={"width":1100,"height":800})
+            try:
+                locked_page.on("pageerror",lambda e: errors.append(str(e)))
+                locked_page.goto(url.split("#")[0])
+                expect(locked_page.locator("#login")).to_be_visible()
+                locked_page.screenshot(path="desktop-unlock.png",full_page=True)
+            finally:
+                locked_page.close()
+            page=browser.new_page(viewport={"width":1100,"height":800})
             page.on("pageerror",lambda e: errors.append(str(e)))
-            page.goto(url.split("#")[0])
-            expect(page.locator("#login")).to_be_visible()
-            page.screenshot(path="desktop-unlock.png",full_page=True)
             page.goto(url)
             expect(page.locator("#dashboard")).to_be_visible(timeout=15000)
             expect(page.locator("#total")).to_have_text("0")
