@@ -41,6 +41,7 @@ struct Record {
     reservation: u64,
     pins: usize,
     blocked: bool,
+    active: bool,
 }
 impl Record {
     fn charge(&self) -> u64 { self.physical.max(self.reservation) }
@@ -120,7 +121,7 @@ fn read_meta(dir: &Path) -> Result<Record> {
             blocked = true;
         }
     }
-    Ok(Record { meta, physical, reservation: 0, pins: 0, blocked })
+    Ok(Record { meta, physical, reservation: 0, pins: 0, blocked, active: false })
 }
 impl History {
     pub fn open(root: PathBuf, limit_mib: u64) -> Arc<Self> {
@@ -156,7 +157,7 @@ impl History {
         while catalog.records.len() >= self.count_limit ||
             Self::charged(catalog).saturating_add(reserve) > self.limit {
             let id = catalog.records.values()
-                .filter(|r| r.meta.recording != Recording::Recording && r.pins == 0 && !r.blocked)
+                .filter(|r| !r.active && r.meta.recording != Recording::Recording && r.pins == 0 && !r.blocked)
                 .min_by_key(|r| (r.meta.started_ms, r.meta.id.clone()))
                 .map(|r| r.meta.id.clone()).context("terminal retention has no reclaimable capacity")?;
             let dir = self.dir(&id);
@@ -196,7 +197,7 @@ impl History {
         })();
         match created {
             Ok(file) => {
-                c.records.insert(meta.id.clone(), Record { meta, physical: 0, reservation: reserve, pins: 0, blocked: false });
+                c.records.insert(meta.id.clone(), Record { meta, physical: 0, reservation: reserve, pins: 0, blocked: false, active: true });
                 Ok((file, reserve))
             }
             Err(e) => {
@@ -230,6 +231,11 @@ impl History {
         r.physical = physical.unwrap_or(r.reservation);
         r.reservation = 0;
         result
+    }
+    pub fn deactivate(&self, id: &str) {
+        if let Ok(mut c) = self.catalog.lock() {
+            if let Some(record) = c.records.get_mut(id) { record.active = false; }
+        }
     }
     pub fn sessions(&self) -> Vec<Session> {
         let c = self.catalog.lock().unwrap();
@@ -279,6 +285,8 @@ mod tests {
         assert!(history.begin(Session::new("b".repeat(64), "app", "second")).is_err());
         file.write_all(b"hello").unwrap(); file.sync_all().unwrap(); drop(file);
         history.finish(&first.id, 5, Some(5), Recording::Complete).unwrap();
+        assert!(history.begin(Session::new("b".repeat(64), "app", "second")).is_err());
+        history.deactivate(&first.id);
         let pin = history.pin(&first.id).unwrap();
         assert!(history.begin(Session::new("b".repeat(64), "app", "second")).is_err());
         drop(pin);

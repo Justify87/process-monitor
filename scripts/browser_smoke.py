@@ -304,7 +304,7 @@ def main():
             }""",arg=url.split("#")[1],timeout=30000)
             assert len(terminal_requests)==before_streams,"closed console opened a stream"
             page.get_by_role("button",name="Console",exact=True).click()
-            expect(page.locator("#console-status")).to_contain_text("Live",timeout=10000)
+            expect(page.locator("#console-status")).to_contain_text("Ended",timeout=10000)
             expect(page.locator("#console-terminal .xterm-rows")).to_contain_text("TERMINAL_DONE",timeout=20000)
             expect(page.locator("#console-terminal .xterm-rows")).to_contain_text("PROGRESS 100%")
             expect(page.locator("#console-terminal .xterm-rows")).not_to_contain_text("PROGRESS 10%")

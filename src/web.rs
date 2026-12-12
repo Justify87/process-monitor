@@ -20,6 +20,8 @@ struct App {
     state: Mutex<Option<SettingsState>>,
     config_path: PathBuf,
     history: Arc<crate::history::History>,
+    viewers: Arc<tokio::sync::Semaphore>,
+    grants: Mutex<std::collections::HashMap<String, DownloadGrant>>,
     shutdown: tokio::sync::watch::Sender<bool>,
     mode: Mode,
     picker: Option<crate::picker::Client>,
@@ -76,7 +78,7 @@ async fn guard(State(app): State<Shared>, req: Request, next: Next) -> Response 
     });
     let mut response = if !host_ok || !origin_ok {
         (StatusCode::FORBIDDEN, "local origin required").into_response()
-    } else if req.uri().path().starts_with("/api/") &&
+    } else if req.uri().path().starts_with("/api/") && !is_download_grant(&req) &&
         !req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "))
             .is_some_and(|v| same_token(v.as_bytes(), app.token.as_bytes()) || same_token(v.as_bytes(), app.session_token.as_bytes()))
     {
@@ -208,103 +210,244 @@ fn tail_log(path: &Path) -> Response {
     }
 }
 
-// Temporary raw latest-session transport; the shared capture window can
-// supply live bytes even while recording is unavailable. Never splice a gap.
-async fn console_stream(State(app): State<Shared>, RoutePath(id): RoutePath<String>) -> Response {
-    use tokio::io::{AsyncReadExt, AsyncSeekExt};
-    use std::io::{self, SeekFrom};
-    use crate::terminal::ReadWindow;
-    let mut changes = {
-        let Ok(guard) = app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
-        let Some(state) = guard.as_ref() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
-        let Some(entry) = state.entries.iter().find(|e| e.id() == id) else { return StatusCode::NOT_FOUND.into_response(); };
-        entry.terminal()
-    };
-    let initial = changes.borrow_and_update().clone();
-    let shutdown = app.shutdown.subscribe();
-    let stream = futures_util::stream::unfold(
-        (changes, shutdown, 0u64, initial.generation, false),
-        |(mut changes, mut shutdown, mut offset, mut generation, failed)| async move {
-            if failed { return None; }
-            loop {
-                if *shutdown.borrow() { return None; }
-                let state = changes.borrow_and_update().clone();
-                if generation != state.generation {
-                    generation = state.generation;
-                    offset = 0;
-                    // Compatibility with the preliminary raw transport only;
-                    // this reset is not written to any transcript.
-                    return Some((Ok(vec![0x1b, b'c']), (changes, shutdown, offset, generation, false)));
+// Wire format: type (u8), payload length (u32 big-endian), payload.
+// 1 session identity, 2 data (u64 byte offset + VT), 3 gap (u64 next offset),
+// 4 end, 5 status. Control messages never enter the raw transcript or parser.
+const FRAME_LIMIT: usize = 32768;
+fn frame(kind: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5 + payload.len());
+    out.push(kind);
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+fn data_frame(offset: u64, bytes: &[u8]) -> Vec<u8> {
+    let mut data = Vec::with_capacity(8 + bytes.len());
+    data.extend_from_slice(&offset.to_be_bytes());
+    data.extend_from_slice(bytes);
+    frame(2, &data)
+}
+fn current_output(app: &App, id: &str) -> Option<tokio::sync::watch::Receiver<crate::terminal::OutputState>> {
+    let guard = app.state.lock().ok()?;
+    let state = guard.as_ref()?;
+    Some(state.entries.iter().find(|e| e.id() == id)?.terminal())
+}
+async fn pinned_file(history: Arc<crate::history::History>, id: String) -> std::io::Result<(crate::history::Pin, tokio::fs::File)> {
+    let (pin, file) = tokio::task::spawn_blocking(move || {
+        let pin = history.pin(&id).map_err(std::io::Error::other)?;
+        let file = std::fs::File::open(pin.path())?;
+        Ok::<_, std::io::Error>((pin, file))
+    }).await.map_err(std::io::Error::other)??;
+    Ok((pin, tokio::fs::File::from_std(file)))
+}
+struct ConsoleFeed {
+    history: Arc<crate::history::History>,
+    latest: Option<tokio::sync::watch::Receiver<crate::terminal::OutputState>>,
+    initial: Option<crate::history::Session>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+    _viewer: tokio::sync::OwnedSemaphorePermit,
+    session: Option<String>,
+    offset: u64,
+    opened: Option<(crate::history::Pin, tokio::fs::File)>,
+    status: String,
+    ended: bool,
+}
+impl ConsoleFeed {
+    async fn next(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+        use crate::terminal::ReadWindow;
+        use std::io::{Error, SeekFrom};
+        loop {
+            if *self.shutdown.borrow() { return Ok(None); }
+            let state = self.latest.as_mut().map(|r| r.borrow_and_update().clone());
+            let live = state.as_ref().filter(|s| s.session_id.is_some());
+            let id = live.and_then(|s| s.session_id.clone()).or_else(|| self.initial.as_ref().map(|s| s.id.clone()));
+            if self.session != id {
+                self.session = id;
+                self.offset = 0;
+                self.opened = None;
+                self.status.clear();
+                self.ended = false;
+                if let Some(id) = &self.session { return Ok(Some(frame(1, id.as_bytes()))); }
+            }
+            let (committed, ended, status) = if let Some(s) = live {
+                let lifecycle = if s.finalized { "Ended" } else if s.ended { "Finishing recording" } else { "Live" };
+                let detail = if s.error.is_some() { " · capture failed" } else if s.recording_error.is_some() { " · partial recording" } else { " · read-only" };
+                (s.committed, s.finalized, format!("{lifecycle}{detail}"))
+            } else if let Some(s) = &self.initial {
+                (s.committed, true, if s.recording == crate::history::Recording::Complete {
+                    "Ended · retained history".into()
+                } else { "Historical snapshot · partial or unfinished recording".into() })
+            } else { (0, false, "No terminal session yet".into()) };
+            if self.status != status {
+                self.status = status;
+                return Ok(Some(frame(5, self.status.as_bytes())));
+            }
+            if self.offset < committed {
+                if self.opened.is_none() {
+                    let id = self.session.clone().ok_or_else(|| Error::other("missing session"))?;
+                    let (pin, mut file) = pinned_file(self.history.clone(), id).await?;
+                    file.seek(SeekFrom::Start(self.offset)).await?;
+                    self.opened = Some((pin, file));
                 }
-                if let Some(error) = state.error {
-                    return Some((Err(io::Error::other(error)), (changes, shutdown, offset, generation, true)));
-                }
-                let result = if offset < state.committed {
-                    async {
-                        let path = state.path.as_ref().ok_or_else(|| io::Error::other("missing session path"))?;
-                        let mut file = tokio::fs::File::open(path).await?;
-                        file.seek(SeekFrom::Start(offset)).await?;
-                        let mut chunk = vec![0u8; (state.committed - offset).min(32768) as usize];
-                        file.read_exact(&mut chunk).await?;
-                        Ok(Some(chunk))
-                    }.await
-                } else if let Some(capture) = state.capture {
-                    match capture.read(offset) {
-                        ReadWindow::Data(bytes, skip) => Ok(Some(bytes[skip..].to_vec())),
-                        ReadWindow::Gap => {
-                            // A recorder commit may have advanced since the snapshot.
-                            if changes.borrow().committed > offset { continue; }
-                            Err(io::Error::other("Terminal output gap; reconnect to restore retained prefix"))
-                        }
-                        ReadWindow::Pending | ReadWindow::End => Ok(None),
+                let (_, file) = self.opened.as_mut().unwrap();
+                let mut bytes = vec![0u8; (committed - self.offset).min((FRAME_LIMIT - 8) as u64) as usize];
+                file.read_exact(&mut bytes).await?;
+                let output = data_frame(self.offset, &bytes);
+                self.offset += bytes.len() as u64;
+                return Ok(Some(output));
+            }
+            // No retained handle while waiting for live output.
+            self.opened = None;
+            if let Some(capture) = live.and_then(|s| s.capture.as_ref()) {
+                match capture.read(self.offset) {
+                    ReadWindow::Data(bytes, skip) => {
+                        let output = data_frame(self.offset, &bytes[skip..]);
+                        self.offset += (bytes.len() - skip) as u64;
+                        return Ok(Some(output));
                     }
-                } else { Ok(None) };
-                if changes.borrow().generation != generation { continue; }
-                match result {
-                    Ok(Some(chunk)) => {
-                        offset += chunk.len() as u64;
-                        return Some((Ok(chunk), (changes, shutdown, offset, generation, false)));
+                    ReadWindow::Gap(next) => {
+                        if self.latest.as_ref().is_some_and(|r| r.borrow().committed > self.offset) { continue; }
+                        self.offset = next;
+                        return Ok(Some(frame(3, &next.to_be_bytes())));
                     }
-                    Err(e) => return Some((Err(e), (changes, shutdown, offset, generation, true))),
-                    Ok(None) => {}
-                }
-                tokio::select! {
-                    changed = changes.changed() => if changed.is_err() { return None; },
-                    _ = shutdown.changed() => return None,
+                    ReadWindow::Pending | ReadWindow::End => {}
                 }
             }
-        });
+            if ended && !self.ended {
+                self.ended = true;
+                return Ok(Some(frame(4, &[])));
+            }
+            if let Some(latest) = self.latest.as_mut() {
+                tokio::select! {
+                    changed = latest.changed() => if changed.is_err() { return Ok(None); },
+                    _ = self.shutdown.changed() => return Ok(None),
+                }
+            } else { return Ok(None); }
+        }
+    }
+}
+async fn inventory(State(app): State<Shared>) -> Response {
+    let history = app.history.clone();
+    match tokio::task::spawn_blocking(move || history.sessions()).await {
+        Ok(sessions) => Json(sessions).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+fn feed_response(feed: ConsoleFeed) -> Response {
+    let stream = futures_util::stream::unfold(Some(feed), |feed| async move {
+        let mut feed = feed?;
+        match feed.next().await {
+            Ok(Some(bytes)) => Some((Ok(bytes), Some(feed))),
+            Ok(None) => None,
+            Err(e) => Some((Err(e), None)),
+        }
+    });
     ([(header::CONTENT_TYPE, "application/octet-stream")], axum::body::Body::from_stream(stream)).into_response()
 }
+async fn console_stream(State(app): State<Shared>, RoutePath(id): RoutePath<String>) -> Response {
+    let Some(latest) = current_output(&app, &id) else { return StatusCode::NOT_FOUND.into_response(); };
+    let Ok(viewer) = app.viewers.clone().try_acquire_owned() else { return StatusCode::TOO_MANY_REQUESTS.into_response(); };
+    let history = app.history.clone();
+    let initial = if latest.borrow().session_id.is_none() {
+        let history = history.clone();
+        tokio::task::spawn_blocking(move || history.sessions().into_iter().find(|s| s.app_id == id)).await.ok().flatten()
+    } else { None };
+    feed_response(ConsoleFeed { history, latest: Some(latest), initial, shutdown: app.shutdown.subscribe(),
+        _viewer: viewer, session: None, offset: 0, opened: None, status: String::new(), ended: false })
+}
+async fn history_stream(State(app): State<Shared>, RoutePath(id): RoutePath<String>) -> Response {
+    let Ok(viewer) = app.viewers.clone().try_acquire_owned() else { return StatusCode::TOO_MANY_REQUESTS.into_response(); };
+    let Ok((pin, file)) = pinned_file(app.history.clone(), id.clone()).await else { return StatusCode::NOT_FOUND.into_response(); };
+    let initial = pin.meta.clone();
+    // Pin the exact historical file before sending a response. The first
+    // session frame is emitted separately; replay never switches generations.
+    let feed = ConsoleFeed { history: app.history.clone(), latest: None, initial: Some(initial), shutdown: app.shutdown.subscribe(),
+        _viewer: viewer, session: Some(id.clone()), offset: 0, opened: Some((pin, file)), status: String::new(), ended: false };
+    let first = futures_util::stream::once(async move { Ok::<_, std::io::Error>(frame(1, id.as_bytes())) });
+    let rest = futures_util::stream::unfold(Some(feed), |feed| async move {
+        let mut feed = feed?;
+        match feed.next().await {
+            Ok(Some(bytes)) => Some((Ok(bytes), Some(feed))),
+            Ok(None) => None,
+            Err(e) => Some((Err(e), None)),
+        }
+    });
+    use futures_util::StreamExt;
+    ([(header::CONTENT_TYPE, "application/octet-stream")], axum::body::Body::from_stream(first.chain(rest))).into_response()
+}
 
-// Stream exactly the committed prefix of the current immutable session file.
-async fn console_download(State(app): State<Shared>, RoutePath(id): RoutePath<String>) -> Response {
+fn live_committed(app: &App, id: &str) -> Option<u64> {
+    let guard = app.state.lock().ok()?;
+    let state = guard.as_ref()?;
+    state.entries.iter().find_map(|e| {
+        let receiver = e.terminal();
+        let s = receiver.borrow();
+        (s.session_id.as_deref() == Some(id)).then_some(s.committed)
+    })
+}
+async fn download_file(app: &App, id: String, requested: Option<u64>) -> Response {
     use tokio::io::AsyncReadExt;
-    let session = {
-        let Ok(guard) = app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
-        let Some(state) = guard.as_ref() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
-        let Some(entry) = state.entries.iter().find(|e| e.id() == id) else { return StatusCode::NOT_FOUND.into_response(); };
-        let session = entry.terminal().borrow().clone();
-        session
-    };
-    let Some(path) = session.path else { return StatusCode::NO_CONTENT.into_response(); };
-    let len = session.committed;
+    let live = live_committed(app, &id);
+    let Ok((pin, file)) = pinned_file(app.history.clone(), id.clone()).await else { return StatusCode::NOT_FOUND.into_response(); };
+    let available = live.unwrap_or(pin.meta.committed);
+    let len = requested.unwrap_or(available);
     if len == 0 { return StatusCode::NO_CONTENT.into_response(); }
-    let file = match tokio::fs::File::open(path).await {
-        Ok(file) => file,
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    };
-    let stream = futures_util::stream::unfold(Some(file.take(len)), |file| async move {
-        let mut file = file?;
-        let mut buf = vec![0u8; 32768];
-        match file.read(&mut buf).await {
+    if len > available || file.metadata().await.map(|m| m.len() < len).unwrap_or(true) {
+        return StatusCode::CONFLICT.into_response();
+    }
+    let shutdown = app.shutdown.subscribe();
+    let stream = futures_util::stream::unfold(Some((pin, file.take(len), shutdown)), |state| async move {
+        let (pin, mut file, shutdown) = state?;
+        if *shutdown.borrow() { return None; }
+        let mut bytes = vec![0u8; 32768];
+        match file.read(&mut bytes).await {
             Ok(0) => None,
-            Ok(n) => { buf.truncate(n); Some((Ok(buf), Some(file))) },
+            Ok(n) => { bytes.truncate(n); Some((Ok(bytes), Some((pin, file, shutdown)))) },
             Err(e) => Some((Err(e), None)),
         }
     });
     let disposition = format!("attachment; filename=\"terminal-{id}.vt\"");
     ([(header::CONTENT_TYPE, "application/octet-stream".to_owned()), (header::CONTENT_DISPOSITION, disposition), (header::CONTENT_LENGTH, len.to_string())], axum::body::Body::from_stream(stream)).into_response()
+}
+async fn console_download(State(app): State<Shared>, RoutePath(id): RoutePath<String>) -> Response {
+    let Some(receiver) = current_output(&app, &id) else { return StatusCode::NOT_FOUND.into_response(); };
+    let state = receiver.borrow().clone();
+    let Some(id) = state.session_id else { return StatusCode::NO_CONTENT.into_response(); };
+    if state.committed == 0 { return StatusCode::NO_CONTENT.into_response(); }
+    download_file(&app, id, Some(state.committed)).await
+}
+struct DownloadGrant { session: String, len: u64, expires: std::time::Instant }
+fn is_download_grant(req: &Request) -> bool {
+    req.method() == axum::http::Method::GET &&
+        req.uri().path().strip_prefix("/api/console/grant/").is_some_and(|s|
+            s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+}
+#[derive(Serialize)]
+struct GrantView { url: String }
+async fn issue_grant(State(app): State<Shared>, RoutePath(id): RoutePath<String>) -> Response {
+    if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
+    let live = live_committed(&app, &id);
+    let Ok((pin, _file)) = pinned_file(app.history.clone(), id.clone()).await else { return StatusCode::NOT_FOUND.into_response(); };
+    let len = live.unwrap_or(pin.meta.committed);
+    if len == 0 { return StatusCode::NO_CONTENT.into_response(); }
+    let Ok(token) = crate::config::random_token() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
+    let now = std::time::Instant::now();
+    let Ok(mut grants) = app.grants.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
+    grants.retain(|_, g| g.expires > now);
+    if grants.len() >= 8 { return StatusCode::TOO_MANY_REQUESTS.into_response(); }
+    // No persistent authorization or open file held by a pending grant.
+    grants.insert(token.clone(), DownloadGrant { session: id, len, expires: now + Duration::from_secs(30) });
+    Json(GrantView { url: format!("/api/console/grant/{token}") }).into_response()
+}
+async fn redeem_grant(State(app): State<Shared>, RoutePath(token): RoutePath<String>) -> Response {
+    if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
+    let grant = {
+        let Ok(mut grants) = app.grants.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
+        grants.remove(&token)
+    };
+    let Some(grant) = grant.filter(|g| g.expires > std::time::Instant::now()) else { return StatusCode::NOT_FOUND.into_response(); };
+    download_file(&app, grant.session, Some(grant.len)).await
 }
 
 #[derive(Serialize)]
@@ -452,6 +595,8 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         state: Mutex::new(Some(SettingsState { config, revision: 0, instance: crate::config::random_token()?, entries })),
         config_path: config_path.to_owned(),
         history,
+        viewers: Arc::new(tokio::sync::Semaphore::new(8)),
+        grants: Mutex::new(std::collections::HashMap::new()),
         shutdown: stop.clone(),
         mode,
         picker,
@@ -471,6 +616,10 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         .route("/api/diagnostics/status", get(diagnostic_status))
         .route("/api/processes/{id}/console", get(console_stream))
         .route("/api/processes/{id}/console/download", get(console_download))
+        .route("/api/console/sessions", get(inventory))
+        .route("/api/console/sessions/{id}/stream", get(history_stream))
+        .route("/api/console/sessions/{id}/grant", post(issue_grant))
+        .route("/api/console/grant/{token}", get(redeem_grant))
         .route("/api/picker/{kind}", post(choose_path))
         .route("/api/service", get(service_view))
         .route("/api/service/{action}", post(service_action))

@@ -26,6 +26,39 @@ kernel.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
 def check(condition, message):
     if not condition: raise AssertionError(message)
 
+
+def terminal_data(response, marker, limit=65536):
+    received=bytearray()
+    expected=0
+    session=None
+    def exact(n):
+        result=bytearray()
+        while len(result)<n:
+            chunk=response.read(n-len(result))
+            check(bool(chunk),"stream ended before complete terminal frame")
+            result.extend(chunk)
+        return bytes(result)
+    while marker not in received:
+        header=exact(5)
+        kind=header[0];size=int.from_bytes(header[1:],"big")
+        check(size<=32768,"oversized terminal frame")
+        data=exact(size)
+        if kind==1:
+            check(len(data)==64,"invalid terminal session ID")
+            session=data;expected=0;received.clear()
+        elif kind==2:
+            check(session is not None and len(data)>=8,"data before session")
+            check(int.from_bytes(data[:8],"big")==expected,"terminal offset discontinuity")
+            received.extend(data[8:]);expected+=len(data)-8
+        elif kind==3:
+            raise AssertionError("unexpected terminal gap")
+        elif kind==4:
+            raise AssertionError("terminal ended before expected bytes")
+        elif kind!=5:
+            raise AssertionError("unknown terminal frame")
+        check(len(received)<limit,"missing terminal marker")
+    return bytes(received)
+
 def wait(fn, timeout=30):
     deadline = time.monotonic() + timeout
     last = None
@@ -155,14 +188,7 @@ def smoke(exe):
                 data=response.read()
                 check("CONPTY Unicode: \u00fc \u96ea \U0001f680".encode("utf-8") in data,"download lost native Unicode bytes")
             with urllib.request.urlopen(urllib.request.Request(base+"/api/processes/listener/console",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
-                # A finite read from the open stream must deliver prior output
-                # without waiting for the still-running process to exit.
-                received=bytearray()
-                while "CONPTY Unicode: \u00fc \u96ea \U0001f680".encode("utf-8") not in received:
-                    chunk=response.read1(4096)
-                    check(bool(chunk),"stream ended before Unicode output")
-                    received.extend(chunk)
-                    check(len(received)<65536,"missing streamed Unicode")
+                terminal_data(response,"CONPTY Unicode: \u00fc \u96ea \U0001f680".encode("utf-8"))
             print("Native ConPTY, invisible console, UTF-8 download and running history verified")
             bad={k:settings[k] for k in ("instance","revision","port","debug","process")}
             bad["process"]=json.loads(json.dumps(bad["process"]))
@@ -373,12 +399,7 @@ def protected_service_smoke(exe):
         wait(child)
         initial_child=wait(owned_child)
         with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{fixed_port}/api/processes/child/console",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
-            captured=bytearray()
-            while b"SERVICE_CONPTY_READY" not in captured:
-                chunk=response.read1(4096)
-                check(bool(chunk),"service stream ended before history")
-                captured.extend(chunk)
-                check(len(captured)<65536,"missing service terminal history")
+            terminal_data(response,b"SERVICE_CONPTY_READY")
         try:api("/api/settings",credential=tomllib.loads(source.read_text(encoding="utf-8"))["token"])
         except urllib.error.HTTPError as e:check(e.code==401,"import token was not rejected")
         else:raise AssertionError("import token authenticated to service")

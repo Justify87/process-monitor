@@ -40,7 +40,7 @@ struct Window {
 }
 pub enum ReadWindow {
     Data(Arc<[u8]>, usize),
-    Gap,
+    Gap(u64),
     Pending,
     End,
 }
@@ -77,7 +77,7 @@ impl Capture {
         self.changed.notify_all();
     }
     fn at(w: &Window, offset: u64) -> ReadWindow {
-        if offset < w.next - w.bytes as u64 { return ReadWindow::Gap; }
+        if offset < w.next - w.bytes as u64 { return ReadWindow::Gap(w.next - w.bytes as u64); }
         for (start, bytes) in &w.chunks {
             if offset >= *start && offset - *start < bytes.len() as u64 {
                 return ReadWindow::Data(bytes.clone(), (offset - *start) as usize);
@@ -113,6 +113,8 @@ pub struct OutputState {
     pub committed: u64,
     pub error: Option<String>,
     pub recording_error: Option<String>,
+    pub ended: bool,
+    pub finalized: bool,
 }
 pub type Output = watch::Sender<OutputState>;
 pub fn output() -> Output { watch::channel(OutputState::default()).0 }
@@ -147,7 +149,7 @@ fn record(history: &History, session: Session, capture: &Capture, updates: &Outp
                     }
                     if count != available.len() { return Ok(Recording::Limited); }
                 }
-                ReadWindow::Gap => return Ok(Recording::Incomplete),
+                ReadWindow::Gap(_) => return Ok(Recording::Incomplete),
                 ReadWindow::End => return Ok(Recording::Complete),
                 ReadWindow::Pending => unreachable!(),
             }
@@ -176,6 +178,9 @@ pub struct Terminal {
     reader: Option<JoinHandle<()>>,
     recorder: Option<JoinHandle<()>>,
     capture: Option<Arc<Capture>>,
+    history: Arc<History>,
+    session_id: String,
+    updates: Output,
 }
 impl Terminal {
     pub fn new(history: &Arc<History>, app_id: &str, app_name: &str, updates: Output) -> Result<Self> {
@@ -188,7 +193,8 @@ impl Terminal {
             input_read.as_raw_handle(), output_write.as_raw_handle(), 0, &mut handle) };
         ensure!(result >= 0, "CreatePseudoConsole failed (HRESULT 0x{:08x})", result as u32);
         let mut terminal = Self { handle, _input: input_write,
-            endpoints: Some((input_read, output_write)), reader: None, recorder: None, capture: None };
+            endpoints: Some((input_read, output_write)), reader: None, recorder: None, capture: None,
+            history: history.clone(), session_id: session.id.clone(), updates: updates.clone() };
         let capture = Arc::new(Capture::new());
         terminal.capture = Some(capture.clone());
         updates.send_modify(|s| {
@@ -199,6 +205,8 @@ impl Terminal {
             s.committed = 0;
             s.error = None;
             s.recording_error = None;
+            s.ended = false;
+            s.finalized = false;
         });
         let reader_capture = capture.clone();
         let reader_updates = updates.clone();
@@ -222,7 +230,7 @@ impl Terminal {
                 }
             }
             reader_capture.finish();
-            reader_updates.send_modify(|_| {});
+            reader_updates.send_modify(|s| s.ended = true);
         }).context("start terminal output reader")?;
         terminal.reader = Some(reader);
         if capture.capacity == 0 {
@@ -258,7 +266,9 @@ impl Drop for Terminal {
         if let Some(recorder) = self.recorder.take() {
             if recorder.join().is_err() { tracing::error!("terminal recorder panicked"); }
         }
-        if let Some(capture) = self.capture.take() { capture.retire(); }
+        if let Some(capture) = self.capture.take() { capture.finish(); capture.retire(); }
+        self.history.deactivate(&self.session_id);
+        self.updates.send_modify(|s| { s.ended = true; s.finalized = true; });
     }
 }
 
@@ -272,7 +282,7 @@ mod tests {
         c.push(b"abcd");
         c.push(b"efgh");
         c.push(b"ijkl");
-        assert!(matches!(c.read(0), ReadWindow::Gap));
+        assert!(matches!(c.read(0), ReadWindow::Gap(_)));
         match c.read(6) {
             ReadWindow::Data(bytes, skip) => assert_eq!(&bytes[skip..], b"gh"),
             _ => panic!("missing retained bytes"),
@@ -285,7 +295,7 @@ mod tests {
         let c = Capture { window: Mutex::new(Window::default()), changed: Condvar::new(),
             capacity: 0, permit: Mutex::new(None) };
         c.push(b"discarded");
-        assert!(matches!(c.read(0), ReadWindow::Gap));
+        assert!(matches!(c.read(0), ReadWindow::Gap(_)));
         c.finish();
         assert!(matches!(c.read(9), ReadWindow::End));
     }
