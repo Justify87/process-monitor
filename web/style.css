@@ -131,3 +131,7 @@ details{margin-top:12px}summary{cursor:pointer;font-weight:600;min-height:24px}
 #console-terminal .xterm{width:max-content;min-width:960px;}
 .console-view:fullscreen{padding:1rem;overflow:auto;background:var(--canvas);}
 #console-follow[aria-pressed=true]{color:var(--teal);background:var(--teal-bg);}
+
+.env-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.3fr) auto;gap:8px;margin:8px 0;align-items:center;}
+.env-row input{min-width:0;width:100%;}
+@media(max-width:600px){.env-row{grid-template-columns:1fr;}.env-row button{justify-self:start;}}

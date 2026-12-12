@@ -248,6 +248,25 @@ function addEditor(p){
   args.append(add);for(const value of p.args)arg(value);
   add.onclick=()=>{arg().focus();editorDirty=true;reportDraft();};
   item.append(args);
+  const environment=el('div',undefined,'arguments');
+  environment.append(el('h3','Environment overrides','form-section'));
+  if(base.can_quit){
+    environment.append(el('p','Optional variables for this application only. Other variables are inherited. Do not store passwords or tokens here.','muted'));
+    const add=withIcon(el('button','Add variable'),'add');add.type='button';
+    function variable(key='',value=''){
+      const row=el('div',undefined,'env-row'),name=el('input'),input=el('input'),remove=withIcon(el('button','Remove'),'remove');
+      name.value=key;name.dataset.envName='1';name.required=true;name.setAttribute('aria-label','Variable name');name.placeholder='NAME';
+      input.value=value;input.dataset.envValue='1';input.setAttribute('aria-label','Variable value');input.placeholder='Value';
+      remove.type='button';remove.onclick=()=>{row.remove();editorDirty=true;reportDraft();};
+      row.append(name,input,remove);environment.insertBefore(row,add);return name;
+    }
+    environment.append(add);
+    for(const [key,value] of Object.entries(p.env||{}))variable(key,value);
+    add.onclick=()=>{variable().focus();editorDirty=true;reportDraft();};
+  }else{
+    environment.append(el('p','Environment overrides are not available in protected Windows service mode.','muted'));
+  }
+  item.append(environment);
   item.append(el('h3','Startup and recovery','form-section'));
   field(item,'Start when monitor starts','autostart',p.autostart,'checkbox');
   field(item,'Restart automatically after exit','autorestart',p.autorestart,'checkbox');
@@ -266,6 +285,13 @@ function readEditor(){
   const item=$('edit-processes').firstElementChild;
   const value={id:item.dataset.id,args:Array.from(item.querySelectorAll('[data-arg]'),x=>x.value)};
   for(const input of item.querySelectorAll('[data-key]'))value[input.dataset.key]=input.type==='checkbox'?input.checked:unquote(input.value.trim());
+  const variables=Array.from(item.querySelectorAll('.env-row'),row=>[row.querySelector('[data-env-name]').value.trim(),row.querySelector('[data-env-value]').value]);
+  const names=new Set();
+  for(const [name] of variables){
+    if(!name||name.includes('=')||names.has(name.toUpperCase()))throw new Error('Environment variable names must be nonempty and unique (case-insensitive).');
+    names.add(name.toUpperCase());
+  }
+  value.env=Object.fromEntries(variables);
   if(/\.(bat|cmd)$/i.test(value.program)&&value.args.length)throw new Error('Batch files require an empty argument list.');
   return value;
 }
@@ -489,6 +515,7 @@ $('console-fullscreen').onclick=async()=>{
   try{if(document.fullscreenElement)await document.exitFullscreen();else await $('console-view').requestFullscreen();}
   catch(e){notice('Full screen unavailable: '+e.message,'error');}
 };
+document.addEventListener('fullscreenchange',()=>{$('console-fullscreen').textContent=document.fullscreenElement?'Exit full screen':'Full screen';});
 $('console-download').onclick=()=>exclusive('Preparing transcript…',async()=>{
   const res=await fetch('/api/processes/'+encodeURIComponent(selectedLog)+'/console/download',{
     headers:{Authorization:'Bearer '+token},cache:'no-store',credentials:'omit'});

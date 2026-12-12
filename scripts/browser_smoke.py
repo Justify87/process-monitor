@@ -152,6 +152,9 @@ def main():
             for argument in ["-n","120","127.0.0.1"]:
                 page.get_by_role("button",name="Add argument").click()
                 page.locator("[data-arg]").last.fill(argument)
+            page.get_by_role("button",name="Add variable").click()
+            page.locator("[data-env-name]").fill("PM_UI_TEST")
+            page.locator("[data-env-value]").fill("Unicode 雪")
             page.screenshot(path="desktop-settings.png",full_page=True)
             page.get_by_role("button",name="Save application").click()
             expect(page.get_by_role("heading",name="Ping from UI")).to_be_visible(timeout=10000)
@@ -205,6 +208,8 @@ def main():
             page.get_by_role("button",name="Applications",exact=True).click()
             page.get_by_role("button",name="Edit",exact=True).click()
             expect(page.locator('[data-key="name"]')).to_have_value("Ping from UI")
+            expect(page.locator("[data-env-name]")).to_have_value("PM_UI_TEST")
+            expect(page.locator("[data-env-value]")).to_have_value("Unicode 雪")
             # Delayed failed navigation must preserve the editor and its draft.
             page.locator('[data-key="name"]').fill("Unsaved draft")
             def fail_navigation(route):

@@ -97,7 +97,7 @@ def smoke(exe):
         token = secrets.token_hex(32)
         system = Path(os.environ["SystemRoot"]) / "System32"
         script = root / "listener.py"
-        script.write_text("import socket,time,sys,ctypes\nassert sys.stdout.isatty(), 'not a native console'\nctypes.windll.kernel32.GetConsoleWindow.restype=ctypes.c_void_p\nctypes.windll.user32.IsWindowVisible.argtypes=[ctypes.c_void_p]\nassert not ctypes.windll.user32.IsWindowVisible(ctypes.windll.kernel32.GetConsoleWindow()), 'visible console'\nprint('CONPTY Unicode: \\u00fc \\u96ea \\U0001f680', flush=True)\ns=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1);s.bind(('127.0.0.1',int(sys.argv[1])));s.listen();time.sleep(180)\n")
+        script.write_text("import socket,time,sys,ctypes,os\nassert os.environ['PM_TEST_ENV']=='test-雪', 'child environment override missing'\nassert sys.stdout.isatty(), 'not a native console'\nctypes.windll.kernel32.GetConsoleWindow.restype=ctypes.c_void_p\nctypes.windll.user32.IsWindowVisible.argtypes=[ctypes.c_void_p]\nassert not ctypes.windll.user32.IsWindowVisible(ctypes.windll.kernel32.GetConsoleWindow()), 'visible console'\nprint('CONPTY Unicode: \\u00fc \\u96ea \\U0001f680', flush=True)\ns=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1);s.bind(('127.0.0.1',int(sys.argv[1])));s.listen();time.sleep(180)\n", encoding="utf-8")
         def app(id, program, cwd, args, retry):
             return dict(id=id, name=id, program=str(program), cwd=str(cwd), args=args, autostart=True, autorestart=retry)
         entries = [app("ping", system/"PING.EXE", system, ["-n","120","127.0.0.1"], True),
@@ -106,6 +106,7 @@ def smoke(exe):
         for entry in entries:
             rows.append("[[process]]")
             for k,v in entry.items(): rows.append(f"{k}={json.dumps(v,ensure_ascii=False)}")
+            if entry["id"]=="listener": rows.append('env = { PM_TEST_ENV = "test-雪" }')
         config.write_text("\n".join(rows)+"\n", encoding="utf-8")
         base=f"http://127.0.0.1:{p}"
         def api(path, method="GET", body=None, auth=True, origin=None):
@@ -160,7 +161,9 @@ def smoke(exe):
                 # without waiting for the still-running process to exit.
                 received=bytearray()
                 while "CONPTY Unicode: \u00fc \u96ea \U0001f680".encode("utf-8") not in received:
-                    received.extend(response.read1(4096))
+                    chunk=response.read1(4096)
+                    check(bool(chunk),"stream ended before Unicode output")
+                    received.extend(chunk)
                     check(len(received)<65536,"missing streamed Unicode")
             print("Native ConPTY, invisible console, UTF-8 download and running history verified")
             bad={k:settings[k] for k in ("instance","revision","port","debug","process")}
@@ -375,7 +378,9 @@ def protected_service_smoke(exe):
         with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{fixed_port}/api/processes/child/console",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
             captured=bytearray()
             while b"SERVICE_CONPTY_READY" not in captured:
-                captured.extend(response.read1(4096))
+                chunk=response.read1(4096)
+                check(bool(chunk),"service stream ended before history")
+                captured.extend(chunk)
                 check(len(captured)<65536,"missing service terminal history")
         try:api("/api/settings",credential=tomllib.loads(source.read_text(encoding="utf-8"))["token"])
         except urllib.error.HTTPError as e:check(e.code==401,"import token was not rejected")
@@ -394,6 +399,12 @@ def protected_service_smoke(exe):
         else:raise AssertionError("unprotected service workload accepted")
         check(actual_config.read_bytes()==before,"rejected service change altered config")
         update["process"][0]["program"]=str(script)
+        update["process"][0]["env"]={"PATH":str(staged)}
+        try:api("/api/settings","PUT",update)
+        except urllib.error.HTTPError as e:check(e.code==400,"service override not rejected")
+        else:raise AssertionError("unsafe service environment override accepted")
+        check(actual_config.read_bytes()==before,"rejected service override altered config")
+        del update["process"][0]["env"]
         update["process"][0]["name"]="Persisted child"
         api("/api/settings","PUT",update)
         api("/api/processes/child/start","POST")

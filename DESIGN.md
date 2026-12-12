@@ -87,7 +87,7 @@ A single consistent header and workspace shell; authenticated navigation stays a
 | --- | --- |
 | Unlock / reconnect | shared lockup, explicit token field and connection feedback; preserve draft handling; no token in screenshots |
 | Applications | actual three counters (Running, Configured, Needs attention), readable process cards with name, status, PID/tree count, uptime/exit/recovery fields currently provided, direct contextual controls, real empty/loading/error states |
-| Add/edit application | focused form grouped by identity, paths, arguments, managed-app startup and recovery; labels, help, field validation, browse controls, visible draft/save/discard states |
+| Add/edit application | focused form grouped by identity, paths, arguments, optional process-local environment overrides (desktop/foreground only, no credentials), managed-app startup and recovery; labels, help, field validation, browse controls, visible draft/save/discard states |
 | General settings | separate sign-in startup, dashboard/logging and data-location sections; real observed registration and immediate/restart effects |
 | Windows Service | observed SCM state/account/start type/path, setup guidance, explicit privileged boundary, current mode restrictions, workload handover and errors; no fake credentials field or custom elevation flow |
 | Diagnostics | readable actual monitor logs, refresh/copy/open-data, path and retention text; application Console uses embedded xterm.js in a restrained dark technical surface with connection state, fixed native cell geometry, follow/pause, copy, download, fullscreen and reconnect; read-only input boundary, lazy rendering and no live subscription when hidden |

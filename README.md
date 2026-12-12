@@ -19,6 +19,7 @@ Keep ComfyUI, local servers and other background applications in one place.
 
 - **One portable EXE** — no installer, separate runtime or manual configuration; just Windows and your installed browser.
 - **Application control** — start, stop and restart EXE, BAT and CMD applications in a native background pseudoconsole; open the read-only live Console to see current output and session history.
+- **Environment overrides** — optional process-local variables in desktop/foreground mode, without changing the monitor or other applications. Protected service mode rejects overrides; do not store credentials in application settings.
 - **Automatic recovery** — optionally restart applications after exit.
 - **System tray** — keep supervising when the browser is closed and launch at Windows sign-in if desired.
 - **Optional Windows service** — run background workloads without a signed-in user.
