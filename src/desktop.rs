@@ -48,22 +48,24 @@ fn http_handler() -> Option<PathBuf> {
 }
 
 fn edge_parameters(url: &str) -> Result<String> {
-    // All callers use an internal loopback URL with a per-run hex fragment.
-    // Reject unexpected data before constructing a Windows argument string.
+    // Desktop launches carry a per-run hex fragment; service launches are
+    // deliberately credential-free. Reject all other endpoint shapes.
     let (port, rest) = url.strip_prefix("http://127.0.0.1:")
         .and_then(|s| s.split_once('/')).context("invalid browser endpoint")?;
+    ensure!(!port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|p| p != 0), "invalid browser endpoint");
+    if rest.is_empty() { return Ok(format!("--no-first-run \"{url}\"")); }
     let fragment = rest.strip_prefix('#')
         .or_else(|| rest.strip_prefix("?view=settings#"))
         .or_else(|| rest.strip_prefix("?view=diagnostics#"))
         .context("invalid browser endpoint")?;
-    ensure!(!port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
-        && port.parse::<u16>().is_ok_and(|p| p != 0)
-        && fragment.len() == 64 && fragment.bytes().all(|b| b.is_ascii_hexdigit()),
+    ensure!(fragment.len() == 64 && fragment.bytes().all(|b| b.is_ascii_hexdigit()),
         "invalid browser endpoint");
     Ok(format!("--no-first-run \"{url}\""))
 }
 
 pub fn open_browser(url: &str) -> Result<()> {
+    let parameters_text = edge_parameters(url)?;
     let verb = wide(OsStr::new("open"));
     // Owner requirement: every explicit Edge launch includes --no-first-run,
     // including the initial dashboard, repeat activation and CLI open.
@@ -73,7 +75,7 @@ pub fn open_browser(url: &str) -> Result<()> {
     let (target, parameters) = match edge {
         Some(path) => {
             ensure!(path.is_file(), "registered Edge executable is unavailable");
-            (wide(path.as_os_str()), Some(wide(OsStr::new(&edge_parameters(url)?))))
+            (wide(path.as_os_str()), Some(wide(OsStr::new(&parameters_text))))
         }
         None => (wide(OsStr::new(url)), None),
     };
@@ -95,6 +97,8 @@ mod browser_tests {
     fn edge_receives_first_run_switch_and_exact_loopback_url() {
         let url = format!("http://127.0.0.1:12345/#{}", "ab".repeat(32));
         assert_eq!(edge_parameters(&url).unwrap(), format!("--no-first-run \"{url}\""));
+        assert_eq!(edge_parameters("http://127.0.0.1:8787/").unwrap(), "--no-first-run \"http://127.0.0.1:8787/\"");
+        assert!(edge_parameters("http://127.0.0.1:8787/?token=secret").is_err());
         assert!(edge_parameters("https://example.org").is_err());
         assert!(edge_parameters(&format!("{url}\" --other")).is_err());
         assert!(edge_parameters(&url.replace(":12345", ":0")).is_err());
@@ -115,6 +119,60 @@ pub fn show_error(error: &str) {
     let title = wide(OsStr::new("Process Monitor"));
     let message = wide(OsStr::new(error));
     unsafe { MessageBoxW(null_mut(), message.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR); }
+}
+
+pub enum StartupChoice { Desktop, SeparateDesktop, Exit }
+
+pub fn choose_startup(login: bool, open_on_start: bool) -> Result<StartupChoice> {
+    use windows_service::service::ServiceState;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_YESNOCANCEL, MB_ICONINFORMATION, MB_DEFBUTTON1, IDYES, IDNO};
+    let state = match crate::service::registered_state() {
+        Ok(Some(state)) => state,
+        Ok(None) => return Ok(StartupChoice::Desktop),
+        // Preserve silent logon even when the SCM identity is unavailable.
+        Err(_) if login => return Ok(StartupChoice::Exit),
+        Err(error) => {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{MB_YESNO, MB_ICONWARNING, MB_DEFBUTTON2};
+            let title = wide(OsStr::new("Process Monitor — service verification"));
+            let text = wide(OsStr::new(&format!(
+                "The Windows service registration could not be verified. No service operation will be attempted.\n\n{error:#}\n\nYes: open or start a separate desktop session without automatic workload startup. No: cancel."
+            )));
+            return Ok(if unsafe { MessageBoxW(null_mut(), text.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) } == IDYES {
+                StartupChoice::SeparateDesktop
+            } else { StartupChoice::Exit });
+        }
+    };
+    // A login registration must remain silent and must not automatically
+    // create a second supervisor when a service is installed.
+    if login {
+        if open_on_start && state == ServiceState::Running {
+            if let Ok(port) = crate::service::dashboard_port() {
+                if !browser_suppressed() { let _ = open_browser(&format!("http://127.0.0.1:{port}/")); }
+            }
+        }
+        return Ok(StartupChoice::Exit);
+    }
+    let title = wide(OsStr::new("Process Monitor — choose startup mode"));
+    let service_action = match state {
+        ServiceState::Running => "Yes: open the Windows service dashboard (service access token required).",
+        ServiceState::Stopped => "Yes: request starting the Windows service, then open its dashboard (administrator consent and service access token required).",
+        _ => "Yes: open the service dashboard if the service is running; otherwise show its current unavailability.",
+    };
+    let text = wide(OsStr::new(&format!(
+        "A Process Monitor Windows service is already installed.\n\n{service_action}\n\nNo: open the existing desktop monitor or start a separate desktop session on a free port. Managed applications will not start automatically in a new separate session. Do not start the same workloads in both modes.\n\nCancel: exit without changes."
+    )));
+    match unsafe { MessageBoxW(null_mut(), text.as_ptr(), title.as_ptr(), MB_YESNOCANCEL | MB_ICONINFORMATION | MB_DEFBUTTON1) } {
+        IDNO => Ok(StartupChoice::SeparateDesktop),
+        IDYES => {
+            if state == ServiceState::Stopped && !crate::service::request_admin(crate::service::AdminAction::Start)? {
+                return Ok(StartupChoice::Exit);
+            }
+            let port = crate::service::dashboard_port()?;
+            if !browser_suppressed() { open_browser(&format!("http://127.0.0.1:{port}/"))?; }
+            Ok(StartupChoice::Exit)
+        }
+        _ => Ok(StartupChoice::Exit),
+    }
 }
 
 pub fn browser_suppressed() -> bool {

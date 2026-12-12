@@ -73,6 +73,13 @@ fn run(interactive: bool) -> anyhow::Result<()> {
         return service::install(source.as_deref());
     }
     let open_on_start = mode.as_deref() != Some(OsStr::new("--login"));
+    let separate = if interactive {
+        match desktop::choose_startup(mode.is_some(), open_on_start)? {
+            desktop::StartupChoice::Desktop => false,
+            desktop::StartupChoice::SeparateDesktop => true,
+            desktop::StartupChoice::Exit => return Ok(()),
+        }
+    } else { false };
     let config = if interactive { desktop::default_config()? }
         else { PathBuf::from(args.next().context("usage: process-monitor.exe [run|service|install-service|open <absolute config.toml>]")?) };
     ensure!(config.is_absolute() && args.next().is_none(), "absolute config path required; no extra arguments");
@@ -98,7 +105,7 @@ fn run(interactive: bool) -> anyhow::Result<()> {
             if interactive && !desktop::recover_config(&config)? { return Ok(()); }
             diagnostics::initialize(&config)?;
             if interactive {
-                return tray::run(config, lock, open_on_start);
+                return tray::run(config, lock, open_on_start, separate);
             }
             let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
             let (stop, _) = tokio::sync::watch::channel(false);

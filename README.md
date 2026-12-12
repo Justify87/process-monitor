@@ -1,3 +1,4 @@
+<p align="center"><img src="assets/process-monitor.svg" width="100" height="100" alt="Process Monitor logo"></p>
 <h1 align="center">Process Monitor</h1>
 
 <p align="center"><strong>Keep your Windows applications running.</strong><br>
@@ -10,7 +11,7 @@ Manage your local tools from one simple browser dashboard.</p>
 
 ![Real Process Monitor dashboard showing a running test application, live status and process controls](docs/images/dashboard.png)
 
-*Dashboard captured during automated Windows testing.*
+*Sentinel dashboard captured during automated Windows testing with a synthetic test application. Light, Dark and System appearance options are available.*
 
 ## What it does
 
@@ -34,7 +35,7 @@ Keep ComfyUI, local servers and other background applications in one place.
 
 ![Application editor with file and folder selection, arguments and startup options](docs/images/add-application.png)
 
-*Example from the Windows test suite; use your own application paths and arguments.*
+*Sentinel application editor captured during automated Windows testing; use your own application paths and arguments.*
 
 </details>
 
@@ -61,6 +62,8 @@ Normal desktop use does **not** require a service. Set one up only for unattende
 4. Open http://127.0.0.1:8787 (or the configured port) and unlock the separate service dashboard with its token. Add applications manually; the service cannot display file pickers. Use administrator-protected local program paths, working directories and referenced files. Verify access under the selected account.
 5. Enable each application's **Start when monitor starts** option as needed. Back in the desktop **Windows Service** panel, choose **Automatic startup** to start the service at boot.
 
+Once the service is installed, double-clicking Process Monitor offers a choice: open the service dashboard (or explicitly request starting the stopped service), open the existing desktop monitor or start a separate desktop session, or cancel. The service portal requires its own access token. A new separate desktop session uses an automatically chosen free port without changing your saved preference, and skips automatic application startup. Only start distinct workloads. Windows sign-in startup does not create another desktop supervisor while the service is installed; the optional dashboard startup opens the service portal only if it is running.
+
 Desktop applications and credentials are not copied to the service. Setup starts with Manual startup. The same panel can stop or remove the service; removal retains its executable, configuration and logs. Keep both configurations and tokens private.
 
 ## Help
@@ -86,6 +89,6 @@ cargo test --locked
 cargo build --release --locked
 ~~~
 
-[Development rules](AGENTS.md) · [Product contract](.project/PRODUCT.md) · [Release guide](docs/RELEASING.md) · [Windows CI](https://github.com/Justify87/process-monitor/actions/workflows/windows.yml)
+[Development rules](AGENTS.md) · [Product contract](.project/PRODUCT.md) · [Design contract](DESIGN.md) · [Release guide](docs/RELEASING.md) · [Windows CI](https://github.com/Justify87/process-monitor/actions/workflows/windows.yml)
 
 [MIT license](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.txt)

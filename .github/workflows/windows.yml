@@ -22,7 +22,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Release regression tests (no GitHub writes)
+      - name: Verify canonical derived icon (development tooling only)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/icon-tools"
+          "$RUNNER_TEMP/icon-tools/bin/pip" install -r scripts/icon-requirements.txt
+          "$RUNNER_TEMP/icon-tools/bin/python" scripts/generate_icon.py --check
+      - name: Release and resource regression tests (no GitHub writes)
         run: python3 -m unittest discover -s scripts/tests -v
       - name: Validate automatic version assignment against actual locked Cargo project
         run: |
@@ -80,6 +85,12 @@ jobs:
         env:
           WINAPP_CLI_TELEMETRY_OPTOUT: '1'
         run: python scripts/native_desktop.py
+      # Verify the original cold native browser launch before service activation
+      # exercises the already-installed default browser in the UI scenario.
+      - name: Native shell and tray product validation
+        env:
+          WINAPP_CLI_TELEMETRY_OPTOUT: '1'
+        run: python scripts/native_surfaces.py target/release/process-monitor.exe
       - name: No-argument startup and real browser UI
         env:
           WINAPP_CLI_TELEMETRY_OPTOUT: '1'
@@ -91,6 +102,9 @@ jobs:
           name: desktop-ui-evidence
           path: |
             desktop-smoke.png
+            desktop-dashboard-dark.png
+            desktop-unlock.png
+            desktop-empty.png
             desktop-settings.png
             desktop-general.png
             desktop-narrow-dark.png
@@ -99,11 +113,8 @@ jobs:
             desktop-service-untrusted.png
             desktop-service-trusted.png
             desktop-service-installed.png
+            service-dashboard-dark.png
           if-no-files-found: warn
-      - name: Native shell and tray product validation
-        env:
-          WINAPP_CLI_TELEMETRY_OPTOUT: '1'
-        run: python scripts/native_surfaces.py target/release/process-monitor.exe
       - name: Native desktop evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

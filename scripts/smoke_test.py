@@ -122,6 +122,8 @@ def smoke(exe):
         def find(id): return next((e for e in api("/api/processes") if e["id"]==id),{})
         def running(id, previous=None):
             def ready():
+                if proc is not None and proc.poll() is not None:
+                    raise AssertionError(f"Monitor exited before readiness: {proc.returncode:#x}")
                 e=find(id)
                 return e if e.get("phase")=="running" and e.get("root_pid") and e["root_pid"]!=previous else None
             return wait(ready)

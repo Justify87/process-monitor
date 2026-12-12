@@ -117,8 +117,15 @@ impl Owner {
             icon.uID = 1;
             icon.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
             icon.uCallbackMessage = TRAY;
-            icon.hIcon = LoadIconW(instance, 101usize as *const u16);
-            ensure!(!icon.hIcon.is_null(), "embedded Process Monitor icon unavailable");
+            // Load the embedded group at the actual small-icon system metric. Unlike
+            // LoadIconMetric this does not introduce a Common Controls v6 manifest dependency.
+            icon.hIcon = LoadImageW(instance, 101usize as *const u16, IMAGE_ICON,
+                GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0) as HICON;
+            if icon.hIcon.is_null() {
+                let error = std::io::Error::last_os_error();
+                DestroyWindow(hwnd);
+                anyhow::bail!("embedded Process Monitor tray icon unavailable: {error}");
+            }
             icon.szTip[..title.len()].copy_from_slice(&title);
             let owner = Self { hwnd, icon };
             owner.add_icon()?;
@@ -183,7 +190,7 @@ impl Owner {
 }
 impl Drop for Owner {
     fn drop(&mut self) {
-        unsafe { Shell_NotifyIconW(NIM_DELETE, &self.icon); DestroyWindow(self.hwnd); }
+        unsafe { Shell_NotifyIconW(NIM_DELETE, &self.icon); DestroyIcon(self.icon.hIcon); DestroyWindow(self.hwnd); }
     }
 }
 
@@ -198,7 +205,7 @@ fn open(owner: &Owner, url: &str, panel: Option<&str>) {
     }
 }
 
-pub fn run(config: PathBuf, lock: File, open_on_start: bool) -> Result<()> {
+pub fn run(config: PathBuf, lock: File, open_on_start: bool, separate: bool) -> Result<()> {
     let _apartment = Apartment::new()?;
     let owner = Owner::create()?;
     let (tx, mut rx) = watch::channel(false);
@@ -218,7 +225,7 @@ pub fn run(config: PathBuf, lock: File, open_on_start: bool) -> Result<()> {
                 ready_tx.send(url.to_owned()).context("desktop owner exited")?;
                 ensure!(unsafe { PostMessageW(window as HWND, READY, 0, 0) } != 0, "notify desktop readiness");
                 Ok(())
-            }, || { lock.set_len(0)?; Ok(()) }, Some(picker), crate::web::Mode::Desktop))
+            }, || { lock.set_len(0)?; Ok(()) }, Some(picker), crate::web::Mode::Desktop { separate }))
         })();
         unsafe { PostMessageW(window as HWND, DONE, 0, 0); }
         result

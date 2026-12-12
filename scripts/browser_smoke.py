@@ -11,8 +11,8 @@ import tomllib
 import urllib.request
 import urllib.parse
 from playwright.sync_api import sync_playwright, expect
-from smoke_test import wait, desktop_root, protected_object
-from native_surfaces import choose_picker, service_consent
+from smoke_test import wait, desktop_root, protected_object, command, service_state
+from native_surfaces import choose_picker, service_consent, startup_choice, service_portal_activation
 
 exe=Path(sys.argv[1]).resolve()
 def main():
@@ -57,14 +57,60 @@ def main():
         assert proc.poll() is None
         with sync_playwright() as pw:
             browser=pw.chromium.launch(headless=True)
-            page=browser.new_page(viewport={"width":1100,"height":800})
             errors=[]
+            # Capture the locked view in its own context. Navigating only the
+            # fragment of an already loaded document does not rerun startup JS.
+            locked_page=browser.new_page(viewport={"width":1100,"height":800})
+            try:
+                locked_page.on("pageerror",lambda e: errors.append(str(e)))
+                locked_page.goto(url.split("#")[0])
+                expect(locked_page.locator("#login")).to_be_visible()
+                locked_page.screenshot(path="desktop-unlock.png",full_page=True)
+            finally:
+                locked_page.close()
+            page=browser.new_page(viewport={"width":1100,"height":800})
             page.on("pageerror",lambda e: errors.append(str(e)))
             page.goto(url)
             expect(page.locator("#dashboard")).to_be_visible(timeout=15000)
             expect(page.locator("#total")).to_have_text("0")
+            logo=page.locator("img.brand-mark")
+            expect(logo).to_be_visible()
+            expect(logo).to_have_js_property("complete",True)
+            assert logo.evaluate("(img) => img.naturalWidth > 0"), "brand image failed to load"
+            expect(page.locator('link[rel="icon"]')).to_have_attribute("href","/process-monitor.svg")
+            asset=page.request.get(urllib.parse.urljoin(page.url,"/process-monitor.svg"))
+            assert asset.ok and asset.headers["content-type"]=="image/svg+xml"
+            assert asset.body() == (Path(__file__).resolve().parents[1]/"assets/process-monitor.svg").read_bytes()
             assert "#" not in page.url
-            page.get_by_role("button",name="+ Add application").click()
+            theme=page.locator("#theme")
+            expect(theme).to_have_value("system")
+            page.emulate_media(color_scheme="dark")
+            assert page.locator("body").evaluate("(e) => getComputedStyle(e).backgroundColor")=="rgb(17, 19, 32)"
+            theme.select_option("light")
+            assert page.locator("body").evaluate("(e) => getComputedStyle(e).backgroundColor")=="rgb(245, 246, 250)"
+            page.reload()
+            expect(page.locator("#dashboard")).to_be_visible(timeout=15000)
+            expect(theme).to_have_value("light")
+            theme.select_option("system")
+            page.emulate_media(color_scheme="light")
+            assert page.locator("body").evaluate("(e) => getComputedStyle(e).backgroundColor")=="rgb(245, 246, 250)"
+            page.set_viewport_size({"width":320,"height":800})
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "narrow dashboard overflow"
+            page.set_viewport_size({"width":1100,"height":800})
+            page.screenshot(path="desktop-empty.png",full_page=True)
+            page.emulate_media(forced_colors="active", reduced_motion="reduce")
+            theme.focus()
+            page.keyboard.press("Tab")
+            expect(page.locator("#logout")).to_be_focused()
+            assert page.locator("#logout").evaluate("(e) => getComputedStyle(e).outlineStyle")=="solid", "forced-color keyboard focus missing"
+            assert page.locator(".brand").evaluate("(e) => getComputedStyle(e,'::before').maskImage")!="none", "forced-color brand missing"
+            page.emulate_media(forced_colors="none", reduced_motion="no-preference")
+            # Exercise text enlargement separately from the 320px reflow check.
+            page.evaluate("document.documentElement.style.fontSize='200%'")
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "enlarged dashboard text overflows"
+            expect(page.get_by_role("button",name="Add application")).to_be_visible()
+            page.evaluate("document.documentElement.style.removeProperty('font-size')")
+            page.get_by_role("button",name="Add application").click()
             page.locator('[data-key="name"]').fill("Ping from UI")
             system=Path(os.environ["SystemRoot"])/"System32"
             # Actual product cross-layer native path selection and cancellation.
@@ -96,7 +142,7 @@ def main():
             page.locator('[data-key="cwd"]').fill(str(system))
             expect(page.locator('[data-key="cwd"]')).to_have_value(str(system))
             for argument in ["-n","120","127.0.0.1"]:
-                page.get_by_role("button",name="+ Argument").click()
+                page.get_by_role("button",name="Add argument").click()
                 page.locator("[data-arg]").last.fill(argument)
             page.screenshot(path="desktop-settings.png",full_page=True)
             page.get_by_role("button",name="Save application").click()
@@ -104,6 +150,9 @@ def main():
             page.get_by_role("button",name="Start",exact=True).click()
             expect(page.locator("#running")).to_have_text("1",timeout=10000)
             page.screenshot(path="desktop-smoke.png",full_page=True)
+            theme.select_option("dark")
+            page.screenshot(path="desktop-dashboard-dark.png",full_page=True)
+            theme.select_option("system")
             page.reload()
             expect(page.locator("#running")).to_have_text("1",timeout=10000)
             page.once("dialog",lambda dialog:dialog.accept())
@@ -195,9 +244,12 @@ def main():
             page.get_by_role("button",name="Applications",exact=True).click()
             page.set_viewport_size({"width":390,"height":844})
             page.emulate_media(color_scheme="dark")
-            page.get_by_role("button",name="+ Add application").click()
+            page.get_by_role("button",name="Add application").click()
             expect(page.locator("#editor-panel")).to_be_visible()
             assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+            page.set_viewport_size({"width":320,"height":844})
+            assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"), "320px editor overflow"
+            page.set_viewport_size({"width":390,"height":844})
             page.screenshot(path="desktop-narrow-dark.png",full_page=True)
             page.get_by_role("button",name="Back to applications").click()
             page.set_viewport_size({"width":1100,"height":800})
@@ -224,6 +276,8 @@ def main():
             page.once("dialog",lambda dialog:dialog.accept())
             page.get_by_role("button",name="Exit monitor").click()
             assert proc.wait(timeout=15)==0
+            # Keep the occupied-port fixture until the staging desktop has
+            # bound a different port, leaving 8787 free for the actual service.
             # Actual service consent wiring needs a trusted operator-staged
             # copy of the exact tested EXE. The service-specific OS contracts
             # are independently owned by the native integration tests.
@@ -235,10 +289,14 @@ def main():
             assert not product.exists()
             assert subprocess.run(["sc.exe","query","ProcessMonitor"],capture_output=True).returncode==1060
             protected_object(stage)
+            activation=None
             try:
                 protected_object(image,exe.read_bytes())
                 proc=subprocess.Popen([str(image)],env=env)
-                page.goto(wait(ready))
+                staged_url=wait(ready)
+                assert urllib.parse.urlsplit(staged_url).port != 8787
+                blocker.close()
+                page.goto(staged_url)
                 expect(page.locator("#dashboard")).to_be_visible(timeout=15000)
                 page.get_by_role("button",name="Windows Service",exact=True).click()
                 expect(page.locator("#service-state")).to_have_text("Not installed")
@@ -263,6 +321,128 @@ def main():
                 expect(page.get_by_role("button",name="Start service")).to_be_enabled()
                 expect(page.get_by_role("button",name="Stop service")).to_be_disabled()
                 page.screenshot(path="desktop-service-installed.png",full_page=True)
+                # Read only the disposable, administrator-protected fixture's
+                # actual service credential. Never put it in a URL or capture.
+                service_config=tomllib.loads((product/"data"/"config.toml").read_text(encoding="utf-8"))
+                service_url=f"http://127.0.0.1:{service_config['port']}/"
+                assert service_config["port"]==8787, "unexpected fresh service port"
+                # Exercise the actual startup chooser against the installed,
+                # stopped service; no silent service start on cancellation.
+                activation=subprocess.Popen([str(image)],env=env)
+                startup_choice(activation.pid,"Yes","startup-stopped-service-cancel")
+                service_consent([image,product/"process-monitor.exe"],"startup-service-start-cancel","No")
+                assert activation.wait(timeout=15)==0 and service_state()==1
+                activation=subprocess.Popen([str(image)],env=env)
+                startup_choice(activation.pid,"Yes","startup-stopped-service")
+                service_consent([image,product/"process-monitor.exe"],"startup-service-start","Yes")
+                assert activation.wait(timeout=35)==0
+                assert service_state()==4
+                # Running service choice must really open the native default
+                # browser at the SCM-owned port, without a credential fragment.
+                service_portal_activation(image,service_config["port"],env)
+                def service_ready():
+                    with urllib.request.urlopen(service_url,timeout=1) as response:
+                        return response.status==200
+                wait(service_ready)
+                service_page=browser.new_page(viewport={"width":1100,"height":800})
+                try:
+                    service_page.on("pageerror",lambda e: errors.append(str(e)))
+                    service_page.goto(service_url)
+                    expect(service_page.locator("#login")).to_be_visible()
+                    service_page.locator("#token").fill(service_config["token"])
+                    service_page.get_by_role("button",name="Connect",exact=True).click()
+                    expect(service_page.locator("#dashboard")).to_be_visible(timeout=15000)
+                    assert service_page.locator("#token").input_value()=="", "service login field was not cleared"
+                    expect(service_page.locator("#quit")).to_be_hidden()
+                    expect(service_page.locator("#total")).to_have_text("0")
+                    service_page.locator("#theme").select_option("dark")
+                    service_page.screenshot(path="service-dashboard-dark.png",full_page=True)
+                    service_page.get_by_role("button",name="Add application").click()
+                    expect(service_page.locator("#editor-panel")).to_be_visible()
+                    expect(service_page.get_by_role("button",name="Browse application…")).to_have_count(0)
+                    expect(service_page.get_by_role("button",name="Browse folder…")).to_have_count(0)
+                    service_page.get_by_role("button",name="Back to applications").click()
+                    service_page.get_by_role("button",name="Settings",exact=True).click()
+                    expect(service_page.locator("#startup-settings")).to_be_hidden()
+                    expect(service_page.locator("#port")).to_have_value(str(service_config["port"]))
+                    service_page.get_by_role("button",name="Windows Service",exact=True).click()
+                    expect(service_page.locator("#service-controls")).to_be_hidden()
+                    expect(service_page.locator("#service-setup")).to_be_hidden()
+                    service_page.get_by_role("button",name="Diagnostics",exact=True).click()
+                    expect(service_page.locator("#open-data")).to_be_hidden()
+                    service_page.get_by_role("button",name="About",exact=True).click()
+                    expect(service_page.locator("#about-version")).to_contain_text("Version ")
+                    # Choosing Desktop again reuses its existing owner.
+                    record=lock.read_bytes()
+                    activation=subprocess.Popen([str(image)],env=env)
+                    startup_choice(activation.pid,"No","startup-existing-desktop")
+                    assert activation.wait(timeout=15)==0 and lock.read_bytes()==record
+                    assert proc.poll() is None and service_state()==4
+                    # Use the product's actual editor and TOML serializer.
+                    # Appending [[process]] to a serialized empty process=[]
+                    # would redefine the existing TOML key and trigger recovery.
+                    page.get_by_role("button",name="Applications",exact=True).click()
+                    page.get_by_role("button",name="Add application").click()
+                    page.locator('[data-key="name"]').fill("Parallel check")
+                    page.locator('[data-key="program"]').fill(str(system/"PING.EXE"))
+                    page.locator('[data-key="cwd"]').fill(str(system))
+                    for argument in ["-n","120","127.0.0.1"]:
+                        page.get_by_role("button",name="Add argument").click()
+                        page.locator("[data-arg]").last.fill(argument)
+                    page.locator('[data-key="autostart"]').check()
+                    page.locator('[data-key="autorestart"]').check()
+                    page.get_by_role("button",name="Save application").click()
+                    expect(page.get_by_role("heading",name="Parallel check")).to_be_visible()
+                    expect(page.locator(".phase.stopped")).to_have_text("Stopped")
+                    seeded=tomllib.loads(path.read_text(encoding="utf-8"))
+                    assert seeded["port"]==8787 and len(seeded["process"])==1
+                    assert seeded["process"][0]["autostart"] and seeded["process"][0]["autorestart"]
+                    # Exit only the old desktop. Exercise clean activation while
+                    # the service stays live and continues owning its port.
+                    page.once("dialog",lambda dialog:dialog.accept())
+                    page.get_by_role("button",name="Exit monitor").click()
+                    assert proc.wait(timeout=15)==0
+                    page.close()
+                    saved=path.read_bytes()
+                    activation=subprocess.Popen([str(image)],env=env)
+                    startup_choice(activation.pid,"Cancel","startup-cancel")
+                    assert activation.wait(timeout=15)==0
+                    assert path.read_bytes()==saved and service_state()==4
+                    assert not lock.read_text(encoding="utf-8").strip(), "unexpected second monitor"
+                    for login in ("--login","--login-dashboard"):
+                        activation=subprocess.Popen([str(image),login],env=env)
+                        assert activation.wait(timeout=15)==0
+                        assert not lock.read_text(encoding="utf-8").strip()
+                        assert path.read_bytes()==saved and service_state()==4
+                    # Explicit parallel startup must leave the saved workload
+                    # idle and preserve the exact product-generated configuration.
+                    separate_config=saved
+                    proc=subprocess.Popen([str(image)],env=env)
+                    startup_choice(proc.pid,"No","startup-separate-desktop")
+                    separate_url=wait(ready)
+                    assert int(lock.read_text(encoding="utf-8").splitlines()[1])==proc.pid
+                    assert urllib.parse.urlsplit(separate_url).port != service_config["port"]
+                    page=browser.new_page(viewport={"width":1100,"height":800})
+                    page.on("pageerror",lambda e: errors.append(str(e)))
+                    page.goto(separate_url)
+                    expect(page.locator("#dashboard")).to_be_visible(timeout=15000)
+                    expect(page.locator("#separate-session")).to_be_visible()
+                    expect(page.locator("#running")).to_have_text("0")
+                    expect(page.locator("#total")).to_have_text("1")
+                    expect(page.locator(".phase.stopped")).to_have_text("Stopped")
+                    # An ordinary refresh must not launch the configured workload.
+                    page.reload()
+                    expect(page.locator("#separate-session")).to_be_visible(timeout=15000)
+                    expect(page.locator(".phase.stopped")).to_have_text("Stopped")
+                    assert path.read_bytes()==separate_config and service_state()==4
+                    page.get_by_role("button",name="Windows Service",exact=True).click()
+                    expect(page.locator("#service-state")).to_have_text("Running")
+                    assert not errors, errors
+                    print("Installed-service startup choices, credential-free portal, separate desktop and silent login verified",flush=True)
+                finally:
+                    service_page.close()
+                    command("sc.exe","stop","ProcessMonitor")
+                    wait(lambda:service_state()==1)
                 act(page.get_by_role("button",name="Remove service"),"service-remove","Yes")
                 expect(page.locator("#service-state")).to_have_text("Not installed")
                 page.once("dialog",lambda dialog:dialog.accept())
@@ -270,6 +450,8 @@ def main():
                 assert proc.wait(timeout=15)==0
                 print("Browser-triggered native service consent, credential cancellation, installation and removal verified",flush=True)
             finally:
+                if activation is not None and activation.poll() is None:
+                    activation.kill();activation.wait(timeout=10)
                 if proc.poll() is None: proc.kill();proc.wait(timeout=10)
                 if product.exists():
                     if subprocess.run(["sc.exe","query","ProcessMonitor"],capture_output=True).returncode!=1060:
