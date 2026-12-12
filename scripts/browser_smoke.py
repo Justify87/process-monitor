@@ -266,6 +266,60 @@ def main():
             page.once("dialog",lambda dialog:dialog.accept())
             page.get_by_role("button",name="Remove",exact=True).click()
             expect(page.locator("#total")).to_have_text("0",timeout=10000)
+            # Real BAT/ConPTY workload: write well beyond a pipe buffer with
+            # no browser consumer, then replay native colors and cursor updates.
+            terminal_script=root/"terminal-fixture.py"
+            terminal_script.write_text(
+                "import ctypes,sys,time\n"
+                "k=ctypes.windll.kernel32\n"
+                "k.GetStdHandle.restype=ctypes.c_void_p\n"
+                "k.GetConsoleWindow.restype=ctypes.c_void_p\n"
+                "ctypes.windll.user32.IsWindowVisible.argtypes=[ctypes.c_void_p]\n"
+                "assert sys.stdout.isatty() and not ctypes.windll.user32.IsWindowVisible(k.GetConsoleWindow())\n"
+                "k.GetConsoleMode.argtypes=[ctypes.c_void_p,ctypes.POINTER(ctypes.c_uint32)]\n"
+                "k.SetConsoleMode.argtypes=[ctypes.c_void_p,ctypes.c_uint32]\n"
+                "h=k.GetStdHandle(-11);mode=ctypes.c_uint32()\n"
+                "assert k.GetConsoleMode(h,ctypes.byref(mode)) and k.SetConsoleMode(h,mode.value|4)\n"
+                "for i in range(2500): print(f'{i:05d} '+('conpty output '*7))\n"
+                "print('\\x1b[31mRED_MARKER\\x1b[0m',flush=True)\n"
+                "print('PROGRESS 10%',end='',flush=True);time.sleep(.2)\n"
+                "print('\\rPROGRESS 100%',flush=True)\n"
+                "print('TERMINAL_DONE \\u00fc \\u96ea \\U0001f680',flush=True)\n",encoding="utf-8")
+            batch=root/"terminal-fixture.bat"
+            batch.write_text('@echo off\n"'+sys.executable+'" "'+str(terminal_script)+'"\nexit /b %errorlevel%\n',encoding="utf-8")
+            page.get_by_role("button",name="Add application").click()
+            page.locator('[data-key="name"]').fill("Terminal fixture")
+            page.locator('[data-key="program"]').fill(str(batch))
+            page.locator('[data-key="cwd"]').fill(str(root))
+            page.get_by_role("button",name="Save application").click()
+            expect(page.get_by_role("heading",name="Terminal fixture")).to_be_visible()
+            before_streams=len(terminal_requests)
+            page.get_by_role("button",name="Start",exact=True).click()
+            # The root can finish before the next status refresh; require an
+            # observed successful exit and the full output end marker.
+            page.wait_for_function("""async token => {
+              const res=await fetch('/api/processes',{headers:{Authorization:'Bearer '+token}});
+              const rows=await res.json();
+              return rows.some(p=>p.name==='Terminal fixture'&&p.phase==='exited'&&p.last_exit===0);
+            }""",arg=url.split("#")[1],timeout=30000)
+            assert len(terminal_requests)==before_streams,"closed console opened a stream"
+            page.get_by_role("button",name="Console",exact=True).click()
+            expect(page.locator("#console-status")).to_contain_text("Live",timeout=10000)
+            expect(page.locator("#console-terminal .xterm-rows")).to_contain_text("TERMINAL_DONE",timeout=20000)
+            expect(page.locator("#console-terminal .xterm-rows")).to_contain_text("PROGRESS 100%")
+            expect(page.locator("#console-terminal .xterm-rows")).not_to_contain_text("PROGRESS 10%")
+            expect(page.locator("#console-terminal .xterm-rows .xterm-fg-1").filter(has_text="RED_MARKER")).to_be_visible()
+            page.screenshot(path="desktop-console-vt.png",full_page=True)
+            processes=tomllib.loads(path.read_text(encoding="utf-8"))["process"]
+            fixture=next(p for p in processes if p["name"]=="Terminal fixture")
+            response=page.request.get(urllib.parse.urljoin(page.url,"/api/processes/"+fixture["id"]+"/console/download"),headers={"Authorization":"Bearer "+url.split("#")[1]})
+            assert response.ok
+            transcript=response.body()
+            assert len(transcript)>32768 and "TERMINAL_DONE \u00fc \u96ea \U0001f680".encode("utf-8") in transcript, "high-volume terminal transcript was truncated"
+            page.get_by_role("button",name="Applications",exact=True).click()
+            page.once("dialog",lambda dialog:dialog.accept())
+            page.get_by_role("button",name="Remove",exact=True).click()
+            expect(page.locator("#total")).to_have_text("0",timeout=10000)
             persisted=tomllib.loads(path.read_text(encoding="utf-8"))
             assert persisted.get("process",[])==[] and persisted["debug"] is True
             assert not errors, errors

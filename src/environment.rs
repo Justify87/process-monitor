@@ -34,8 +34,9 @@ impl Drop for Inherited {
 pub fn block(env: &BTreeMap<String,String>) -> Result<Option<Vec<u16>>> {
     if env.is_empty() { return Ok(None); } // exact Windows inheritance when no overrides
     validate(env)?;
-    let inherited = Inherited(unsafe { GetEnvironmentStringsW() });
-    ensure!(!inherited.0.is_null(), "GetEnvironmentStringsW failed");
+    let ptr = unsafe { GetEnvironmentStringsW() };
+    ensure!(!ptr.is_null(), "GetEnvironmentStringsW failed");
+    let inherited = Inherited(ptr);
     let mut rows: Vec<(Vec<u16>, Vec<u16>)> = Vec::new();
     // Windows owns a double-NUL-terminated block. Keep its drive-current-
     // directory entries (=C:=...) and raw UTF-16 values, including surrogates.

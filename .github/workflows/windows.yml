@@ -113,6 +113,7 @@ jobs:
             desktop-about.png
             desktop-diagnostics.png
             desktop-console.png
+            desktop-console-vt.png
             desktop-service-untrusted.png
             desktop-service-trusted.png
             desktop-service-installed.png
