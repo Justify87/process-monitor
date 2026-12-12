@@ -7,12 +7,13 @@ use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::PathBuf, ptr::null,
     sync::{Arc, Condvar, Mutex, atomic::{AtomicUsize, Ordering}},
-    thread::{self, JoinHandle},
+    thread::{self, JoinHandle}, time::Duration,
+    os::windows::thread::JoinHandleExt,
 };
 use tokio::sync::watch;
 use windows_sys::Win32::{
     Foundation::HANDLE,
-    System::{Console::{ClosePseudoConsole, CreatePseudoConsole, COORD, HPCON}, Pipes::CreatePipe},
+    System::{Console::{ClosePseudoConsole, CreatePseudoConsole, COORD, HPCON}, Pipes::CreatePipe, IO::CancelSynchronousIo, Threading::WaitForSingleObject},
 };
 pub const COLS: i16 = 120;
 pub const ROWS: i16 = 30;
@@ -23,7 +24,7 @@ static WINDOWS: AtomicUsize = AtomicUsize::new(0);
 struct Permit;
 impl Permit {
     fn acquire() -> Option<Self> {
-        WINDOWS.fetch_update(Ordering::AcqRel, Ordering::Acquire,
+        WINDOWS.try_update(Ordering::AcqRel, Ordering::Acquire,
             |n| (n < MAX_WINDOWS).then_some(n + 1)).ok().map(|_| Self)
     }
 }
@@ -256,18 +257,50 @@ impl Terminal {
     }
     pub fn release_endpoints(&mut self) { self.endpoints.take(); }
 }
+// Native wait is event-driven on the normal path. Only an observed stalled
+// worker enters the cancellation path. Cancellation is a request, never proof:
+// ownership stays here until the actual thread exits and is joined.
+fn join_io(worker: JoinHandle<()>, stage: &str, updates: &Output, recording: bool) {
+    let raw = JoinHandleExt::as_raw_handle(&worker);
+    if unsafe { WaitForSingleObject(raw, 2000) } != 0 {
+        tracing::warn!(stage, "terminal I/O did not complete; requesting cancellation");
+        updates.send_modify(|s| {
+            let message = Some(format!("Terminal {stage} stalled; cancellation requested"));
+            if recording { s.recording_error = message; } else { s.error = message; }
+        });
+        while !worker.is_finished() {
+            if unsafe { CancelSynchronousIo(raw) } == 0 {
+                let error = io::Error::last_os_error();
+                // ERROR_NOT_FOUND can race the next I/O or actual completion.
+                if error.raw_os_error() != Some(1168) {
+                    tracing::debug!(stage, error=%error, "terminal cancellation request did not complete");
+                }
+            }
+            match unsafe { WaitForSingleObject(raw, 250) } {
+                0 => break,
+                258 => {}
+                _ => thread::sleep(Duration::from_millis(250)),
+            }
+        }
+    }
+    if worker.join().is_err() {
+        tracing::error!(stage, "terminal I/O worker panicked");
+        updates.send_modify(|s| {
+            let message = Some(format!("Terminal {stage} worker failed"));
+            if recording { s.recording_error = message; } else { s.error = message; }
+        });
+    }
+}
 impl Drop for Terminal {
     fn drop(&mut self) {
         self.release_endpoints();
         // Keep the independent reader alive through synchronous close on older Windows.
         unsafe { ClosePseudoConsole(self.handle); }
-        if let Some(reader) = self.reader.take() {
-            if reader.join().is_err() { tracing::error!("terminal output reader panicked"); }
-        }
-        if let Some(recorder) = self.recorder.take() {
-            if recorder.join().is_err() { tracing::error!("terminal recorder panicked"); }
-        }
-        if let Some(capture) = self.capture.take() { capture.finish(); capture.retire(); }
+        if let Some(reader) = self.reader.take() { join_io(reader, "reader", &self.updates, false); }
+        // Even a failed reader must wake the recorder before its join.
+        if let Some(capture) = &self.capture { capture.finish(); }
+        if let Some(recorder) = self.recorder.take() { join_io(recorder, "recorder", &self.updates, true); }
+        if let Some(capture) = self.capture.take() { capture.retire(); }
         self.history.deactivate(&self.session_id);
         self.updates.send_modify(|s| { s.ended = true; s.finalized = true; });
     }
@@ -290,6 +323,30 @@ mod tests {
         }
         c.finish();
         assert!(matches!(c.read(12), ReadWindow::End));
+    }
+    #[test]
+    fn native_synchronous_pipe_read_cancellation_completes() {
+        let (reader, writer) = pipe().unwrap();
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let task = thread::spawn(move || {
+            let mut file = File::from(reader);
+            entered.send(()).unwrap();
+            file.read(&mut [0u8; 1])
+        });
+        waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+        let raw = JoinHandleExt::as_raw_handle(&task);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !task.is_finished() && std::time::Instant::now() < deadline {
+            unsafe { CancelSynchronousIo(raw); }
+            unsafe { WaitForSingleObject(raw, 25); }
+        }
+        // Close only after verifying cancellation completion, or to unblock
+        // a failed fixture before reporting the failure.
+        let completed = task.is_finished();
+        drop(writer);
+        let result = task.join().unwrap();
+        assert!(completed, "native cancellation did not complete");
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(995));
     }
     #[test]
     fn zero_capacity_still_advances_and_finishes() {

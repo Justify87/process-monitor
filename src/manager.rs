@@ -17,7 +17,7 @@ static LIFECYCLE_WORKERS: AtomicUsize = AtomicUsize::new(0);
 struct LifecyclePermit;
 impl LifecyclePermit {
     fn acquire() -> Option<Self> {
-        LIFECYCLE_WORKERS.fetch_update(Ordering::AcqRel, Ordering::Acquire,
+        LIFECYCLE_WORKERS.try_update(Ordering::AcqRel, Ordering::Acquire,
             |n| (n < MAX_LIFECYCLE_WORKERS).then_some(n + 1)).ok().map(|_| Self)
     }
 }

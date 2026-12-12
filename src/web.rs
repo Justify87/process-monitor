@@ -719,9 +719,16 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
     tracing::info!("monitor stopping");
     let status_result = stopping();
     let cleanup = shutdown_entries(&mut entries).await;
-    // Kill-on-close remains the fallback if a job cannot be verified in time.
+    if let Err(error) = cleanup {
+        // A noncancelable native fault is a failed shutdown, not a successful
+        // detached worker. Keep the generation owners and directory lock
+        // alive until the process exits, which closes every owned job handle.
+        tracing::error!(error=%error, "shutdown deadline exceeded; terminating monitor with failure");
+        eprintln!("{error:#}");
+        std::process::exit(1);
+    }
     drop(entries);
-    result.and(status_result).and(cleanup)
+    result.and(status_result)
 }
 
 async fn confirm_ready(app: &App) -> Result<()> {
