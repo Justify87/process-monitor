@@ -428,7 +428,7 @@ $('copy-log').onclick=()=>exclusive('Copying log…',async()=>{await navigator.c
 $('quit').onclick=()=>{
   if(busy||!confirm('Exit Process Monitor and stop all managed applications?'+(dirty()?' Unsaved changes will be discarded.':'')))return;
   exclusive('Requesting shutdown…',async()=>{
-    await request('/api/quit','POST');closing=true;clearDraft();remember('');$('dashboard').hidden=true;$('logout').hidden=true;$('login').hidden=true;
+    await request('/api/quit','POST');closing=true;clearDraft();remember('');$('dashboard').hidden=true;$('logout').hidden=true;$('login').hidden=true;$('separate-session').hidden=true;
     connection('Shutdown requested','warning');notice('Shutdown requested. Process Monitor will stop its managed applications and exit. Open the EXE again to reconnect.');
   });
 };

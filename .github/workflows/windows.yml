@@ -85,6 +85,12 @@ jobs:
         env:
           WINAPP_CLI_TELEMETRY_OPTOUT: '1'
         run: python scripts/native_desktop.py
+      # Verify the original cold native browser launch before service activation
+      # exercises the already-installed default browser in the UI scenario.
+      - name: Native shell and tray product validation
+        env:
+          WINAPP_CLI_TELEMETRY_OPTOUT: '1'
+        run: python scripts/native_surfaces.py target/release/process-monitor.exe
       - name: No-argument startup and real browser UI
         env:
           WINAPP_CLI_TELEMETRY_OPTOUT: '1'
@@ -109,10 +115,6 @@ jobs:
             desktop-service-installed.png
             service-dashboard-dark.png
           if-no-files-found: warn
-      - name: Native shell and tray product validation
-        env:
-          WINAPP_CLI_TELEMETRY_OPTOUT: '1'
-        run: python scripts/native_surfaces.py target/release/process-monitor.exe
       - name: Native desktop evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

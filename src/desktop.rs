@@ -131,7 +131,16 @@ pub fn choose_startup(login: bool, open_on_start: bool) -> Result<StartupChoice>
         Ok(None) => return Ok(StartupChoice::Desktop),
         // Preserve silent logon even when the SCM identity is unavailable.
         Err(_) if login => return Ok(StartupChoice::Exit),
-        Err(error) => return Err(error).context("Cannot verify the Process Monitor Windows service. Inspect the registration in Windows Services."),
+        Err(error) => {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{MB_YESNO, MB_ICONWARNING, MB_DEFBUTTON2};
+            let title = wide(OsStr::new("Process Monitor — service verification"));
+            let text = wide(OsStr::new(&format!(
+                "The Windows service registration could not be verified. No service operation will be attempted.\n\n{error:#}\n\nYes: open or start a separate desktop session without automatic workload startup. No: cancel."
+            )));
+            return Ok(if unsafe { MessageBoxW(null_mut(), text.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) } == IDYES {
+                StartupChoice::SeparateDesktop
+            } else { StartupChoice::Exit });
+        }
     };
     // A login registration must remain silent and must not automatically
     // create a second supervisor when a service is installed.
