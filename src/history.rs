@@ -140,7 +140,7 @@ impl History {
     pub fn open(root: PathBuf, limit_mib: u64) -> Arc<Self> {
         Self::open_limits(root, limit_mib * MIB, MAX_RECORDS)
     }
-    fn open_limits(root: PathBuf, limit: u64, count_limit: usize) -> Arc<Self> {
+    pub(crate) fn open_limits(root: PathBuf, limit: u64, count_limit: usize) -> Arc<Self> {
         let mut catalog = Catalog::default();
         let recovered = (|| -> Result<()> {
             let parent = root.parent().context("missing terminal store parent")?;

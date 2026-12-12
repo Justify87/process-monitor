@@ -103,16 +103,29 @@ def current_tray(label, still_running):
                     return item["hwnd"]
         return None
 
-    # An open overflow can survive the preceding owner. Its Win32 window
-    # visibility is not the toggle state. Reuse an actual visible icon, or
-    # open the closed surface once; never force an unrelated close/reopen.
-    if toggle["name"].endswith("Hide"):
-        return until(overflow, "actual product tray icon missing from open overflow")
-    cli(label + "-overflow-open", "ui", "click", toggle["selector"],
-        "-w", str(taskbar), "--json")
-    return until(lambda: overflow() or
-                 (taskbar if search_icon(taskbar, name, label + "-taskbar-search") else None),
-                 "actual product tray icon not found")
+    # Browser/menu transitions can dismiss the overflow or move an icon
+    # between surfaces. Observe both surfaces and the current toggle state,
+    # rather than assuming a previous UIA observation remains valid.
+    clicked_closed = False
+    def locate():
+        nonlocal clicked_closed
+        require(still_running(), "actual desktop owner exited")
+        require(find_window("Shell_TrayWnd", None) == taskbar, "taskbar replaced during tray lookup")
+        if search_icon(taskbar, name, label + "-taskbar-search"):
+            return taskbar
+        found = overflow()
+        if found:
+            return found
+        current = search_icon(taskbar, "Show Hidden Icons", label + "-overflow-state")
+        if current:
+            if current["name"].endswith("Hide"):
+                clicked_closed = False
+            elif not clicked_closed:
+                cli(label + "-overflow-open", "ui", "click", current["selector"],
+                    "-w", str(taskbar), "--json")
+                clicked_closed = True
+        return None
+    return until(locate, "actual product tray icon not found on either observed surface")
 
 
 def restart_explorer():

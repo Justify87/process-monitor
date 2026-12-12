@@ -290,15 +290,21 @@ fn join_io(worker: JoinHandle<()>, stage: &str, updates: &Output, recording: boo
         });
     }
 }
+// The same ordering is exercised with a synchronous-close fixture: the
+// close operation may wait for output consumption, so joining comes after it.
+fn drain_and_join(close: impl FnOnce(), reader: Option<JoinHandle<()>>,
+    recorder: Option<JoinHandle<()>>, capture: Option<&Capture>, updates: &Output) {
+    close();
+    if let Some(reader) = reader { join_io(reader, "reader", updates, false); }
+    if let Some(capture) = capture { capture.finish(); }
+    if let Some(recorder) = recorder { join_io(recorder, "recorder", updates, true); }
+}
 impl Drop for Terminal {
     fn drop(&mut self) {
         self.release_endpoints();
-        // Keep the independent reader alive through synchronous close on older Windows.
-        unsafe { ClosePseudoConsole(self.handle); }
-        if let Some(reader) = self.reader.take() { join_io(reader, "reader", &self.updates, false); }
-        // Even a failed reader must wake the recorder before its join.
-        if let Some(capture) = &self.capture { capture.finish(); }
-        if let Some(recorder) = self.recorder.take() { join_io(recorder, "recorder", &self.updates, true); }
+        let handle = self.handle;
+        drain_and_join(|| unsafe { ClosePseudoConsole(handle) }, self.reader.take(),
+            self.recorder.take(), self.capture.as_deref(), &self.updates);
         if let Some(capture) = self.capture.take() { capture.retire(); }
         self.history.deactivate(&self.session_id);
         self.updates.send_modify(|s| { s.ended = true; s.finalized = true; });
@@ -346,6 +352,53 @@ mod tests {
         let result = task.join().unwrap();
         assert!(completed, "native cancellation did not complete");
         assert_eq!(result.unwrap_err().raw_os_error(), Some(995));
+    }
+    #[test]
+    fn synchronous_close_can_wait_for_final_output_before_reader_join() {
+        let (reader, writer) = pipe().unwrap();
+        let capture = Arc::new(Capture::new());
+        let target = capture.clone();
+        let (done, consumed) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            let mut reader = File::from(reader);
+            let mut bytes = [0; 5];
+            reader.read_exact(&mut bytes).unwrap();
+            target.push(&bytes);
+            done.send(()).unwrap();
+        });
+        drain_and_join(move || {
+            let mut writer = File::from(writer);
+            writer.write_all(b"final").unwrap();
+            consumed.recv_timeout(Duration::from_secs(2)).unwrap();
+        }, Some(worker), None, Some(&capture), &output());
+        match capture.read(0) {
+            ReadWindow::Data(bytes, skip) => assert_eq!(&bytes[skip..], b"final"),
+            _ => panic!("missing final output"),
+        }
+        assert!(matches!(capture.read(5), ReadWindow::End));
+    }
+    #[test]
+    fn quota_limit_preserves_exact_prefix_and_remaining_live_bytes() {
+        let root = std::env::temp_dir().join(format!("pm-limit-{}", crate::config::random_token().unwrap()));
+        let history = History::open_limits(root.clone(), 32, 2);
+        let session = Session::new("e".repeat(64), "quota", "Quota fixture");
+        let capture = Capture { window: Mutex::new(Window::default()), changed: Condvar::new(),
+            capacity: 64, permit: Mutex::new(None) };
+        let payload = [b'x'; 40];
+        capture.push(&payload);
+        capture.finish();
+        let updates = output();
+        assert!(record(&history, session.clone(), &capture, &updates).is_err());
+        assert_eq!(updates.borrow().committed, 32);
+        assert_eq!(history.sessions()[0].recording, Recording::Limited);
+        assert_eq!(std::fs::read(history.path(&session.id)).unwrap(), payload[..32]);
+        match capture.read(32) {
+            ReadWindow::Data(bytes, skip) => assert_eq!(&bytes[skip..], &payload[32..]),
+            _ => panic!("quota must not truncate live bytes"),
+        }
+        history.deactivate(&session.id);
+        drop(history);
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn zero_capacity_still_advances_and_finishes() {
