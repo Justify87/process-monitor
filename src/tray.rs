@@ -9,7 +9,7 @@ use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM, POINT},
     System::{Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED},
         LibraryLoader::GetModuleHandleW},
-    UI::{Controls::{LoadIconMetric, LIM_SMALL}, Shell::{Shell_NotifyIconW, NOTIFYICONDATAW, NIM_ADD, NIM_DELETE, NIM_SETVERSION,
+    UI::{Shell::{Shell_NotifyIconW, NOTIFYICONDATAW, NIM_ADD, NIM_DELETE, NIM_SETVERSION,
         NIF_MESSAGE, NIF_ICON, NIF_TIP, NIF_SHOWTIP, NIN_SELECT, NOTIFYICON_VERSION_4},
         WindowsAndMessaging::*},
 };
@@ -117,11 +117,14 @@ impl Owner {
             icon.uID = 1;
             icon.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
             icon.uCallbackMessage = TRAY;
-            let result = LoadIconMetric(instance, 101usize as *const u16, LIM_SMALL, &mut icon.hIcon);
-            if result != 0 || icon.hIcon.is_null() {
-                if !icon.hIcon.is_null() { DestroyIcon(icon.hIcon); }
+            // Load the embedded group at the actual small-icon system metric. Unlike
+            // LoadIconMetric this does not introduce a Common Controls v6 manifest dependency.
+            icon.hIcon = LoadImageW(instance, 101usize as *const u16, IMAGE_ICON,
+                GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0) as HICON;
+            if icon.hIcon.is_null() {
+                let error = std::io::Error::last_os_error();
                 DestroyWindow(hwnd);
-                anyhow::bail!("embedded Process Monitor tray icon unavailable (HRESULT {result:#x})");
+                anyhow::bail!("embedded Process Monitor tray icon unavailable: {error}");
             }
             icon.szTip[..title.len()].copy_from_slice(&title);
             let owner = Self { hwnd, icon };

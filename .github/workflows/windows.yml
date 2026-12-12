@@ -96,6 +96,9 @@ jobs:
           name: desktop-ui-evidence
           path: |
             desktop-smoke.png
+            desktop-dashboard-dark.png
+            desktop-unlock.png
+            desktop-empty.png
             desktop-settings.png
             desktop-general.png
             desktop-narrow-dark.png

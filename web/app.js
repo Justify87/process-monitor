@@ -132,8 +132,9 @@ function render(items){
     const row=el('article',undefined,'process'),info=el('div',undefined,'info'),title=el('div',undefined,'process-title'),controls=el('div',undefined,'controls');
     const status=withIcon(el('span',phases[p.phase]||p.phase,'phase '+p.phase),phaseIcons[p.phase]||'unknown');
     title.append(el('h3',p.name),status);
-    info.append(title,el('p','Root PID: '+(p.root_pid??'—')+' · Tree: '+(p.active_processes??'—')+' · Uptime: '+uptime(p.uptime_seconds),'muted'),
-      el('p','Last root exit: '+(p.last_exit??'—')+' · Auto-restart: '+(p.autorestart?'On ('+p.retries+'/5)':'Off'),'muted'));
+    const recovery=el('span','Auto-restart: '+(p.autorestart?'On ('+p.retries+'/5)':'Off'),p.autorestart?'recovery':'');
+    const history=el('p','Last root exit: '+(p.last_exit??'—')+' · ','muted');history.append(recovery);
+    info.append(title,el('p','Root PID: '+(p.root_pid??'—')+' · Tree: '+(p.active_processes??'—')+' · Uptime: '+uptime(p.uptime_seconds),'muted'),history);
     if(p.error)info.append(el('p',p.error,'error'));
     function button(action,label,handler,disabled=false,cls=''){
       const b=withIcon(el('button',label,cls),action);b.dataset.controlKey=p.id+':'+action;b.disabled=disabled;b.onclick=handler;
@@ -232,7 +233,7 @@ function addEditor(p){
     }
   }
   const args=el('div',undefined,'arguments');args.append(el('h3','Arguments','form-section'),el('p','One field per argument (EXE only)','muted'));
-  const add=withIcon(el('button','+ Argument'),'add');add.type='button';
+  const add=withIcon(el('button','Add argument'),'add');add.type='button';
   function arg(value=''){
     const row=el('div',undefined,'arg-row'),input=el('input'),remove=withIcon(el('button','Remove'),'remove');
     input.value=value;input.dataset.arg='1';input.setAttribute('aria-label','Argument');remove.type='button';

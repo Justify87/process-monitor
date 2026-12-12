@@ -60,6 +60,9 @@ def main():
             page=browser.new_page(viewport={"width":1100,"height":800})
             errors=[]
             page.on("pageerror",lambda e: errors.append(str(e)))
+            page.goto(url.split("#")[0])
+            expect(page.locator("#login")).to_be_visible()
+            page.screenshot(path="desktop-unlock.png",full_page=True)
             page.goto(url)
             expect(page.locator("#dashboard")).to_be_visible(timeout=15000)
             expect(page.locator("#total")).to_have_text("0")
@@ -87,7 +90,13 @@ def main():
             page.set_viewport_size({"width":320,"height":800})
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "narrow dashboard overflow"
             page.set_viewport_size({"width":1100,"height":800})
-            page.get_by_role("button",name="+ Add application").click()
+            page.screenshot(path="desktop-empty.png",full_page=True)
+            page.emulate_media(forced_colors="active", reduced_motion="reduce")
+            theme.focus()
+            assert theme.evaluate("(e) => getComputedStyle(e).outlineStyle")=="solid", "forced-color focus missing"
+            assert page.locator(".brand").evaluate("(e) => getComputedStyle(e,'::before').maskImage")!="none", "forced-color brand missing"
+            page.emulate_media(forced_colors="none", reduced_motion="no-preference")
+            page.get_by_role("button",name="Add application").click()
             page.locator('[data-key="name"]').fill("Ping from UI")
             system=Path(os.environ["SystemRoot"])/"System32"
             # Actual product cross-layer native path selection and cancellation.
@@ -119,7 +128,7 @@ def main():
             page.locator('[data-key="cwd"]').fill(str(system))
             expect(page.locator('[data-key="cwd"]')).to_have_value(str(system))
             for argument in ["-n","120","127.0.0.1"]:
-                page.get_by_role("button",name="+ Argument").click()
+                page.get_by_role("button",name="Add argument").click()
                 page.locator("[data-arg]").last.fill(argument)
             page.screenshot(path="desktop-settings.png",full_page=True)
             page.get_by_role("button",name="Save application").click()
@@ -127,6 +136,9 @@ def main():
             page.get_by_role("button",name="Start",exact=True).click()
             expect(page.locator("#running")).to_have_text("1",timeout=10000)
             page.screenshot(path="desktop-smoke.png",full_page=True)
+            theme.select_option("dark")
+            page.screenshot(path="desktop-dashboard-dark.png",full_page=True)
+            theme.select_option("system")
             page.reload()
             expect(page.locator("#running")).to_have_text("1",timeout=10000)
             page.once("dialog",lambda dialog:dialog.accept())
@@ -218,9 +230,12 @@ def main():
             page.get_by_role("button",name="Applications",exact=True).click()
             page.set_viewport_size({"width":390,"height":844})
             page.emulate_media(color_scheme="dark")
-            page.get_by_role("button",name="+ Add application").click()
+            page.get_by_role("button",name="Add application").click()
             expect(page.locator("#editor-panel")).to_be_visible()
             assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+            page.set_viewport_size({"width":320,"height":844})
+            assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"), "320px editor overflow"
+            page.set_viewport_size({"width":390,"height":844})
             page.screenshot(path="desktop-narrow-dark.png",full_page=True)
             page.get_by_role("button",name="Back to applications").click()
             page.set_viewport_size({"width":1100,"height":800})
