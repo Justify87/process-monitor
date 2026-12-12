@@ -150,7 +150,7 @@ fn record(history: &History, session: Session, capture: &Capture, updates: &Outp
                     if count != available.len() { return Ok(Recording::Limited); }
                 }
                 ReadWindow::Gap(_) => return Ok(Recording::Incomplete),
-                ReadWindow::End => return Ok(Recording::Complete),
+                ReadWindow::End => return Ok(if updates.borrow().error.is_some() { Recording::Incomplete } else { Recording::Complete }),
                 ReadWindow::Pending => unreachable!(),
             }
         }
@@ -163,6 +163,7 @@ fn record(history: &History, session: Session, capture: &Capture, updates: &Outp
         (Ok(state), Ok(())) => *state,
         _ => Recording::Incomplete,
     };
+    updates.send_modify(|s| s.committed = durable);
     history.finish(&id, durable, physical, state)?;
     result?;
     sync?;

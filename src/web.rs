@@ -237,9 +237,7 @@ fn current_output(app: &App, id: &str) -> Option<tokio::sync::watch::Receiver<cr
 }
 async fn pinned_file(history: Arc<crate::history::History>, id: String) -> std::io::Result<(crate::history::Pin, tokio::fs::File)> {
     let (pin, file) = tokio::task::spawn_blocking(move || {
-        let pin = history.pin(&id).map_err(std::io::Error::other)?;
-        let file = std::fs::File::open(pin.path())?;
-        Ok::<_, std::io::Error>((pin, file))
+        history.pin(&id).map_err(std::io::Error::other)
     }).await.map_err(std::io::Error::other)??;
     Ok((pin, tokio::fs::File::from_std(file)))
 }
@@ -390,28 +388,40 @@ fn live_committed(app: &App, id: &str) -> Option<u64> {
         (s.session_id.as_deref() == Some(id)).then_some(s.committed)
     })
 }
-async fn download_file(app: &App, id: String, requested: Option<u64>) -> Response {
-    use tokio::io::AsyncReadExt;
+struct DownloadFile {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    _pin: Option<crate::history::Pin>,
+    file: tokio::fs::File,
+    len: u64,
+    name: String,
+}
+async fn prepare_download(app: &App, id: String, requested: Option<u64>) -> Result<DownloadFile, StatusCode> {
+    let permit = app.viewers.clone().try_acquire_owned().map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
     let live = live_committed(app, &id);
-    let Ok((pin, file)) = pinned_file(app.history.clone(), id.clone()).await else { return StatusCode::NOT_FOUND.into_response(); };
+    let (pin, file) = pinned_file(app.history.clone(), id.clone()).await.map_err(|_| StatusCode::NOT_FOUND)?;
     let available = live.unwrap_or(pin.meta.committed);
     let len = requested.unwrap_or(available);
-    if len == 0 { return StatusCode::NO_CONTENT.into_response(); }
+    if len == 0 { return Err(StatusCode::NO_CONTENT); }
     if len > available || file.metadata().await.map(|m| m.len() < len).unwrap_or(true) {
-        return StatusCode::CONFLICT.into_response();
+        return Err(StatusCode::CONFLICT);
     }
+    Ok(DownloadFile { _permit: permit, _pin: Some(pin), file, len, name: format!("terminal-{id}.vt") })
+}
+fn download_response(app: &App, download: DownloadFile) -> Response {
+    use tokio::io::AsyncReadExt;
+    let DownloadFile { _permit, _pin, file, len, name } = download;
     let shutdown = app.shutdown.subscribe();
-    let stream = futures_util::stream::unfold(Some((pin, file.take(len), shutdown)), |state| async move {
-        let (pin, mut file, shutdown) = state?;
+    let stream = futures_util::stream::unfold(Some((_permit, _pin, file.take(len), shutdown)), |state| async move {
+        let (permit, pin, mut file, shutdown) = state?;
         if *shutdown.borrow() { return None; }
         let mut bytes = vec![0u8; 32768];
         match file.read(&mut bytes).await {
             Ok(0) => None,
-            Ok(n) => { bytes.truncate(n); Some((Ok(bytes), Some((pin, file, shutdown)))) },
+            Ok(n) => { bytes.truncate(n); Some((Ok(bytes), Some((permit, pin, file, shutdown)))) },
             Err(e) => Some((Err(e), None)),
         }
     });
-    let disposition = format!("attachment; filename=\"terminal-{id}.vt\"");
+    let disposition = format!("attachment; filename=\"{name}\"");
     ([(header::CONTENT_TYPE, "application/octet-stream".to_owned()), (header::CONTENT_DISPOSITION, disposition), (header::CONTENT_LENGTH, len.to_string())], axum::body::Body::from_stream(stream)).into_response()
 }
 async fn console_download(State(app): State<Shared>, RoutePath(id): RoutePath<String>) -> Response {
@@ -419,9 +429,12 @@ async fn console_download(State(app): State<Shared>, RoutePath(id): RoutePath<St
     let state = receiver.borrow().clone();
     let Some(id) = state.session_id else { return StatusCode::NO_CONTENT.into_response(); };
     if state.committed == 0 { return StatusCode::NO_CONTENT.into_response(); }
-    download_file(&app, id, Some(state.committed)).await
+    match prepare_download(&app, id, Some(state.committed)).await {
+        Ok(download) => download_response(&app, download),
+        Err(status) => status.into_response(),
+    }
 }
-struct DownloadGrant { session: String, len: u64, expires: std::time::Instant }
+struct DownloadGrant { download: DownloadFile, expires: std::time::Instant }
 fn is_download_grant(req: &Request) -> bool {
     req.method() == axum::http::Method::GET &&
         req.uri().path().strip_prefix("/api/console/grant/").is_some_and(|s|
@@ -429,20 +442,39 @@ fn is_download_grant(req: &Request) -> bool {
 }
 #[derive(Serialize)]
 struct GrantView { url: String }
-async fn issue_grant(State(app): State<Shared>, RoutePath(id): RoutePath<String>) -> Response {
-    if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
-    let live = live_committed(&app, &id);
-    let Ok((pin, _file)) = pinned_file(app.history.clone(), id.clone()).await else { return StatusCode::NOT_FOUND.into_response(); };
-    let len = live.unwrap_or(pin.meta.committed);
-    if len == 0 { return StatusCode::NO_CONTENT.into_response(); }
+fn grant(app: &App, download: DownloadFile) -> Response {
     let Ok(token) = crate::config::random_token() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
     let now = std::time::Instant::now();
     let Ok(mut grants) = app.grants.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
     grants.retain(|_, g| g.expires > now);
     if grants.len() >= 8 { return StatusCode::TOO_MANY_REQUESTS.into_response(); }
-    // No persistent authorization or open file held by a pending grant.
-    grants.insert(token.clone(), DownloadGrant { session: id, len, expires: now + Duration::from_secs(30) });
+    // A one-use grant owns the exact already-open snapshot; expiry releases
+    // both the pin and shared viewer permit.
+    grants.insert(token.clone(), DownloadGrant { download, expires: now + Duration::from_secs(30) });
     Json(GrantView { url: format!("/api/console/grant/{token}") }).into_response()
+}
+async fn issue_grant(State(app): State<Shared>, RoutePath(id): RoutePath<String>) -> Response {
+    if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
+    match prepare_download(&app, id, None).await {
+        Ok(download) => grant(&app, download),
+        Err(status) => status.into_response(),
+    }
+}
+async fn legacy_inventory(State(app): State<Shared>) -> Response {
+    let history = app.history.clone();
+    match tokio::task::spawn_blocking(move || history.legacy_files()).await {
+        Ok(Ok(files)) => Json(files).into_response(),
+        _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+async fn legacy_grant(State(app): State<Shared>, RoutePath(name): RoutePath<String>) -> Response {
+    if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
+    let Ok(permit) = app.viewers.clone().try_acquire_owned() else { return StatusCode::TOO_MANY_REQUESTS.into_response(); };
+    let history = app.history.clone();
+    let filename = name.clone();
+    let Ok(Ok(file)) = tokio::task::spawn_blocking(move || history.legacy_file(&filename)).await else { return StatusCode::NOT_FOUND.into_response(); };
+    let Ok(meta) = file.metadata() else { return StatusCode::CONFLICT.into_response(); };
+    grant(&app, DownloadFile { _permit: permit, _pin: None, file: tokio::fs::File::from_std(file), len: meta.len(), name })
 }
 async fn redeem_grant(State(app): State<Shared>, RoutePath(token): RoutePath<String>) -> Response {
     if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
@@ -451,11 +483,8 @@ async fn redeem_grant(State(app): State<Shared>, RoutePath(token): RoutePath<Str
         grants.remove(&token)
     };
     let Some(grant) = grant.filter(|g| g.expires > std::time::Instant::now()) else { return StatusCode::NOT_FOUND.into_response(); };
-    download_file(&app, grant.session, Some(grant.len)).await
+    download_response(&app, grant.download)
 }
-
-#[derive(Serialize)]
-struct DiagnosticStatus { lost_writes: u64 }
 
 async fn diagnostic_status() -> Json<DiagnosticStatus> {
     Json(DiagnosticStatus { lost_writes: crate::diagnostics::lost_writes() })
@@ -624,6 +653,8 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         .route("/api/console/sessions/{id}/stream", get(history_stream))
         .route("/api/console/sessions/{id}/grant", post(issue_grant))
         .route("/api/console/grant/{token}", get(redeem_grant))
+        .route("/api/console/legacy", get(legacy_inventory))
+        .route("/api/console/legacy/{name}/grant", post(legacy_grant))
         .route("/api/picker/{kind}", post(choose_path))
         .route("/api/service", get(service_view))
         .route("/api/service/{action}", post(service_action))
@@ -654,6 +685,7 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
             _ = async { if !*quit_rx.borrow() { let _ = quit_rx.changed().await; } } => break Ok(()),
             result = &mut server => break result.context("HTTP task").and_then(|r| r.context("HTTP server")),
             _ = interval.tick() => {
+                if let Ok(mut grants) = app.grants.lock() { grants.retain(|_, g| g.expires > std::time::Instant::now()); }
                 let mut guard = match app.state.lock() {
                     Ok(guard) => guard,
                     Err(_) => break Err(anyhow::anyhow!("manager lock poisoned")),
@@ -667,6 +699,7 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
     // Close the action gate before removing state or terminating owned jobs.
     stop.send_replace(true);
     server.abort();
+    if let Ok(mut grants) = app.grants.lock() { grants.clear(); }
     // Existing accepted connections may finish, but the action gate stays closed.
     let mut entries = app.state.lock().unwrap_or_else(|e| e.into_inner()).take().map(|s| s.entries).unwrap_or_default();
     tracing::info!("monitor stopping");

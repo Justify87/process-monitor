@@ -437,6 +437,7 @@ async function loadView(name,id=null){
     const log=id?'':await request('/api/diagnostics');
     closeConsole();clearDraft();selectedLog=id;selectedHistory=null;canQuit(s);
     await loadHistory();
+    await loadLegacy();
     $('log-title').textContent=entry?entry.name+' — console':'Diagnostics';
     $('log-location').textContent=entry?'Managed terminal sessions · read-only':s.log_path;
     $('open-data').hidden=!s.desktop;
@@ -548,17 +549,32 @@ $('console-fullscreen').onclick=async()=>{
   catch(e){notice('Full screen unavailable: '+e.message,'error');}
 };
 document.addEventListener('fullscreenchange',()=>{$('console-fullscreen').textContent=document.fullscreenElement?'Exit full screen':'Full screen';});
-$('console-download').onclick=()=>exclusive('Preparing transcript…',async()=>{
-  const id=consoleSession?.sessionId;
-  if(!id){notice('No transcript yet.');return;}
-  if(!confirm('Download the retained raw terminal transcript? Application output may contain passwords or other sensitive information.'))return;
-  const res=await fetch('/api/console/sessions/'+encodeURIComponent(id)+'/grant',{
-    method:'POST',headers:{Authorization:'Bearer '+token},cache:'no-store',credentials:'omit'});
+async function nativeDownload(endpoint,name){
+  if(!confirm('Download the original raw file? Application output may contain passwords or other sensitive information.'))return;
+  const res=await fetch(endpoint,{method:'POST',headers:{Authorization:'Bearer '+token},cache:'no-store',credentials:'omit'});
   if(!res.ok)throw new Error('Transcript unavailable (HTTP '+res.status+')');
   if(res.status===204){notice('No transcript yet.');return;}
   const {url}=await res.json();
   if(!/^\/api\/console\/grant\/[a-f0-9]{64}$/.test(url))throw new Error('Invalid download authorization');
-  const a=el('a');a.href=url;a.download='terminal-'+id+'.vt';a.click();
+  const a=el('a');a.href=url;a.download=name;a.click();
+}
+$('console-download').onclick=()=>exclusive('Preparing transcript…',async()=>{
+  const id=consoleSession?.sessionId;
+  if(!id){notice('No transcript yet.');return;}
+  await nativeDownload('/api/console/sessions/'+encodeURIComponent(id)+'/grant','terminal-'+id+'.vt');
+});
+async function loadLegacy(){
+  const select=$('legacy-history');select.replaceChildren();
+  $('legacy-section').hidden=true;
+  const files=await request('/api/console/legacy');
+  for(const file of files){
+    const option=el('option',file.name+' · '+Math.ceil(file.bytes/1024)+' KiB');option.value=file.name;select.append(option);
+  }
+  $('legacy-section').hidden=!files.length;
+}
+$('legacy-download').onclick=()=>exclusive('Preparing original log…',async()=>{
+  const name=$('legacy-history').value;
+  if(name)await nativeDownload('/api/console/legacy/'+encodeURIComponent(name)+'/grant',name);
 });
 async function loadHistory(){
   const records=await request('/api/console/sessions');

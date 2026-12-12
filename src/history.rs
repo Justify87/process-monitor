@@ -3,8 +3,8 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap, fs::{self, File, OpenOptions}, io::{Read, Write},
-    os::windows::fs::MetadataExt, path::{Path, PathBuf},
-    sync::{Arc, Mutex}, time::{SystemTime, UNIX_EPOCH},
+    os::windows::fs::{MetadataExt, OpenOptionsExt}, path::{Path, PathBuf},
+    sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}}, time::{SystemTime, UNIX_EPOCH},
 };
 const MIB: u64 = 1024 * 1024;
 const MAX_RECORDS: usize = 128;
@@ -39,7 +39,7 @@ struct Record {
     meta: Session,
     physical: u64,
     reservation: u64,
-    pins: usize,
+    pins: Arc<AtomicUsize>,
     blocked: bool,
     active: bool,
 }
@@ -121,7 +121,7 @@ fn read_meta(dir: &Path) -> Result<Record> {
             blocked = true;
         }
     }
-    Ok(Record { meta, physical, reservation: 0, pins: 0, blocked, active: false })
+    Ok(Record { meta, physical, reservation: 0, pins: Arc::new(AtomicUsize::new(0)), blocked, active: false })
 }
 impl History {
     pub fn open(root: PathBuf, limit_mib: u64) -> Arc<Self> {
@@ -157,7 +157,7 @@ impl History {
         while catalog.records.len() >= self.count_limit ||
             Self::charged(catalog).saturating_add(reserve) > self.limit {
             let id = catalog.records.values()
-                .filter(|r| !r.active && r.meta.recording != Recording::Recording && r.pins == 0 && !r.blocked)
+                .filter(|r| !r.active && r.meta.recording != Recording::Recording && r.pins.load(Ordering::Acquire) == 0 && !r.blocked)
                 .min_by_key(|r| (r.meta.started_ms, r.meta.id.clone()))
                 .map(|r| r.meta.id.clone()).context("terminal retention has no reclaimable capacity")?;
             let dir = self.dir(&id);
@@ -197,7 +197,7 @@ impl History {
         })();
         match created {
             Ok(file) => {
-                c.records.insert(meta.id.clone(), Record { meta, physical: 0, reservation: reserve, pins: 0, blocked: false, active: true });
+                c.records.insert(meta.id.clone(), Record { meta, physical: 0, reservation: reserve, pins: Arc::new(AtomicUsize::new(0)), blocked: false, active: true });
                 Ok((file, reserve))
             }
             Err(e) => {
@@ -243,31 +243,72 @@ impl History {
         sessions.sort_by(|a,b| b.started_ms.cmp(&a.started_ms).then_with(|| a.id.cmp(&b.id)));
         sessions
     }
-    pub fn pin(self: &Arc<Self>, id: &str) -> Result<Pin> {
+    pub fn pin(self: &Arc<Self>, id: &str) -> Result<(Pin, File)> {
         ensure!(valid_session(id), "invalid terminal session");
         let mut c = self.catalog.lock().unwrap();
-        ensure!(c.records.values().map(|r| r.pins).sum::<usize>() < 8, "terminal viewer capacity reached");
+        ensure!(c.records.values().map(|r| r.pins.load(Ordering::Acquire)).sum::<usize>() < 8, "terminal viewer capacity reached");
         let r = c.records.get_mut(id).context("terminal session unavailable")?;
-        regular(&self.root, true)?;
-        regular(&self.dir(id), true)?;
-        regular(&self.path(id), false)?;
-        r.pins += 1;
-        Ok(Pin { history: self.clone(), id: id.into(), meta: r.meta.clone() })
+        let _logs = directory_handle(self.root.parent().context("missing log directory")?)?;
+        let _root = directory_handle(&self.root)?;
+        let _session = directory_handle(&self.dir(id))?;
+        let file = open_original(&self.path(id), true)?;
+        r.pins.fetch_add(1, Ordering::AcqRel);
+        Ok((Pin { pins: r.pins.clone(), meta: r.meta.clone() }, file))
     }
 }
 pub struct Pin {
-    history: Arc<History>,
-    id: String,
+    pins: Arc<AtomicUsize>,
     pub meta: Session,
 }
-impl Pin {
-    pub fn path(&self) -> PathBuf { self.history.path(&self.id) }
-}
 impl Drop for Pin {
-    fn drop(&mut self) {
-        if let Ok(mut c) = self.history.catalog.lock() {
-            if let Some(r) = c.records.get_mut(&self.id) { r.pins -= 1; }
+    fn drop(&mut self) { self.pins.fetch_sub(1, Ordering::AcqRel); }
+}
+
+// Hold ancestor directories against rename/delete until the file handle is
+// acquired. Never follow a final-component reparse point. The open file itself
+// excludes replacement for the life of a snapshot.
+fn directory_handle(path: &Path) -> Result<File> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE};
+    let file = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+    let m = file.metadata()?;
+    ensure!(m.is_dir() && m.file_attributes() & REPARSE == 0, "unsafe terminal directory");
+    Ok(file)
+}
+fn open_original(path: &Path, recording: bool) -> Result<File> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE};
+    let file = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ | if recording { FILE_SHARE_WRITE } else { 0 })
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+    let m = file.metadata()?;
+    ensure!(m.is_file() && m.file_attributes() & REPARSE == 0, "unsafe terminal file");
+    Ok(file)
+}
+#[derive(Serialize)]
+pub struct LegacyFile { pub name: String, pub bytes: u64 }
+fn legacy_name(name: &str) -> bool {
+    name.strip_prefix("process-").and_then(|s| s.strip_suffix(".log")).is_some_and(valid_app)
+}
+impl History {
+    pub fn legacy_files(&self) -> Result<Vec<LegacyFile>> {
+        let logs = self.root.parent().context("missing log directory")?;
+        let _directory = directory_handle(logs)?;
+        let mut files = Vec::new();
+        for entry in fs::read_dir(logs)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !legacy_name(&name) { continue; }
+            if let Ok(m) = regular(&entry.path(), false) {
+                files.push(LegacyFile { name, bytes: m.len() });
+            }
         }
+        files.sort_by(|a,b| a.name.cmp(&b.name));
+        Ok(files)
+    }
+    pub fn legacy_file(&self, name: &str) -> Result<File> {
+        ensure!(legacy_name(name), "invalid legacy filename");
+        let logs = self.root.parent().context("missing log directory")?;
+        let _directory = directory_handle(logs)?;
+        open_original(&logs.join(name), false)
     }
 }
 
