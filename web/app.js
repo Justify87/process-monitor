@@ -454,12 +454,15 @@ async function navigate(name,id=null,force=false){
 
 // The terminal and its fetch are owned by the visible diagnostics view, not
 // by the app status timer. Abort on navigation, hidden tab, lock or shutdown.
-let consoleAssets, consoleSession=null;
+let consoleAssets, consoleSession=null, terminalFontSize=13;
 function closeConsole(){
   const old=consoleSession;consoleSession=null;
   if(old){old.controller.abort();old.term?.dispose();}
   $('console-terminal').replaceChildren();
   $('console-status').textContent='Not connected';
+  $('console-search-status').textContent='';
+  $('console-search').value='';
+  $('console-process-state').textContent='';
 }
 function terminalAssets(){
   if(!consoleAssets){
@@ -482,10 +485,10 @@ async function openConsole(){
     await terminalAssets();
     if(!active())return;
     const term=new globalThis.Terminal({cols:120,rows:30,scrollback:10000,disableStdin:true,
-      cursorBlink:false,fontFamily:'Consolas, ui-monospace, monospace',fontSize:13,
+      cursorBlink:false,fontFamily:'Consolas, ui-monospace, monospace',fontSize:terminalFontSize,
       theme:{background:'#10131c',foreground:'#e4e6f0',cursor:'#a8aec4'},
       linkHandler:{activate:()=>{},allowNonHttpProtocols:false}});
-    session.term=term;term.open($('console-terminal'));
+    session.term=term;term.open($('console-terminal'));updateTerminalZoom();
     term.parser.registerOscHandler(52,()=>true);
     term.parser.registerOscHandler(8,()=>true);
     term.onScroll(()=>{if(session.follow&&term.buffer.active.viewportY<term.buffer.active.baseY){session.follow=false;$('console-follow').setAttribute('aria-pressed','false');}});
@@ -516,13 +519,13 @@ async function openConsole(){
           const data=new DataView(payload.buffer,payload.byteOffset,payload.byteLength);
           if(kind===1){
             const id=decoder.decode(payload);if(!/^[a-f0-9]{64}$/.test(id))throw new Error('Invalid terminal session');
-            term.reset();session.sessionId=id;offset=0n;partial=false;ended=false;
+            term.reset();session.sessionId=id;session.lastSearch=null;$('console-search-status').textContent='';offset=0n;partial=false;ended=false;
           }else if(kind===2){
             if(!session.sessionId||size<8||data.getBigUint64(0)!==offset)throw new Error('Terminal byte discontinuity');
             await write(payload.subarray(8));offset+=BigInt(size-8);
           }else if(kind===3){
             if(size!==8||data.getBigUint64(0)<=offset)throw new Error('Invalid terminal gap');
-            offset=data.getBigUint64(0);term.reset();partial=true;
+            offset=data.getBigUint64(0);term.reset();session.lastSearch=null;$('console-search-status').textContent='';partial=true;
             $('console-status').textContent='Partial output · missing bytes';
           }else if(kind===4){
             if(size!==0)throw new Error('Invalid terminal end');
@@ -539,6 +542,43 @@ async function openConsole(){
     if(active()&&!ended)$('console-status').textContent='Disconnected · reconnect to resume';
   }catch(e){if(active())$('console-status').textContent='Console unavailable: '+(e.message||String(e));}
 }
+function updateTerminalZoom(){
+  $('console-zoom-reset').textContent=Math.round(terminalFontSize/13*100)+'%';
+  $('console-zoom-out').disabled=terminalFontSize<=10;
+  $('console-zoom-in').disabled=terminalFontSize>=24;
+  if(consoleSession?.term)consoleSession.term.options.fontSize=terminalFontSize;
+}
+function terminalZoom(delta){terminalFontSize=Math.max(10,Math.min(24,delta===0?13:terminalFontSize+delta));updateTerminalZoom();}
+$('console-zoom-out').onclick=()=>terminalZoom(-1);
+$('console-zoom-reset').onclick=()=>terminalZoom(0);
+$('console-zoom-in').onclick=()=>terminalZoom(1);
+$('console-search-form').onsubmit=e=>{
+  e.preventDefault();
+  const s=consoleSession,t=s?.term,q=$('console-search').value;
+  if(!t||!q){$('console-search-status').textContent='Enter text to find.';return;}
+  const buffer=t.buffer.active,after=s.lastSearch?.query===q?s.lastSearch.row+1:buffer.viewportY;
+  // Search only rendered buffer rows, not raw VT bytes. Map UTF-16 indices
+  // to terminal cells so wide and combined glyphs select the right columns.
+  for(let n=0;n<buffer.length;n++){
+    const row=(after+n)%buffer.length,line=buffer.getLine(row);
+    let text='',cols=[];
+    for(let x=0;x<t.cols;x++){
+      const cell=line?.getCell(x);if(!cell||cell.getWidth()===0)continue;
+      const chars=cell.getChars()||' ';
+      for(let k=0;k<chars.length;k++)cols.push({x,width:cell.getWidth()});
+      text+=chars;
+    }
+    const index=text.indexOf(q);
+    if(index<0)continue;
+    const start=cols[index].x,last=cols[index+q.length-1];
+    s.follow=false;$('console-follow').setAttribute('aria-pressed','false');
+    t.select(start,row,last.x+last.width-start);t.scrollToLine(row);
+    s.lastSearch={query:q,row};
+    $('console-search-status').textContent='Match in displayed row '+(row+1)+' · follow paused';
+    return;
+  }
+  $('console-search-status').textContent='No match in displayed terminal rows.';
+};
 $('console-follow').onclick=()=>{
   const s=consoleSession;if(!s)return;
   s.follow=!s.follow;$('console-follow').setAttribute('aria-pressed',String(s.follow));
@@ -592,7 +632,7 @@ $('terminal-history').onchange=()=>{
   closeConsole();selectedHistory=$('terminal-history').value||null;
   $('diagnostic-log').hidden=!!(selectedLog||selectedHistory);
   $('console-view').hidden=!(selectedLog||selectedHistory);
-  $('log-title').textContent=selectedHistory?'Terminal history':selectedLog?$('log-title').textContent:'Diagnostics';
+  $('log-title').textContent=selectedHistory?'Terminal history':selectedLog?'Application console':'Diagnostics';
   openConsole();
 };
 function copyConsole(){
