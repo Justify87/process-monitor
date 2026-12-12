@@ -59,6 +59,29 @@ def terminal_data(response, marker, limit=65536):
         check(len(received)<limit,"missing terminal marker")
     return bytes(received)
 
+def finite_terminal(response, session_id):
+    raw=response.read(17*1024*1024)
+    check(len(raw)<17*1024*1024,"finite terminal replay exceeds limit")
+    offset=0;pos=0;out=bytearray();started=False;ended=False
+    while pos<len(raw):
+        check(len(raw)-pos>=5,"truncated frame header")
+        kind=raw[pos];size=int.from_bytes(raw[pos+1:pos+5],"big");pos+=5
+        check(size<=32763 and len(raw)-pos>=size,"invalid frame length")
+        payload=raw[pos:pos+size];pos+=size
+        check(not ended,"frame after terminal end")
+        if kind==1:
+            check(not started and payload.decode()==session_id,"historical session switched")
+            started=True
+        elif kind==2:
+            check(started and len(payload)>=8 and int.from_bytes(payload[:8],"big")==offset,"invalid replay offset")
+            out.extend(payload[8:]);offset+=len(payload)-8
+        elif kind==4:
+            check(size==0 and started,"invalid end");ended=True
+        elif kind==5:pass
+        else:raise AssertionError("unexpected historical gap or frame")
+    check(started and ended,"historical replay did not finalize")
+    return bytes(out)
+
 def wait(fn, timeout=30):
     deadline = time.monotonic() + timeout
     last = None
@@ -201,13 +224,19 @@ def smoke(exe):
             with urllib.request.urlopen(urllib.request.Request(base+"/api/processes/listener/console/download",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
                 data=response.read()
                 check("CONPTY Unicode: \u00fc \u96ea \U0001f680".encode("utf-8") in data,"download lost native Unicode bytes")
-            with urllib.request.urlopen(urllib.request.Request(base+"/api/processes/listener/console",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
+            endpoint=base+"/api/processes/listener/console"
+            def viewer():
+                return urllib.request.urlopen(urllib.request.Request(endpoint,headers={"Authorization":"Bearer "+token}),timeout=4)
+            # One viewer initially does not consume output; the other observes
+            # the same ordered bytes independently.
+            with viewer() as slow, viewer() as response:
                 terminal_data(response,"CONPTY Unicode: \u00fc \u96ea \U0001f680".encode("utf-8"))
+                terminal_data(slow,"CONPTY Unicode: \u00fc \u96ea \U0001f680".encode("utf-8"))
             session=wait(lambda:next((r for r in api("/api/console/sessions") if r["app_id"]=="listener"),None))
             session_id=session["id"]
             grant=api(f"/api/console/sessions/{session_id}/grant","POST")["url"]
             with urllib.request.urlopen(base+grant,timeout=4) as response:
-                check(response.read()==data,"native download grant altered retained snapshot")
+                check(response.read().startswith(data),"native download grant altered earlier retained prefix")
             denied(grant,"GET",404,auth=False)
             denied(f"/api/console/sessions/{session_id}/grant","POST",401,auth=False)
             denied("/api/console/sessions/invalid/stream","GET",404)
@@ -226,6 +255,14 @@ def smoke(exe):
             third=running("ping",second["root_pid"]); check(not alive(second["root_pid"]),"old root survived restart")
             act("stop"); wait(lambda:find("ping").get("phase")=="stopped")
             time.sleep(6); check(find("ping")["phase"]=="stopped","stop triggered retry")
+            history=next(r for r in api("/api/console/sessions") if r["app_id"]=="ping")
+            session_id=history["id"]
+            check(history["recording"]=="complete","normal stop failed to finalize transcript")
+            with urllib.request.urlopen(urllib.request.Request(base+f"/api/console/sessions/{session_id}/stream",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
+                replay=finite_terminal(response,session_id)
+            grant=api(f"/api/console/sessions/{session_id}/grant","POST")["url"]
+            with urllib.request.urlopen(base+grant,timeout=4) as response:
+                check(response.read()==replay,"finite historical replay differs from exact download")
             update={k:settings[k] for k in ("instance","revision","port","process")}
             update["process"]=json.loads(json.dumps(update["process"]))
             update["process"][0]["name"]="Ping edited"
@@ -236,6 +273,7 @@ def smoke(exe):
             denied("/api/settings","PUT",409,body=wrong_instance)
             check(find("listener")["root_pid"]==listener["root_pid"],"unchanged process replaced")
             check(find("ping")["phase"]=="stopped","edit unexpectedly started process")
+            check(any(r["id"]==session_id and r["app_id"]=="ping" for r in api("/api/console/sessions")),"edit lost immutable session identity")
             denied("/api/settings","PUT",409,body=update)
             check("Ping edited" in config.read_text(encoding="utf-8"),"edit not persisted")
             check("settings saved" in api("/api/diagnostics"),"diagnostic event missing")
@@ -245,6 +283,42 @@ def smoke(exe):
             proc=subprocess.Popen([str(exe),"run",str(config)])
             fourth=running("ping"); listener=running("listener"); wait(listener_ready)
             check(find("ping")["name"]=="Ping edited","saved settings not restored")
+            # Exercise repeated complete generation ownership on a real stable
+            # executable. Keep actual process handles until each exit is observed.
+            def listener_stop(row):
+                handle=kernel.OpenProcess(0x100000,False,row["root_pid"])
+                check(bool(handle),"cannot retain listener process handle")
+                try:
+                    act("stop","listener")
+                    wait(lambda:find("listener").get("editable"))
+                    check(kernel.WaitForSingleObject(handle,0)==0,"previous generation survived finalization")
+                finally:kernel.CloseHandle(handle)
+            listener_stop(listener)
+            count_handles=kernel.GetProcessHandleCount
+            count_handles.argtypes=[wintypes.HANDLE,ctypes.POINTER(wintypes.DWORD)]
+            count_handles.restype=wintypes.BOOL
+            monitor_handle=kernel.OpenProcess(0x1000,False,proc.pid)
+            check(bool(monitor_handle),"cannot query monitor handles")
+            def handle_count():
+                samples=[]
+                for _ in range(3):
+                    time.sleep(.2)
+                    count=wintypes.DWORD()
+                    check(count_handles(monitor_handle,ctypes.byref(count)),"handle count failed")
+                    samples.append(count.value)
+                return min(samples)
+            try:
+                # Warm existing supervisor and HTTP thread pool before baseline.
+                for _ in range(2):
+                    act("start","listener");listener=running("listener");wait(listener_ready);listener_stop(listener)
+                before=handle_count()
+                for _ in range(20):
+                    act("start","listener");listener=running("listener");wait(listener_ready);listener_stop(listener)
+                after=handle_count()
+                print(f"20 finalized native generations: monitor handles before={before} after={after}")
+                check(after<=before,"monitor handles grew across finalized generations")
+            finally:kernel.CloseHandle(monitor_handle)
+            act("start","listener");listener=running("listener");wait(listener_ready)
             try: api("/api/quit","POST")
             except OSError: pass
             check(proc.wait(timeout=15)==0,"UI exit failed")

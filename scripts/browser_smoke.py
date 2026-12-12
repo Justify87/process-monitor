@@ -333,6 +333,20 @@ def main():
             expect(page.locator("#total")).to_have_text("0",timeout=10000)
             persisted=tomllib.loads(path.read_text(encoding="utf-8"))
             assert persisted.get("process",[])==[] and persisted["debug"] is True
+            page.get_by_role("button",name="Diagnostics",exact=True).click()
+            select=page.locator("#terminal-history")
+            historic=select.locator("option").filter(has_text="Terminal fixture")
+            expect(historic).to_have_count(1)
+            select.select_option(historic.get_attribute("value"))
+            expect(page.locator("#console-terminal .xterm-rows")).to_contain_text("TERMINAL_DONE",timeout=20000)
+            # A removed identity with retained data may not silently become a
+            # different application via the settings API.
+            headers={"Authorization":"Bearer "+url.split("#")[1]}
+            settings=page.request.get(urllib.parse.urljoin(page.url,"/api/settings"),headers=headers).json()
+            candidate={k:settings[k] for k in ("instance","revision","port","debug","terminal_retention_mib","process")}
+            candidate["process"]=[{**fixture,"name":"Unrelated application"}]
+            response=page.request.put(urllib.parse.urljoin(page.url,"/api/settings"),headers=headers,data=candidate)
+            assert response.status==400 and "identity" in response.text()
             assert not errors, errors
             # A narrow, dark dashboard/editor must stay within the viewport.
             page.get_by_role("button",name="Windows Service",exact=True).click()

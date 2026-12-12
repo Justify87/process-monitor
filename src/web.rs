@@ -149,6 +149,9 @@ fn apply_settings(state: &mut SettingsState, update: SettingsUpdate, path: &Path
     let candidate = Config { port: update.port, token: state.config.token.clone(), debug: update.debug, terminal_retention_mib: update.terminal_retention_mib.unwrap_or(state.config.terminal_retention_mib), process: update.process };
     candidate.validate()?;
     for p in &candidate.process {
+        if !state.config.process.iter().any(|old| old.id == p.id) {
+            anyhow::ensure!(!history.contains_app(&p.id), "A removed application identity cannot be reused while terminal history exists; create a new application.");
+        }
         if service { crate::service_security::workload(p)?; }
         if !state.config.process.iter().any(|old| old == p) {
             anyhow::ensure!(p.program.is_file(), "{}: application file not found.", p.name);
@@ -216,7 +219,7 @@ fn tail_log(path: &Path) -> Response {
 // Wire format: type (u8), payload length (u32 big-endian), payload.
 // 1 session identity, 2 data (u64 byte offset + VT), 3 gap (u64 next offset),
 // 4 end, 5 status. Control messages never enter the raw transcript or parser.
-const FRAME_LIMIT: usize = 32768;
+const FRAME_LIMIT: usize = 32768 - 5;
 fn frame(kind: u8, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(5 + payload.len());
     out.push(kind);

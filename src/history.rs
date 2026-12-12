@@ -287,6 +287,9 @@ impl History {
             if let Some(record) = c.records.get_mut(id) { record.active = false; }
         }
     }
+    pub fn contains_app(&self, id: &str) -> bool {
+        self.catalog.lock().unwrap().records.values().any(|r| r.meta.app_id == id)
+    }
     pub fn status(&self) -> HistoryStatus {
         let c = self.catalog.lock().unwrap();
         let charged = Self::charged(&c);
