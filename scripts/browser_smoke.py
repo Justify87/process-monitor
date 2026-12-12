@@ -72,6 +72,21 @@ def main():
             assert asset.ok and asset.headers["content-type"]=="image/svg+xml"
             assert asset.body() == (Path(__file__).resolve().parents[1]/"assets/process-monitor.svg").read_bytes()
             assert "#" not in page.url
+            theme=page.locator("#theme")
+            expect(theme).to_have_value("system")
+            page.emulate_media(color_scheme="dark")
+            assert page.locator("body").evaluate("(e) => getComputedStyle(e).backgroundColor")=="rgb(17, 19, 32)"
+            theme.select_option("light")
+            assert page.locator("body").evaluate("(e) => getComputedStyle(e).backgroundColor")=="rgb(245, 246, 250)"
+            page.reload()
+            expect(page.locator("#dashboard")).to_be_visible(timeout=15000)
+            expect(theme).to_have_value("light")
+            theme.select_option("system")
+            page.emulate_media(color_scheme="light")
+            assert page.locator("body").evaluate("(e) => getComputedStyle(e).backgroundColor")=="rgb(245, 246, 250)"
+            page.set_viewport_size({"width":320,"height":800})
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "narrow dashboard overflow"
+            page.set_viewport_size({"width":1100,"height":800})
             page.get_by_role("button",name="+ Add application").click()
             page.locator('[data-key="name"]').fill("Ping from UI")
             system=Path(os.environ["SystemRoot"])/"System32"

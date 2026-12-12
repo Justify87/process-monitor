@@ -1,5 +1,57 @@
 'use strict';
 const $ = id => document.getElementById(id);
+// Presentation only: preference is browser-local, independent of supervisor settings/auth.
+const theme=$('theme'),themeKey='pm-theme';
+let themeValue='system';
+try{const saved=localStorage.getItem(themeKey);if(['light','dark','system'].includes(saved))themeValue=saved;}catch{}
+function applyTheme(value){
+  if(!['light','dark','system'].includes(value))value='system';
+  theme.value=value;
+  if(value==='system')delete document.documentElement.dataset.theme;
+  else document.documentElement.dataset.theme=value;
+}
+applyTheme(themeValue);
+theme.addEventListener('change',()=>{applyTheme(theme.value);try{localStorage.setItem(themeKey,theme.value);}catch{}});
+// Fixed original SVG geometry; no user-controlled markup enters this map.
+const glyphs={
+  apps:'<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
+  settings:'<path d="M3 6h4m4 0h10M3 12h10m4 0h4M3 18h3m4 0h11"/><circle cx="9" cy="6" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="8" cy="18" r="2"/>',
+  service:'<rect x="3" y="3" width="18" height="8" rx="2"/><rect x="3" y="13" width="18" height="8" rx="2"/><path d="M7 7h.1M7 17h.1M11 7h6M11 17h6"/>',
+  logs:'<path d="M6 3h8l4 4v14H6zM14 3v5h4M9 12h6M9 16h6"/>',
+  info:'<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.1"/>',
+  start:'<path d="m8 5 12 7-12 7z"/>',
+  stop:'<rect x="6" y="6" width="12" height="12" rx="2"/>',
+  restart:'<path d="M20 11a8 8 0 1 0-2 6M20 4v7h-7"/>',
+  edit:'<path d="m14 5 5 5M4 20l5-1 12-12-5-5L4 14z"/>',
+  remove:'<path d="M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7"/>',
+  add:'<path d="M12 5v14M5 12h14"/>',
+  folder:'<path d="M3 6h7l2 3h9v12H3z"/>',
+  copy:'<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 5V4H4v12h1"/>',
+  lock:'<rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/>',
+  exit:'<path d="M11 4H4v16h7M9 12h12m-5-5 5 5-5 5"/>',
+  back:'<path d="m10 5-7 7 7 7M3 12h18"/>',
+  check:'<path d="m5 12 4 4L19 6"/>',
+  wait:'<circle cx="12" cy="12" r="9"/><path d="M12 6v6l4 2"/>',
+  alert:'<circle cx="12" cy="12" r="9"/><path d="M12 7v6M12 16h.1"/>',
+  unknown:'<circle cx="12" cy="12" r="9"/><path d="M9 9a3 3 0 1 1 4 3l-1 1v1m0 3h.1"/>',
+  exited:'<path d="M5 12h14"/>'
+};
+function icon(name){
+  const node=document.createElementNS('http://www.w3.org/2000/svg','svg');
+  node.setAttribute('viewBox','0 0 24 24');node.setAttribute('class','icon');
+  node.setAttribute('aria-hidden','true');node.setAttribute('focusable','false');
+  node.setAttribute('fill','none');node.setAttribute('stroke','currentColor');
+  node.setAttribute('stroke-width','1.8');node.setAttribute('stroke-linecap','round');node.setAttribute('stroke-linejoin','round');
+  node.innerHTML=glyphs[name];return node;
+}
+function withIcon(node,name){node.prepend(icon(name));return node;}
+const phaseIcons={running:'check',stopped:'stop',stopping:'wait',restart_wait:'wait',exited:'exited',failed:'alert',unknown:'unknown'};
+for(const [id,name] of Object.entries({'show-processes':'apps','show-settings':'settings','show-service':'service','show-diagnostics':'logs','show-about':'info','quit':'exit','logout':'lock','add-process':'add','cancel-editor':'back','reload-editor':'restart','reload-settings':'restart','refresh-service':'restart','monitor-log':'logs','refresh-log':'restart','copy-log':'copy','open-data':'folder'}))withIcon($(id),name);
+for(const button of document.querySelectorAll('[data-service]')){
+  const name={start:'start',stop:'stop',automatic:'settings',manual:'settings',remove:'remove','install-local':'add','install-dedicated':'add'}[button.dataset.service];
+  if(name)withIcon(button,name);
+}
+function connection(text,state){$('connection').textContent=text;$('connection').dataset.state=state;}
 const phases = {running:'Running', stopped:'Stopped', stopping:'Stopping', restart_wait:'Restart scheduled', exited:'Exited', failed:'Failed', unknown:'Unknown'};
 let token='', panel='process', base=null, editorId=null, selectedLog=null;
 let generalDirty=false, editorDirty=false, startupDirty=false, startupAvailable=false;
@@ -19,10 +71,10 @@ async function request(path,method='GET',body,signal=AbortSignal.timeout(8000),c
   return res.json();
 }
 function connected(){
-  $('connection').textContent='Connected';$('login').hidden=true;$('dashboard').hidden=false;$('logout').hidden=false;
+  connection('Connected','connected');$('login').hidden=true;$('dashboard').hidden=false;$('logout').hidden=false;
 }
 function disconnected(error){
-  $('connection').textContent='Disconnected';
+  connection('Disconnected','warning');
   if(error?.status===401){remember('');$('login').hidden=false;}
   $('processes').replaceChildren(el('p','Status unavailable. Reconnect or wait for the monitor.','empty'));
   for(const id of ['running','total','attention'])$(id).textContent='—';
@@ -78,12 +130,13 @@ function render(items){
   const focusKey=document.activeElement?.dataset.controlKey;
   const rows=items.map(p=>{
     const row=el('article',undefined,'process'),info=el('div',undefined,'info'),title=el('div',undefined,'process-title'),controls=el('div',undefined,'controls');
-    title.append(el('h3',p.name),el('span',phases[p.phase]||p.phase,'phase '+p.phase));
+    const status=withIcon(el('span',phases[p.phase]||p.phase,'phase '+p.phase),phaseIcons[p.phase]||'unknown');
+    title.append(el('h3',p.name),status);
     info.append(title,el('p','Root PID: '+(p.root_pid??'—')+' · Tree: '+(p.active_processes??'—')+' · Uptime: '+uptime(p.uptime_seconds),'muted'),
       el('p','Last root exit: '+(p.last_exit??'—')+' · Auto-restart: '+(p.autorestart?'On ('+p.retries+'/5)':'Off'),'muted'));
     if(p.error)info.append(el('p',p.error,'error'));
     function button(action,label,handler,disabled=false,cls=''){
-      const b=el('button',label,cls);b.dataset.controlKey=p.id+':'+action;b.disabled=disabled;b.onclick=handler;
+      const b=withIcon(el('button',label,cls),action);b.dataset.controlKey=p.id+':'+action;b.disabled=disabled;b.onclick=handler;
       if(disabled&&['edit','remove'].includes(action))b.title='Stop this application and cancel queued restarts first';
       controls.append(b);
     }
@@ -95,7 +148,12 @@ function render(items){
     button('logs','Logs',()=>diagnostics(p.id));
     row.append(info,controls);return row;
   });
-  if(!rows.length){const empty=el('div',undefined,'empty');empty.append(el('h3','No applications yet'),el('p','Choose Add application to configure your first background application.','muted'));rows.push(empty);}
+  if(!rows.length){
+    const empty=el('div',undefined,'empty'),art=el('div',undefined,'empty-art');
+    art.setAttribute('aria-hidden','true');
+    art.innerHTML='<svg viewBox="0 0 160 110" width="144" height="99" focusable="false"><path class="art-brackets" d="M32 44 49 28H111L128 44M32 66 49 82H111L128 66" fill="none" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/><rect class="art-core" x="68" y="43" width="24" height="24" rx="5" fill="none" stroke-width="2" stroke-dasharray="4 3"/></svg>';
+    empty.append(art,el('h3','No applications yet'),el('p','Choose Add application to configure your first background application.','muted'));rows.push(empty);
+  }
   $('processes').replaceChildren(...rows);
   if(focusKey&&!busy)Array.from($('processes').querySelectorAll('[data-control-key]')).find(b=>b.dataset.controlKey===focusKey)?.focus({preventScroll:true});
 }
@@ -127,7 +185,7 @@ $('logout').onclick=()=>{
   if(busy||!mayLeave())return;
   generation++;clearTimeout(timer);remember('');clearDraft();showPanel('process');
   $('processes').replaceChildren();$('diagnostic-log').textContent='';$('log-warning').hidden=true;
-  $('login').hidden=false;$('dashboard').hidden=true;$('logout').hidden=true;$('connection').textContent='Not connected';notice('');
+  $('login').hidden=false;$('dashboard').hidden=true;$('logout').hidden=true;connection('Not connected','neutral');notice('');
 };
 function unquote(s){return s.length>=2&&s.startsWith('"')&&s.endsWith('"')?s.slice(1,-1):s;}
 function parentDirectory(s){
@@ -149,7 +207,9 @@ function field(parent,label,key,value,kind=null){
 }
 function addEditor(p){
   const item=el('fieldset',undefined,'edit-item');item.dataset.id=p.id;
+  item.append(el('h3','Application identity'));
   const name=field(item,'Display name','name',p.name);
+  item.append(el('h3','Program and working directory','form-section'));
   const program=field(item,'Executable or batch file','program',p.program);
   const cwd=field(item,'Working directory','cwd',p.cwd);
   let suggested=parentDirectory(p.program||'');
@@ -161,7 +221,7 @@ function addEditor(p){
   cwd.oninput=()=>{suggested=null;};
   if(base.desktop){
     for(const [label,kind,input] of [['Browse application…','file',program],['Browse folder…','folder',cwd]]){
-      const b=el('button',label);b.type='button';input.parentElement.append(b);
+      const b=withIcon(el('button',label),'folder');b.type='button';input.parentElement.append(b);
       b.onclick=()=>exclusive('Waiting for the native Windows selection dialog…',async()=>{
         pickerPending=true;
         try{
@@ -171,10 +231,10 @@ function addEditor(p){
       });
     }
   }
-  const args=el('div',undefined,'arguments');args.append(el('p','Arguments — one field per argument (EXE only)','muted'));
-  const add=el('button','+ Argument');add.type='button';
+  const args=el('div',undefined,'arguments');args.append(el('h3','Arguments','form-section'),el('p','One field per argument (EXE only)','muted'));
+  const add=withIcon(el('button','+ Argument'),'add');add.type='button';
   function arg(value=''){
-    const row=el('div',undefined,'arg-row'),input=el('input'),remove=el('button','Remove');
+    const row=el('div',undefined,'arg-row'),input=el('input'),remove=withIcon(el('button','Remove'),'remove');
     input.value=value;input.dataset.arg='1';input.setAttribute('aria-label','Argument');remove.type='button';
     remove.onclick=()=>{row.remove();editorDirty=true;reportDraft();};
     row.append(input,remove);args.insertBefore(row,add);
@@ -183,6 +243,7 @@ function addEditor(p){
   args.append(add);for(const value of p.args)arg(value);
   add.onclick=()=>{arg().focus();editorDirty=true;reportDraft();};
   item.append(args);
+  item.append(el('h3','Startup and recovery','form-section'));
   field(item,'Start when monitor starts','autostart',p.autostart,'checkbox');
   field(item,'Restart automatically after exit','autorestart',p.autorestart,'checkbox');
   const batchNotice=el('p','Batch files cannot receive arguments directly. Remove all arguments or use an EXE.','muted note');item.append(batchNotice);
@@ -295,6 +356,7 @@ $('startup-form').onsubmit=e=>{
 const serviceStates={not_installed:'Not installed',stopped:'Stopped',running:'Running',start_pending:'Starting',stop_pending:'Stopping',paused:'Paused',other:'Other SCM state',unavailable:'Unavailable'};
 function renderService(v,desktop){
   $('service-state').textContent=serviceStates[v.state]||v.state;
+  $('service-state').dataset.state=v.state==='running'?'running':['start_pending','stop_pending','unavailable','other','paused'].includes(v.state)?'warning':'neutral';
   $('service-detail').textContent=v.detail||(!desktop?'Native administration is available only in the interactive desktop monitor.':'Read directly from Windows Service Control Manager.');
   $('service-account').textContent='Account: '+(v.account||'—');
   $('service-start-type').textContent='Startup: '+(v.start_type||'—');
@@ -365,7 +427,7 @@ $('quit').onclick=()=>{
   if(busy||!confirm('Exit Process Monitor and stop all managed applications?'+(dirty()?' Unsaved changes will be discarded.':'')))return;
   exclusive('Requesting shutdown…',async()=>{
     await request('/api/quit','POST');closing=true;clearDraft();remember('');$('dashboard').hidden=true;$('logout').hidden=true;$('login').hidden=true;
-    $('connection').textContent='Shutdown requested';notice('Shutdown requested. Process Monitor will stop its managed applications and exit. Open the EXE again to reconnect.');
+    connection('Shutdown requested','warning');notice('Shutdown requested. Process Monitor will stop its managed applications and exit. Open the EXE again to reconnect.');
   });
 };
 window.addEventListener('beforeunload',event=>{if(dirty()||busy||pickerPending){event.preventDefault();event.returnValue='';}});
