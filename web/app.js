@@ -45,14 +45,14 @@ function icon(name){
   node.innerHTML=glyphs[name];return node;
 }
 function withIcon(node,name){node.prepend(icon(name));return node;}
-const phaseIcons={running:'check',stopped:'stop',stopping:'wait',restart_wait:'wait',exited:'exited',failed:'alert',unknown:'unknown'};
+const phaseIcons={starting:'wait',running:'check',stopped:'stop',stopping:'wait',restart_wait:'wait',exited:'exited',failed:'alert',unknown:'unknown'};
 for(const [id,name] of Object.entries({'show-processes':'apps','show-settings':'settings','show-service':'service','show-diagnostics':'logs','show-about':'info','quit':'exit','logout':'lock','add-process':'add','cancel-editor':'back','reload-editor':'restart','reload-settings':'restart','refresh-service':'restart','monitor-log':'logs','refresh-log':'restart','copy-log':'copy','open-data':'folder'}))withIcon($(id),name);
 for(const button of document.querySelectorAll('[data-service]')){
   const name={start:'start',stop:'stop',automatic:'settings',manual:'settings',remove:'remove','install-local':'add','install-dedicated':'add'}[button.dataset.service];
   if(name)withIcon(button,name);
 }
 function connection(text,state){$('connection').textContent=text;$('connection').dataset.state=state;}
-const phases = {running:'Running', stopped:'Stopped', stopping:'Stopping', restart_wait:'Restart scheduled', exited:'Exited', failed:'Failed', unknown:'Unknown'};
+const phases = {starting:'Starting',running:'Running', stopped:'Stopped', stopping:'Stopping', restart_wait:'Restart scheduled', exited:'Exited', failed:'Failed', unknown:'Unknown'};
 let token='', panel='process', base=null, editorId=null, selectedLog=null;
 let generalDirty=false, editorDirty=false, startupDirty=false, startupAvailable=false;
 let busy=false, generation=0, timer, refreshing=false, pickerPending=false, closing=false;
@@ -144,7 +144,7 @@ function render(items){
       if(disabled&&['edit','remove'].includes(action))b.title='Stop this application and cancel queued restarts first';
       controls.append(b);
     }
-    button('start','Start',()=>act(p.id,'start'),['running','stopping','unknown'].includes(p.phase),'primary');
+    button('start','Start',()=>act(p.id,'start'),['starting','running','stopping','unknown'].includes(p.phase),'primary');
     button('stop','Stop',()=>act(p.id,'stop'),['stopped','exited'].includes(p.phase));
     button('restart','Restart',()=>act(p.id,'restart'));
     button('edit','Edit',()=>openEditor(p.id),!p.editable);

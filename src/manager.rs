@@ -1,6 +1,8 @@
 use crate::{config::ProcessConfig, job::Job};
 use serde::Serialize;
-use std::{path::PathBuf, time::{Duration, Instant}};
+use std::{path::PathBuf, time::{Duration, Instant},
+    sync::{Arc, Mutex, atomic::{AtomicBool, AtomicUsize, Ordering}},
+    thread::{self, JoinHandle}};
 
 const MAX_RETRIES: u8 = 5;
 const RETRY_DELAY: Duration = Duration::from_secs(5);
@@ -8,7 +10,29 @@ const STABLE: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Serialize, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
-enum Phase { Stopped, Running, Stopping, RestartWait, Exited, Failed, Unknown }
+enum Phase { Stopped, Starting, Running, Stopping, RestartWait, Exited, Failed, Unknown }
+
+const MAX_LIFECYCLE_WORKERS: usize = 16;
+static LIFECYCLE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+struct LifecyclePermit;
+impl LifecyclePermit {
+    fn acquire() -> Option<Self> {
+        LIFECYCLE_WORKERS.fetch_update(Ordering::AcqRel, Ordering::Acquire,
+            |n| (n < MAX_LIFECYCLE_WORKERS).then_some(n + 1)).ok().map(|_| Self)
+    }
+}
+impl Drop for LifecyclePermit {
+    fn drop(&mut self) { LIFECYCLE_WORKERS.fetch_sub(1, Ordering::AcqRel); }
+}
+enum Worker {
+    Launch { task: JoinHandle<anyhow::Result<Job>>, cancel: Arc<AtomicBool> },
+    Close(JoinHandle<()>),
+}
+impl Worker {
+    fn finished(&self) -> bool {
+        match self { Self::Launch { task, .. } => task.is_finished(), Self::Close(task) => task.is_finished() }
+    }
+}
 
 #[derive(Serialize)]
 pub struct Snapshot {
@@ -30,6 +54,7 @@ pub struct Entry {
     log: PathBuf,
     output: crate::terminal::Output,
     job: Option<Job>,
+    worker: Option<Worker>,
     phase: Phase,
     started: Option<Instant>,
     pending: Option<Instant>,
@@ -48,7 +73,7 @@ impl Entry {
     pub fn new(config: ProcessConfig, logs: &std::path::Path) -> Self {
         let log = logs.join(format!("terminal-{}", config.id));
         let desired = config.autostart;
-        let mut e = Self { config, log, output:crate::terminal::output(), job:None, phase:Phase::Stopped, started:None, pending:None, desired, stopping:false, retries:0, exit:None, error:None, observation_error:None, active:Some(0), pid:None, service:false };
+        let mut e = Self { config, log, output:crate::terminal::output(), job:None, worker:None, phase:Phase::Stopped, started:None, pending:None, desired, stopping:false, retries:0, exit:None, error:None, observation_error:None, active:Some(0), pid:None, service:false };
         if desired { e.pending = Some(Instant::now()); e.phase = Phase::RestartWait; }
         e
     }
@@ -58,7 +83,7 @@ impl Entry {
         self.output.subscribe()
     }
     pub fn config(&self) -> &ProcessConfig { &self.config }
-    pub fn editable(&self) -> bool { self.job.is_none() && self.pending.is_none() }
+    pub fn editable(&self) -> bool { !self.has_job() && self.pending.is_none() }
     pub fn new_idle(config: ProcessConfig, logs: &std::path::Path) -> Self {
         let mut entry = Self::new(config, logs);
         entry.pending = None;
@@ -77,34 +102,134 @@ impl Entry {
             self.desired = false;
         }
     }
+    fn launch_failed(&mut self, e: anyhow::Error) {
+        if self.stopping {
+            self.complete_generation(Instant::now());
+        } else {
+            tracing::warn!(process = %self.config.id, error = %e, "launch failed");
+            self.error = Some(format!("{e:#}"));
+            self.phase = Phase::Failed;
+            self.retry(Instant::now());
+        }
+    }
     fn launch(&mut self) {
-        if self.job.is_some() { return; }
+        if self.has_job() { return; }
+        let Some(permit) = LifecyclePermit::acquire() else {
+            self.pending = Some(Instant::now());
+            self.phase = Phase::Starting;
+            return;
+        };
         self.pending = None;
         self.stopping = false;
         self.error = None;
         self.observation_error = None;
-        let result = if self.service { crate::service_security::workload(&self.config) } else { Ok(Vec::new()) }
-            .and_then(|_guards| Job::launch(&self.config, &self.log, self.output.clone()));
-        match result {
-            Ok(job) => {
-                self.pid = Some(job.pid);
-                self.active = None;
-                self.job = Some(job);
-                self.started = Some(Instant::now());
-                self.phase = Phase::Running;
-                tracing::info!(process = %self.config.id, pid = ?self.pid, "process started");
+        self.phase = Phase::Starting;
+        let config = self.config.clone();
+        let log = self.log.clone();
+        let updates = self.output.clone();
+        let service = self.service;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancelled = cancel.clone();
+        // Native process creation and failure cleanup may block. Do not do
+        // either on the manager mutex or an HTTP executor thread.
+        match thread::Builder::new().name("process-launch".into()).spawn(move || {
+            let _permit = permit;
+            let _guards = if service { crate::service_security::workload(&config)? } else { Vec::new() };
+            anyhow::ensure!(!cancelled.load(Ordering::Acquire), "launch cancelled");
+            let job = Job::launch(&config, &log, updates)?;
+            if cancelled.load(Ordering::Acquire) {
+                let _ = job.stop();
+                // Job's kill-on-close and terminal drain complete before this
+                // worker resolves; no replacement can overlap this generation.
+                drop(job);
+                anyhow::bail!("launch cancelled");
             }
+            Ok(job)
+        }) {
+            Ok(task) => self.worker = Some(Worker::Launch { task, cancel }),
+            Err(e) => self.launch_failed(e.into()),
+        }
+    }
+    fn complete_generation(&mut self, now: Instant) {
+        self.started = None;
+        self.pid = None;
+        self.active = Some(0);
+        if self.stopping {
+            self.stopping = false;
+            self.phase = Phase::Stopped;
+            if self.desired { self.pending = Some(now); self.phase = Phase::RestartWait; }
+        } else {
+            self.phase = if self.exit == Some(0) { Phase::Exited } else { Phase::Failed };
+            self.retry(now);
+        }
+    }
+    fn close_generation(&mut self) {
+        self.phase = Phase::Stopping;
+        let Some(permit) = LifecyclePermit::acquire() else { return; };
+        let Some(job) = self.job.take() else { return; };
+        // Keep ownership recoverable if spawning the teardown worker fails.
+        let slot = Arc::new(Mutex::new(Some(job)));
+        let closing = slot.clone();
+        match thread::Builder::new().name("process-close".into()).spawn(move || {
+            let _permit = permit;
+            let job = closing.lock().unwrap().take();
+            drop(job);
+        }) {
+            Ok(task) => self.worker = Some(Worker::Close(task)),
             Err(e) => {
-                tracing::warn!(process = %self.config.id, error = %e, "launch failed");
-                self.error = Some(format!("{e:#}"));
-                self.phase = Phase::Failed;
-                self.retry(Instant::now());
+                self.job = slot.lock().unwrap().take();
+                self.observation_error = Some(format!("terminal cleanup could not start: {e}"));
             }
         }
     }
-    // Observation may schedule a start, but never launches a process.
+    // Observation collects completed native work, but never launches a process.
     pub fn observe(&mut self) {
         let now = Instant::now();
+        if self.worker.as_ref().is_some_and(|w| !w.finished()) { return; }
+        if let Some(worker) = self.worker.take() {
+            match worker {
+                Worker::Launch { task, .. } => match task.join() {
+                    Ok(Ok(job)) => {
+                        self.pid = Some(job.pid);
+                        self.active = None;
+                        self.job = Some(job);
+                        self.started = Some(now);
+                        self.phase = Phase::Running;
+                        if self.stopping {
+                            // Stop could race the worker's last cancellation check.
+                            if let Some(job) = &self.job {
+                                if let Err(e) = job.stop() {
+                                    self.error = Some(format!("stop failed: {e}"));
+                                    self.stopping = false;
+                                    self.desired = false;
+                                }
+                            }
+                        }
+                    }
+                    Ok(Err(e)) => { self.launch_failed(e); return; }
+                    Err(_) => {
+                        self.error = Some("native launch worker panicked".into());
+                        self.desired = false;
+                        self.pending = None;
+                        self.phase = Phase::Failed;
+                        self.stopping = false;
+                        return;
+                    }
+                },
+                Worker::Close(task) => {
+                    if task.join().is_err() {
+                        self.error = Some("native terminal cleanup worker panicked".into());
+                        self.desired = false;
+                        self.pending = None;
+                        self.phase = Phase::Failed;
+                        self.stopping = false;
+                        return;
+                    }
+                    self.complete_generation(now);
+                    return;
+                }
+            }
+        }
         if let Some(job) = &self.job {
             match (job.active(), job.root_pid()) {
                 (Ok(n), Ok(pid)) => {
@@ -113,18 +238,8 @@ impl Entry {
                     self.pid = pid;
                     if n == 0 && pid.is_none() {
                         self.exit = job.exit_code().ok();
-                        tracing::info!(process = %self.config.id, exit = ?self.exit, "process tree ended");
                         self.reset_retry_budget(now);
-                        self.job = None;
-                        self.started = None;
-                        if self.stopping {
-                            self.stopping = false;
-                            self.phase = Phase::Stopped;
-                            if self.desired { self.pending = Some(now); self.phase = Phase::RestartWait; }
-                        } else {
-                            self.phase = if self.exit == Some(0) { Phase::Exited } else { Phase::Failed };
-                            self.retry(now);
-                        }
+                        self.close_generation();
                     } else {
                         self.phase = if self.stopping { Phase::Stopping } else { Phase::Running };
                         if !self.stopping { self.reset_retry_budget(now); }
@@ -136,7 +251,6 @@ impl Entry {
                     self.pid = None;
                     if self.observation_error.is_none() { tracing::warn!(process = %self.config.id, "job observation failed"); }
                     self.observation_error = Some(format!("job query failed: {a:?}, {b:?}"));
-                    // Retain ownership; never launch another tree when status is uncertain.
                 }
             }
         }
@@ -146,7 +260,7 @@ impl Entry {
     }
     pub fn tick(&mut self) {
         self.observe();
-        if self.job.is_none() && self.desired && self.pending.is_some_and(|t| Instant::now() >= t) {
+        if !self.has_job() && self.desired && self.pending.is_some_and(|t| Instant::now() >= t) {
             self.launch();
         }
     }
@@ -155,8 +269,8 @@ impl Entry {
         match action {
             "start" => {
                 self.observe();
-                if self.job.is_some() {
-                    if self.stopping { return Err("stop in progress; use restart to queue a start".into()); }
+                if self.has_job() {
+                    if self.stopping || self.phase == Phase::Stopping { return Err("stop in progress; use restart to queue a start".into()); }
                     return Ok(());
                 }
                 self.desired = true;
@@ -172,7 +286,13 @@ impl Entry {
                 self.pending = None;
                 self.retries = 0;
                 self.error = None;
-                if let Some(job) = &self.job {
+                if let Some(worker) = &self.worker {
+                    if let Worker::Launch { cancel, .. } = worker {
+                        cancel.store(true, Ordering::Release);
+                    }
+                    self.stopping = true;
+                    self.phase = Phase::Stopping;
+                } else if let Some(job) = &self.job {
                     if !self.stopping {
                         if let Err(e) = job.stop() {
                             tracing::warn!(process = %self.config.id, error = %e, "stop failed");
@@ -192,7 +312,7 @@ impl Entry {
         }
         Ok(())
     }
-    pub fn has_job(&self) -> bool { self.job.is_some() }
+    pub fn has_job(&self) -> bool { self.job.is_some() || self.worker.is_some() }
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             id:self.config.id.clone(), name:self.config.name.clone(), phase:self.phase,
@@ -257,7 +377,12 @@ mod tests {
             autostart: false, autorestart: true, env:Default::default(),
         }, &dir);
         e.action("start").unwrap();
-        assert!(e.has_job());
+        let launch_deadline = Instant::now() + Duration::from_secs(10);
+        while e.job.is_none() && Instant::now() < launch_deadline {
+            e.observe();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(e.job.is_some());
         e.observation_error = Some("old query error".into());
         e.observe();
         assert!(e.observation_error.is_none());
@@ -272,6 +397,11 @@ mod tests {
         assert!(job.root_pid().unwrap().is_none());
         e.log = dir.join("unexpected-restart.log");
         e.observe();
+        let close_deadline = Instant::now() + Duration::from_secs(10);
+        while e.has_job() && Instant::now() < close_deadline {
+            e.observe();
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(e.phase, Phase::RestartWait);
         assert!(e.pending.is_some() && e.job.is_none());
         e.action("stop").unwrap();
