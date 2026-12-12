@@ -51,6 +51,16 @@ struct Catalog {
     records: HashMap<String, Record>,
     error: Option<String>,
 }
+#[derive(Serialize)]
+pub struct HistoryStatus {
+    pub limit_bytes: u64,
+    pub charged_bytes: u64,
+    pub records: usize,
+    pub record_limit: usize,
+    pub blocked_records: usize,
+    pub over_budget: bool,
+    pub error: Option<String>,
+}
 pub struct History {
     root: PathBuf,
     limit: u64,
@@ -146,15 +156,24 @@ impl History {
             tracing::error!(error=%e, "terminal store unavailable; native capture remains enabled");
             catalog.error = Some("Terminal history requires recovery; existing data was preserved".into());
         }
-        Arc::new(Self { root, limit, count_limit, catalog: Mutex::new(catalog) })
+        let history = Arc::new(Self { root, limit, count_limit, catalog: Mutex::new(catalog) });
+        {
+            let mut catalog = history.catalog.lock().unwrap();
+            if catalog.error.is_none() {
+                if let Err(e) = history.prune(&mut catalog, 0, false) {
+                    tracing::warn!(error=%e, "existing terminal store exceeds reclaimable retention");
+                }
+            }
+        }
+        history
     }
     pub fn path(&self, id: &str) -> PathBuf { self.dir(id).join("output.vt") }
     fn dir(&self, id: &str) -> PathBuf { self.root.join(format!("session-{id}")) }
     fn charged(c: &Catalog) -> u64 {
         c.records.values().fold(0u64, |sum, r| sum.saturating_add(r.charge()))
     }
-    fn prune(&self, catalog: &mut Catalog, reserve: u64) -> Result<()> {
-        while catalog.records.len() >= self.count_limit ||
+    fn prune(&self, catalog: &mut Catalog, reserve: u64, new_record: bool) -> Result<()> {
+        while catalog.records.len().saturating_add(usize::from(new_record)) > self.count_limit ||
             Self::charged(catalog).saturating_add(reserve) > self.limit {
             let id = catalog.records.values()
                 .filter(|r| !r.active && r.meta.recording != Recording::Recording && r.pins.load(Ordering::Acquire) == 0 && !r.blocked)
@@ -187,7 +206,7 @@ impl History {
         let mut c = self.catalog.lock().unwrap();
         ensure!(c.error.is_none(), "terminal store is unavailable");
         ensure!(!c.records.contains_key(&meta.id), "duplicate terminal session");
-        self.prune(&mut c, reserve)?;
+        self.prune(&mut c, reserve, true)?;
         regular(&self.root, true)?;
         let dir = self.dir(&meta.id);
         fs::create_dir(&dir)?;
@@ -236,6 +255,13 @@ impl History {
         if let Ok(mut c) = self.catalog.lock() {
             if let Some(record) = c.records.get_mut(id) { record.active = false; }
         }
+    }
+    pub fn status(&self) -> HistoryStatus {
+        let c = self.catalog.lock().unwrap();
+        let charged = Self::charged(&c);
+        HistoryStatus { limit_bytes: self.limit, charged_bytes: charged, records: c.records.len(),
+            record_limit: self.count_limit, blocked_records: c.records.values().filter(|r| r.blocked).count(),
+            over_budget: charged > self.limit || c.records.len() > self.count_limit, error: c.error.clone() }
     }
     pub fn sessions(&self) -> Vec<Session> {
         let c = self.catalog.lock().unwrap();

@@ -577,7 +577,8 @@ $('legacy-download').onclick=()=>exclusive('Preparing original log…',async()=>
   if(name)await nativeDownload('/api/console/legacy/'+encodeURIComponent(name)+'/grant',name);
 });
 async function loadHistory(){
-  const records=await request('/api/console/sessions');
+  const [records,status]=await Promise.all([request('/api/console/sessions'),request('/api/console/status')]);
+  $('history-status').textContent=(status.charged_bytes/1048576).toFixed(1)+' / '+(status.limit_bytes/1048576)+' MiB reserved or retained · '+status.records+' / '+status.record_limit+' sessions'+(status.over_budget?' · over budget':'')+(status.blocked_records?' · '+status.blocked_records+' blocked records':'')+(status.error?' · '+status.error:'');
   const select=$('terminal-history');select.replaceChildren();
   const first=el('option',selectedLog?'Latest session':'Monitor log');first.value='';select.append(first);
   for(const record of records){

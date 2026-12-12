@@ -328,6 +328,13 @@ impl ConsoleFeed {
         }
     }
 }
+async fn history_status(State(app): State<Shared>) -> Response {
+    let history = app.history.clone();
+    match tokio::task::spawn_blocking(move || history.status()).await {
+        Ok(status) => Json(status).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
 async fn inventory(State(app): State<Shared>) -> Response {
     let history = app.history.clone();
     match tokio::task::spawn_blocking(move || history.sessions()).await {
@@ -486,6 +493,8 @@ async fn redeem_grant(State(app): State<Shared>, RoutePath(token): RoutePath<Str
     download_response(&app, grant.download)
 }
 
+#[derive(Serialize)]
+struct DiagnosticStatus { lost_writes: u64 }
 async fn diagnostic_status() -> Json<DiagnosticStatus> {
     Json(DiagnosticStatus { lost_writes: crate::diagnostics::lost_writes() })
 }
@@ -650,6 +659,7 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         .route("/api/processes/{id}/console", get(console_stream))
         .route("/api/processes/{id}/console/download", get(console_download))
         .route("/api/console/sessions", get(inventory))
+        .route("/api/console/status", get(history_status))
         .route("/api/console/sessions/{id}/stream", get(history_stream))
         .route("/api/console/sessions/{id}/grant", post(issue_grant))
         .route("/api/console/grant/{token}", get(redeem_grant))

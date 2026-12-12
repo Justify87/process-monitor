@@ -85,7 +85,7 @@
 <section id="diagnostics-panel" hidden aria-labelledby="log-title">
   <div class="section-title"><div><h2 id="log-title">Diagnostics</h2><p id="log-location" class="muted path"></p></div><div class="controls"><button id="monitor-log">Monitor log</button><button id="refresh-log">Refresh log</button><button id="copy-log">Copy log</button><button id="open-data" hidden>Open data folder</button></div></div>
   <p class="muted note">Monitor log: 2 MiB current + 2 MiB previous. Managed terminal history is separately bounded; older unpinned sessions may be removed.</p>
-  <div class="surface"><label for="terminal-history">Terminal session history</label><select id="terminal-history"></select><p class="muted note">Select a retained session, including history of removed applications. Original legacy log files are not changed.</p></div>
+  <div class="surface"><label for="terminal-history">Terminal session history</label><select id="terminal-history"></select><p id="history-status" class="muted note" role="status"></p><p class="muted note">Select a retained session, including history of removed applications. Original legacy log files are not changed.</p></div>
   <section id="legacy-section" class="surface" hidden><label for="legacy-history">Legacy original log files</label><select id="legacy-history"></select><p class="muted note">Original files are not included in terminal retention, changed or rendered as terminal history.</p><button id="legacy-download" type="button">Download original</button></section>
   <pre id="diagnostic-log" tabindex="0" aria-label="Recent log entries"></pre>
   <div id="console-view" class="surface console-view" hidden>

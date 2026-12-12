@@ -141,6 +141,10 @@ def smoke(exe):
             for k,v in entry.items(): rows.append(f"{k}={json.dumps(v,ensure_ascii=False)}")
             if entry["id"]=="listener": rows.append('env = { PM_TEST_ENV = "test-雪" }')
         config.write_text("\n".join(rows)+"\n", encoding="utf-8")
+        legacy=root/"logs"/"process-old.log"
+        legacy.parent.mkdir()
+        original=b"legacy\x00\xff\r\n\x1b[31m"
+        legacy.write_bytes(original)
         base=f"http://127.0.0.1:{p}"
         def api(path, method="GET", body=None, auth=True, origin=None):
             headers={"Authorization":"Bearer "+token} if auth else {}
@@ -174,6 +178,16 @@ def smoke(exe):
             with urllib.request.urlopen(base+"/",timeout=3) as response: check(b"Process Monitor" in response.read(),"dashboard missing")
             settings=api("/api/settings")
             check("token" not in settings,"token leaked")
+            check(settings["terminal_retention_mib"]==256,"legacy configuration default retention missing")
+            denied("/api/console/legacy","GET",401,auth=False)
+            denied("/api/console/sessions","GET",403,origin="http://example.org")
+            check(api("/api/console/legacy")==[{"name":"process-old.log","bytes":len(original)}],"legacy inventory incorrect")
+            grant=api("/api/console/legacy/process-old.log/grant","POST")["url"]
+            with urllib.request.urlopen(base+grant,timeout=4) as response:
+                check(response.read()==original,"legacy download changed original bytes")
+            denied(grant,"GET",404,auth=False)
+            denied("/api/console/legacy/not-a-log/grant","POST",404)
+            check(legacy.read_bytes()==original,"legacy bytes changed")
             denied("/api/processes/ping/console","GET",401,auth=False)
             denied("/api/processes/unknown/console","GET",404)
             denied("/api/processes/ping/console/download","GET",401,auth=False)
@@ -189,8 +203,18 @@ def smoke(exe):
                 check("CONPTY Unicode: \u00fc \u96ea \U0001f680".encode("utf-8") in data,"download lost native Unicode bytes")
             with urllib.request.urlopen(urllib.request.Request(base+"/api/processes/listener/console",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
                 terminal_data(response,"CONPTY Unicode: \u00fc \u96ea \U0001f680".encode("utf-8"))
-            print("Native ConPTY, invisible console, UTF-8 download and running history verified")
+            session=wait(lambda:next((r for r in api("/api/console/sessions") if r["app_id"]=="listener"),None))
+            session_id=session["id"]
+            grant=api(f"/api/console/sessions/{session_id}/grant","POST")["url"]
+            with urllib.request.urlopen(base+grant,timeout=4) as response:
+                check(response.read()==data,"native download grant altered retained snapshot")
+            denied(grant,"GET",404,auth=False)
+            denied(f"/api/console/sessions/{session_id}/grant","POST",401,auth=False)
+            denied("/api/console/sessions/invalid/stream","GET",404)
+            print("Native ConPTY, invisible console, UTF-8 download, running history, one-use grants and original legacy bytes verified")
             bad={k:settings[k] for k in ("instance","revision","port","debug","process")}
+            denied("/api/settings","PUT",400,body={**bad,"terminal_retention_mib":15})
+            denied("/api/settings","PUT",400,body={**bad,"terminal_retention_mib":1025})
             bad["process"]=json.loads(json.dumps(bad["process"]))
             bad["process"][0]["name"]="changed while running"
             denied("/api/settings","PUT",400,body=bad)
@@ -225,6 +249,7 @@ def smoke(exe):
             except OSError: pass
             check(proc.wait(timeout=15)==0,"UI exit failed")
             check(not alive(fourth["root_pid"]) and not alive(listener["root_pid"]),"child survived UI exit")
+            check(legacy.read_bytes()==original,"legacy original changed during lifecycle or restart")
             print("Foreground smoke passed")
         finally:
             if proc and proc.poll() is None: proc.kill(); proc.wait(timeout=10)
