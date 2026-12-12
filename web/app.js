@@ -62,6 +62,7 @@ function notice(text,kind='info'){
   $('message').textContent=text;$('message').dataset.kind=kind;$('message').hidden=!text;
 }
 function remember(value){
+  if(token!==value)closeConsole();
   token=value;try{if(value)sessionStorage.setItem('pm-token',value);else sessionStorage.removeItem('pm-token');}catch{}
 }
 class HttpError extends Error{constructor(status,text){super(text||'HTTP '+status);this.status=status;}}
@@ -71,9 +72,10 @@ async function request(path,method='GET',body,signal=AbortSignal.timeout(8000),c
   return res.json();
 }
 function connected(){
-  connection('Connected','connected');$('login').hidden=true;$('dashboard').hidden=false;$('logout').hidden=false;
+  connection('Connected','connected');$('login').hidden=true;$('dashboard').hidden=false;$('logout').hidden=false;if(panel==='diagnostics'&&selectedLog)openConsole();
 }
 function disconnected(error){
+  closeConsole();
   connection('Disconnected','warning');
   if(error?.status===401){remember('');$('login').hidden=false;$('separate-session').hidden=true;}
   $('processes').replaceChildren(el('p','Status unavailable. Reconnect or wait for the monitor.','empty'));
@@ -94,6 +96,7 @@ function clearDraft(){
   $('edit-processes').replaceChildren();reportDraft();
 }
 function showPanel(name){
+  if(name!=='diagnostics')closeConsole();
   panel=name;
   history.replaceState(null,'',location.pathname+(['settings','service','diagnostics','about'].includes(name)?'?view='+name:''));
   for(const p of ['process','editor','settings','service','diagnostics','about'])$(p+'-panel').hidden=p!==name;
@@ -146,7 +149,7 @@ function render(items){
     button('restart','Restart',()=>act(p.id,'restart'));
     button('edit','Edit',()=>openEditor(p.id),!p.editable);
     button('remove','Remove',()=>removeApplication(p.id),!p.editable,'danger');
-    button('logs','Logs',()=>diagnostics(p.id));
+    button('logs','Console',()=>diagnostics(p.id));
     row.append(info,controls);return row;
   });
   if(!rows.length){
@@ -405,18 +408,105 @@ async function loadView(name,id=null){
   }else if(name==='diagnostics'){
     const entry=id?s.process.find(p=>p.id===id):null;
     if(id&&!entry)throw new Error('Application no longer exists.');
-    const log=await request(id?'/api/processes/'+encodeURIComponent(id)+'/log':'/api/diagnostics');
-    clearDraft();selectedLog=id;canQuit(s);
-    $('log-title').textContent=entry?entry.name+' — application log':'Diagnostics';
+    const log=id?'':await request('/api/diagnostics');
+    closeConsole();clearDraft();selectedLog=id;canQuit(s);
+    $('log-title').textContent=entry?entry.name+' — console':'Diagnostics';
     $('log-location').textContent=entry?s.log_path.replace(/monitor\.log$/,'logs\\process-'+id+'.log'):s.log_path;
     $('open-data').hidden=!s.desktop;
-    $('diagnostic-log').textContent=log;showPanel('diagnostics');
+    $('diagnostic-log').textContent=log;$('diagnostic-log').hidden=!!entry;
+    $('console-view').hidden=!entry;
+    const refresh=$('refresh-log');refresh.replaceChildren(document.createTextNode(entry?'Reconnect console':'Refresh log'));withIcon(refresh,'restart');
+    showPanel('diagnostics');if(entry)openConsole();
   }
 }
 async function navigate(name,id=null,force=false){
   if(busy||(!force&&panel===name&&name!=='diagnostics')||!mayLeave())return;
   await exclusive('Loading '+name+'…',async()=>{await loadView(name,id);notice('');});
 }
+
+// The terminal and its fetch are owned by the visible diagnostics view, not
+// by the app status timer. Abort on navigation, hidden tab, lock or shutdown.
+let consoleAssets, consoleSession=null;
+function closeConsole(){
+  const old=consoleSession;consoleSession=null;
+  if(old){old.controller.abort();old.term?.dispose();}
+  $('console-terminal').replaceChildren();
+  $('console-status').textContent='Not connected';
+}
+function terminalAssets(){
+  if(!consoleAssets){
+    const css=el('link');css.rel='stylesheet';css.href='/xterm.css';
+    const ready=new Promise((resolve,reject)=>{css.onload=resolve;css.onerror=()=>reject(new Error('Terminal stylesheet unavailable'));});
+    document.head.append(css);
+    consoleAssets=Promise.all([import('/xterm.js'),ready]).catch(e=>{css.remove();consoleAssets=null;throw e;});
+  }
+  return consoleAssets;
+}
+function consoleVisible(){return panel==='diagnostics'&&!!selectedLog&&!!token&&!closing&&!document.hidden&&!$('dashboard').hidden;}
+async function openConsole(){
+  if(!consoleVisible()||consoleSession)return;
+  const session={controller:new AbortController(),term:null,follow:true,id:selectedLog};
+  consoleSession=session;
+  const signal=session.controller.signal,active=()=>consoleSession===session&&!signal.aborted;
+  $('console-status').textContent='Loading terminal…';
+  $('console-follow').setAttribute('aria-pressed','true');
+  try{
+    await terminalAssets();
+    if(!active())return;
+    const term=new globalThis.Terminal({cols:120,rows:30,scrollback:10000,disableStdin:true,
+      cursorBlink:false,fontFamily:'Consolas, ui-monospace, monospace',fontSize:13,
+      theme:{background:'#10131c',foreground:'#e4e6f0',cursor:'#a8aec4'},
+      linkHandler:{activate:()=>{},allowNonHttpProtocols:false}});
+    session.term=term;term.open($('console-terminal'));
+    const res=await fetch('/api/processes/'+encodeURIComponent(session.id)+'/console',{
+      headers:{Authorization:'Bearer '+token},cache:'no-store',credentials:'omit',signal});
+    if(!active())return;
+    if(!res.ok||!res.body)throw new Error('Console unavailable (HTTP '+res.status+')');
+    $('console-status').textContent='Live · read-only';
+    const reader=res.body.getReader();
+    try{
+      while(active()){
+        const {value,done}=await reader.read();
+        if(done||!active())break;
+        // Byte writes preserve split UTF-8 and VT sequences across HTTP chunks.
+        // Disposal also resolves an in-flight write when leaving the view.
+        await new Promise(resolve=>{
+          const finish=()=>{signal.removeEventListener('abort',finish);resolve();};
+          signal.addEventListener('abort',finish,{once:true});term.write(value,finish);
+        });
+        if(active()&&session.follow)term.scrollToBottom();
+      }
+    }finally{reader.releaseLock();}
+    if(active())$('console-status').textContent='Disconnected · reconnect to resume';
+  }catch(e){if(active())$('console-status').textContent='Console unavailable: '+(e.message||String(e));}
+}
+$('console-follow').onclick=()=>{
+  const s=consoleSession;if(!s)return;
+  s.follow=!s.follow;$('console-follow').setAttribute('aria-pressed',String(s.follow));
+  if(s.follow)s.term?.scrollToBottom();
+};
+$('console-fullscreen').onclick=async()=>{
+  try{if(document.fullscreenElement)await document.exitFullscreen();else await $('console-view').requestFullscreen();}
+  catch(e){notice('Full screen unavailable: '+e.message,'error');}
+};
+$('console-download').onclick=()=>exclusive('Preparing transcript…',async()=>{
+  const res=await fetch('/api/processes/'+encodeURIComponent(selectedLog)+'/console/download',{
+    headers:{Authorization:'Bearer '+token},cache:'no-store',credentials:'omit'});
+  if(!res.ok)throw new Error('Transcript unavailable (HTTP '+res.status+')');
+  if(res.status===204){notice('No transcript yet.');return;}
+  const url=URL.createObjectURL(await res.blob()),a=el('a');
+  a.href=url;a.download='process-'+selectedLog+'.log';a.click();URL.revokeObjectURL(url);
+});
+function copyConsole(){
+  const t=consoleSession?.term;if(!t)return '';
+  if(t.hasSelection())return t.getSelection();
+  const b=t.buffer.active,lines=[];
+  for(let i=0;i<b.length;i++)lines.push(b.getLine(i)?.translateToString(true)||'');
+  return lines.join('\n');
+}
+document.addEventListener('visibilitychange',()=>{if(document.hidden)closeConsole();else openConsole();});
+window.addEventListener('pagehide',closeConsole);
+
 function diagnostics(id=null){return navigate('diagnostics',id,true);}
 $('show-processes').onclick=()=>navigate('process');$('show-settings').onclick=()=>navigate('settings');
 $('reload-settings').onclick=()=>navigate('settings',null,true);
@@ -424,7 +514,7 @@ $('show-service').onclick=()=>navigate('service');$('refresh-service').onclick=(
 $('show-about').onclick=()=>navigate('about');
 $('show-diagnostics').onclick=()=>diagnostics();$('monitor-log').onclick=()=>diagnostics();$('refresh-log').onclick=()=>diagnostics(selectedLog);
 $('open-data').onclick=()=>exclusive('Opening monitor data folder…',async()=>{await request('/api/diagnostics/open-data','POST');notice('Data folder opened.','success');});
-$('copy-log').onclick=()=>exclusive('Copying log…',async()=>{await navigator.clipboard.writeText($('diagnostic-log').textContent);notice('Log copied.','success');});
+$('copy-log').onclick=()=>exclusive('Copying log…',async()=>{await navigator.clipboard.writeText(selectedLog?copyConsole():$('diagnostic-log').textContent);notice('Log copied.','success');});
 $('quit').onclick=()=>{
   if(busy||!confirm('Exit Process Monitor and stop all managed applications?'+(dirty()?' Unsaved changes will be discarded.':'')))return;
   exclusive('Requesting shutdown…',async()=>{
