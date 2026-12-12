@@ -24,6 +24,12 @@ jobs:
           persist-credentials: false
       - name: Release regression tests (no GitHub writes)
         run: python3 -m unittest discover -s scripts/tests -v
+      - name: Validate automatic version assignment against actual locked Cargo project
+        run: |
+          RELEASE_VERSION="$(python3 -c 'from pathlib import Path; from scripts.release import read_version, version; a,b,c=version(read_version(Path("."))); print(f"{a}.{b}.{c+1}")')"
+          export RELEASE_VERSION
+          python3 scripts/release.py apply-version
+          cargo +stable metadata --locked --format-version 1 > /dev/null
   windows:
     runs-on: windows-2025
     timeout-minutes: 20
@@ -38,6 +44,11 @@ jobs:
           persist-credentials: false
       - name: Rust toolchain
         run: rustup update stable --no-self-update
+      - name: Assign selected release version
+        if: inputs.expected_version != ''
+        env:
+          RELEASE_VERSION: ${{ inputs.expected_version }}
+        run: python scripts/release.py apply-version
       - name: Verify exact locked dependency notices
         run: python scripts/licenses.py
       - name: Unit and process-tree tests

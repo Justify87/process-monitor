@@ -56,6 +56,44 @@ def read_version(root):
     return value
 
 
+def versioned_inputs(root, value):
+    """Materialize only the root package version; never resolve new dependencies."""
+    base = read_version(root)
+    require(version(value) >= version(base), "Release version is below the Cargo baseline")
+    manifest = (root / "Cargo.toml").read_text(encoding="utf-8")
+    lock = (root / "Cargo.lock").read_text(encoding="utf-8")
+    if value == base:
+        return {"Cargo.toml": manifest, "Cargo.lock": lock}
+    # These are deliberately scoped to this repository's single root package.
+    # Parse both files and compare the entire resulting structures before writing.
+    old_manifest, old_lock = tomllib.loads(manifest), tomllib.loads(lock)
+    manifest, count = re.subn(r'(?m)^version = "' + re.escape(base) + r'"$',
+                              f'version = "{value}"', manifest)
+    require(count == 1, "Cannot identify unique root Cargo.toml version")
+    lock, count = re.subn(r'(?m)^(\[\[package\]\]\nname = "process-monitor"\n)version = "'
+                          + re.escape(base) + r'"$',
+                          lambda match: match[1] + f'version = "{value}"', lock)
+    require(count == 1, "Cannot identify unique root Cargo.lock version")
+    old_manifest["package"]["version"] = value
+    next(p for p in old_lock["package"] if p["name"] == "process-monitor"
+         and "source" not in p)["version"] = value
+    require(tomllib.loads(manifest) == old_manifest and tomllib.loads(lock) == old_lock,
+            "Version assignment would change other Cargo metadata")
+    return {"Cargo.toml": manifest, "Cargo.lock": lock}
+
+
+def input_hashes(root, value):
+    return {name: hashlib.sha256(content.encode("utf-8")).hexdigest()
+            for name, content in versioned_inputs(root, value).items()}
+
+
+def apply_version(root, value):
+    for name, content in versioned_inputs(root, value).items():
+        (root / name).write_text(content, encoding="utf-8", newline="\n")
+    require(read_version(root) == value, "Version assignment failed")
+    print(f"Cargo build version: {value}")
+
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     # Never forward a bearer token to a redirected origin.
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -170,8 +208,42 @@ def check_release(release, tag, manifest, *, draft=None):
         require(release["draft"] == draft, "Unexpected release publication state")
 
 
+def select_version(api, root, sha, run_id, preview):
+    """Use the Cargo baseline for the first release, then increment PATCH."""
+    base = version(read_version(root))
+    require(api.get("git/ref/heads/main")["object"]["sha"] == sha,
+            "main moved; start a new release from current main")
+    releases = list(api.pages("releases"))
+    tags = {t["name"] for t in api.pages("tags") if tag_version(t["name"]) is not None}
+    published = {r["tag_name"] for r in releases
+                 if not r["draft"] and tag_version(r["tag_name"]) is not None}
+    drafts = {r["tag_name"] for r in releases
+              if r["draft"] and tag_version(r["tag_name"]) is not None}
+    require(published <= tags, "Published release is missing its version tag")
+    pending = (tags - published) | drafts
+    if pending:
+        require(len(pending) == 1, "Multiple unpublished versions; inspect failed releases")
+        tag = next(iter(pending))
+        owned = tag_manifest(api, tag)
+        require(owned is not None and same_identity(owned, identity(tag[1:], sha, run_id, preview)),
+                "Unpublished version exists; re-run failed jobs of its original release run")
+        return tag[1:]
+    if published:
+        previous = max(published, key=tag_version)
+        previous_sha = tag_commit(api, previous)
+        if previous_sha == sha:
+            print(f"No new source commits since {previous}; no release needed.")
+            return None
+        require(api.get(f"compare/{previous_sha}...{sha}")["status"] == "ahead",
+                "Previous published version is not an ancestor with new commits")
+        major, minor, patch = tag_version(previous)
+        base = max(base, (major, minor, patch + 1))
+    return ".".join(map(str, base))
+
+
 def preflight(api, expected, root):
-    require(read_version(root) == expected["version"], "Requested version differs from Cargo version")
+    require(version(expected["version"]) >= version(read_version(root)),
+            "Release version is below the Cargo baseline")
     require(api.get("git/ref/heads/main")["object"]["sha"] == expected["sha"],
             "main moved; start a new release from current main (recover an unpublished draft first)")
     tag = "v" + expected["version"]
@@ -181,6 +253,10 @@ def preflight(api, expected, root):
     higher = [name for name in [r["tag_name"] for r in releases] + [t["name"] for t in tags]
               if tag_version(name) is not None and tag_version(name) > wanted]
     require(not higher, "Higher version already reserved or released: " + ", ".join(sorted(set(higher))))
+    published = {r["tag_name"] for r in releases if not r["draft"]}
+    pending = ({t["name"] for t in tags} - published) | {r["tag_name"] for r in releases if r["draft"]}
+    require(not any(name != tag and tag_version(name) is not None for name in pending),
+            "Another unpublished version exists; recover its original release run")
     existing = [r for r in releases if r["tag_name"] == tag]
     require(len(existing) <= 1, "Multiple releases for this tag")
     owned = tag_manifest(api, tag)
@@ -213,7 +289,8 @@ def assets_for(dist, expected):
             (records[name]["digest"][7:] + "  " + name + "\n").encode("ascii"),
             "Checksum file does not describe exactly the versioned EXE")
     build_info = json.loads((dist / "build-info.json").read_text(encoding="utf-8-sig"))
-    require(build_info["sha"] == expected["sha"] and build_info["arch"] == "X64"
+    require(build_info["sha"] == expected["sha"] and build_info["version"] == expected["version"]
+            and build_info["arch"] == "X64"
             and build_info["os"] == "Windows" and isinstance(build_info["rustc"], str)
             and re.fullmatch(r"rustc [^\r\n]+", build_info["rustc"]),
             "Build metadata does not match the release commit/platform")
@@ -237,9 +314,14 @@ def create_draft(api, tag, manifest, previous, root):
     if previous:
         params["previous_tag_name"] = previous
     generated = api.request("POST", "releases/generate-notes", params)
-    path = root / "docs" / "releases" / (tag + ".md")
-    curated = path.read_text(encoding="utf-8").strip() if path.is_file() else ""
-    body = "\n\n".join(filter(None, [curated, generated["body"],
+    intro = ("Download the standalone Windows x64 EXE, save it in a permanent folder "
+             "and double-click it. No installer is needed. The separate SHA256SUMS.txt "
+             "can be used to verify the download.")
+    overview = (root / "docs" / "releases" / "first-release.md").read_text(encoding="utf-8").strip() if not previous else ""
+    preview_note = ("**Preview:** Real target-PC workloads, GPU access, login/logoff and UAC behavior "
+                    "still require external acceptance. Stop/restart is forceful. The EXE is unsigned."
+                    if manifest["prerelease"] else "The EXE is unsigned; stop/restart is forceful.")
+    body = "\n\n".join(filter(None, [intro, overview, preview_note, generated["body"],
         f"Build: {manifest['sha']} · {manifest['build']['rustc']} · Windows x64 · "
         f"[Workflow run](https://github.com/{api.repo}/actions/runs/{manifest['run']})",
         release_marker(manifest)]))
@@ -295,20 +377,22 @@ def verify_published(api, rid, tag, manifest):
     if not confirmed.get("immutable"):
         print("::warning::GitHub did not report this release as immutable; enable repository protection before future releases.")
     print("Published and verified:", confirmed["html_url"])
+    return confirmed["html_url"]
 
 
 def publish(api, expected, root, dist, *, dry_run=False):
     paths, manifest = assets_for(dist, expected)
     tag = "v" + expected["version"]
     owned, release, previous = preflight(api, expected, root)
+    require(manifest["build"]["cargo_inputs"] == input_hashes(root, expected["version"]),
+            "Build Cargo inputs do not match the selected version and source")
     if owned is not None:
         require(owned == manifest, "Existing tag belongs to different artifact bytes; use original run artifact")
     if release is not None:
         check_release(release, tag, manifest)
         if not release["draft"]:
             # Lost response after publication: verify only; never edit a public release.
-            verify_published(api, release["id"], tag, manifest)
-            return
+            return verify_published(api, release["id"], tag, manifest)
     if dry_run:
         if release is not None:
             for name, asset in remote_assets(api, release["id"], manifest).items():
@@ -353,25 +437,41 @@ def publish(api, expected, root, dist, *, dry_run=False):
         "draft": False, "prerelease": manifest["prerelease"],
         "make_latest": "false" if manifest["prerelease"] else "true"})
     check_release(result, tag, manifest, draft=False)
-    verify_published(api, rid, tag, manifest)
+    return verify_published(api, rid, tag, manifest)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["preflight", "dry-run", "publish"])
+    parser.add_argument("mode", choices=["select", "apply-version", "dry-run", "publish"])
     parser.add_argument("--dist", type=Path, default=Path("dist"))
     args = parser.parse_args()
+    root = Path(__file__).resolve().parent.parent
+    if args.mode == "apply-version":
+        apply_version(root, os.environ["RELEASE_VERSION"])
+        return
     require(os.environ.get("GITHUB_REF") == "refs/heads/main", "Release must run from main")
     preview = os.environ.get("PRERELEASE")
     require(preview in ("true", "false"), "Invalid preview flag")
-    expected = identity(os.environ["RELEASE_VERSION"], os.environ["GITHUB_SHA"],
-                        os.environ["GITHUB_RUN_ID"], preview == "true")
+    sha, run_id = os.environ["GITHUB_SHA"], os.environ["GITHUB_RUN_ID"]
     api = GitHub(os.environ["GITHUB_REPOSITORY"], os.environ["GH_TOKEN"])
-    root = Path(__file__).resolve().parent.parent
-    if args.mode == "preflight":
-        preflight(api, expected, root)
-    else:
-        publish(api, expected, root, args.dist, dry_run=args.mode == "dry-run")
+    if args.mode == "select":
+        value = select_version(api, root, sha, run_id, preview == "true")
+        if value is not None:
+            preflight(api, identity(value, sha, run_id, preview == "true"), root)
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            output.write(f"version={value or ''}\n")
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+            summary.write(f"Selected release: **v{value}**\n" if value else
+                          "No new source commits. No duplicate release created.\n")
+        return
+    expected = identity(os.environ["RELEASE_VERSION"], sha, run_id, preview == "true")
+    url = publish(api, expected, root, args.dist, dry_run=args.mode == "dry-run")
+    with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+        if url:
+            summary.write(f"## [Process Monitor v{expected['version']}]({url})\n\n"
+                          f"Published and verified ({'preview' if expected['prerelease'] else 'stable'}).\n")
+        else:
+            summary.write(f"## v{expected['version']} dry run passed\n\nNo tag or release created.\n")
 
 
 if __name__ == "__main__":

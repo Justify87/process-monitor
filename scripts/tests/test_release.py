@@ -119,6 +119,8 @@ class ReleaseTests(unittest.TestCase):
         self.dist = self.root / "dist"
         self.dist.mkdir()
         self.api = FakeGitHub()
+        (self.root / "docs" / "releases").mkdir(parents=True)
+        (self.root / "docs" / "releases" / "first-release.md").write_text("First release overview")
         self.prepare("0.1.0")
 
     def prepare(self, version, preview=True):
@@ -130,7 +132,8 @@ class ReleaseTests(unittest.TestCase):
         self.zip.write_bytes(b"tested exe")
         self.checksum()
         (self.dist / "build-info.json").write_text(json.dumps({
-            "sha": SHA, "arch": "X64", "os": "Windows", "rustc": "rustc 1.99.0 (test)"}))
+            "sha": SHA, "version": version, "cargo_inputs": pm.input_hashes(self.root, version),
+            "arch": "X64", "os": "Windows", "rustc": "rustc 1.99.0 (test)"}))
 
     def checksum(self):
         (self.dist / "SHA256SUMS.txt").write_bytes(
@@ -138,6 +141,95 @@ class ReleaseTests(unittest.TestCase):
 
     def publish(self, dry_run=False):
         pm.publish(self.api, self.expected, self.root, self.dist, dry_run=dry_run)
+
+    def select(self):
+        return pm.select_version(self.api, self.root, SHA, "1234", True)
+
+    def prior_release(self, tag, sha=OTHER):
+        self.api.tags[tag] = {"object": {"type": "commit", "sha": sha}}
+        self.api.prior.append({"tag_name": tag, "draft": False, "prerelease": True})
+
+    def test_automatic_first_release_uses_cargo_baseline(self):
+        self.prepare("0.2.0")
+        self.assertEqual(self.select(), "0.2.0")
+        self.assertEqual(self.api.writes(), [])
+
+    def test_next_version_numeric_order_and_baseline_floor(self):
+        self.prior_release("v0.9.9")
+        self.prior_release("v0.10.9")
+        self.assertEqual(self.select(), "0.10.10")
+        self.prepare("0.11.0")
+        self.assertEqual(self.select(), "0.11.0")
+
+    def test_followup_publication_uses_versioned_source_inputs(self):
+        self.prepare("0.2.0")
+        self.prior_release("v0.2.0")
+        baseline = {name: (self.root / name).read_text() for name in ("Cargo.toml", "Cargo.lock")}
+        chosen = self.select()
+        self.assertEqual(chosen, "0.2.1")
+        self.prepare(chosen)
+        for name, content in baseline.items():
+            (self.root / name).write_text(content)
+        self.publish()
+        self.assertEqual(self.api.releases[1]["tag_name"], "v0.2.1")
+        self.assertEqual(pm.read_version(self.root), "0.2.0")
+        self.assertIn(self.name, self.api.assets)
+        self.assertNotIn("First release overview", self.api.releases[1]["body"])
+        self.assertIn("Generated notes", self.api.releases[1]["body"])
+
+    def test_selection_rejects_missing_published_tag(self):
+        self.api.prior.append({"tag_name": "v0.1.0", "draft": False})
+        with self.assertRaisesRegex(pm.ReleaseError, "missing its version tag"):
+            self.select()
+
+    def test_first_release_notes_explain_download_and_preview(self):
+        self.publish()
+        body = self.api.releases[1]["body"]
+        self.assertIn("First release overview", body)
+        self.assertIn("No installer is needed", body)
+        self.assertIn("Preview:", body)
+        self.assertIn("Generated notes", body)
+
+    def test_same_commit_is_noop(self):
+        self.prior_release("v0.1.0", SHA)
+        self.assertIsNone(self.select())
+        self.assertEqual(self.api.writes(), [])
+
+    def test_pending_release_can_only_resume_its_owner(self):
+        _, manifest = pm.assets_for(self.dist, self.expected)
+        pm.create_tag(self.api, "v0.1.0", manifest)
+        self.assertEqual(self.select(), "0.1.0")
+        with self.assertRaisesRegex(pm.ReleaseError, "original release run"):
+            pm.select_version(self.api, self.root, SHA, "9999", True)
+
+    def test_selection_rejects_stale_main_and_diverged_history(self):
+        self.api.main = OTHER
+        with self.assertRaisesRegex(pm.ReleaseError, "main moved"):
+            self.select()
+        self.api.main = SHA
+        self.prior_release("v0.1.0")
+        self.api.comparison = "diverged"
+        with self.assertRaisesRegex(pm.ReleaseError, "not an ancestor"):
+            self.select()
+
+    def test_version_assignment_preserves_locked_dependencies(self):
+        lock = self.root / "Cargo.lock"
+        with lock.open("a", encoding="utf-8") as output:
+            output.write('\n[[package]]\nname = "dependency"\nversion = "0.1.0"\nsource = "registry+https://example.invalid"\n')
+        hashes = pm.input_hashes(self.root, "0.1.1")
+        pm.apply_version(self.root, "0.1.1")
+        self.assertEqual(pm.read_version(self.root), "0.1.1")
+        self.assertIn('name = "dependency"\nversion = "0.1.0"', lock.read_text())
+        self.assertEqual(pm.input_hashes(self.root, "0.1.1"), hashes)
+
+    def test_build_version_inputs_mismatch_blocks_publication(self):
+        path = self.dist / "build-info.json"
+        info = json.loads(path.read_text())
+        info["cargo_inputs"]["Cargo.lock"] = "0" * 64
+        path.write_text(json.dumps(info))
+        with self.assertRaisesRegex(pm.ReleaseError, "Cargo inputs"):
+            self.publish()
+        self.assertEqual(self.api.writes(), [])
 
     def test_numeric_version_order_and_initial_preview(self):
         self.assertGreater(pm.version("0.10.0"), pm.version("0.9.9"))
@@ -283,7 +375,6 @@ class ReleaseTests(unittest.TestCase):
         self.api.prior = [
             {"tag_name": "v0.2.0", "draft": False, "prerelease": False},
             {"tag_name": "v0.10.0", "draft": False, "prerelease": True},
-            {"tag_name": "v0.10.1", "draft": True, "prerelease": False},
         ]
         self.publish()
         self.assertIn(("NOTES", "v0.10.0"), self.api.calls)
