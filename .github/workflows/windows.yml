@@ -1,8 +1,11 @@
 name: Windows validation
 on:
   push:
-    branches: ['**']
+    branches: [main]
   pull_request:
+    branches: [main]
+    types: [ready_for_review]
+  workflow_dispatch:
   workflow_call:
     inputs:
       expected_version:
@@ -14,6 +17,11 @@ on:
         value: ${{ jobs.windows.outputs.version }}
 permissions:
   contents: read
+# Only successive acceptance attempts for the same PR supersede each other.
+# Main, manual development and reusable release runs have independent groups.
+concurrency:
+  group: windows-validation-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   release-logic:
     runs-on: ubuntu-latest
