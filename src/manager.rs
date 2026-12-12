@@ -28,6 +28,7 @@ pub struct Snapshot {
 pub struct Entry {
     config: ProcessConfig,
     log: PathBuf,
+    output: crate::terminal::Output,
     job: Option<Job>,
     phase: Phase,
     started: Option<Instant>,
@@ -47,12 +48,15 @@ impl Entry {
     pub fn new(config: ProcessConfig, logs: &std::path::Path) -> Self {
         let log = logs.join(format!("process-{}.log", config.id));
         let desired = config.autostart;
-        let mut e = Self { config, log, job:None, phase:Phase::Stopped, started:None, pending:None, desired, stopping:false, retries:0, exit:None, error:None, observation_error:None, active:Some(0), pid:None, service:false };
+        let mut e = Self { config, log, output:crate::terminal::output(), job:None, phase:Phase::Stopped, started:None, pending:None, desired, stopping:false, retries:0, exit:None, error:None, observation_error:None, active:Some(0), pid:None, service:false };
         if desired { e.pending = Some(Instant::now()); e.phase = Phase::RestartWait; }
         e
     }
     pub fn for_service(mut self, service: bool) -> Self { self.service = service; self }
     pub fn id(&self) -> &str { &self.config.id }
+    pub fn terminal(&self) -> (PathBuf, tokio::sync::watch::Receiver<crate::terminal::OutputState>) {
+        (self.log.clone(), self.output.subscribe())
+    }
     pub fn config(&self) -> &ProcessConfig { &self.config }
     pub fn editable(&self) -> bool { self.job.is_none() && self.pending.is_none() }
     pub fn new_idle(config: ProcessConfig, logs: &std::path::Path) -> Self {
@@ -80,7 +84,7 @@ impl Entry {
         self.error = None;
         self.observation_error = None;
         let result = if self.service { crate::service_security::workload(&self.config) } else { Ok(Vec::new()) }
-            .and_then(|_guards| Job::launch(&self.config, &self.log));
+            .and_then(|_guards| Job::launch(&self.config, &self.log, self.output.clone()));
         match result {
             Ok(job) => {
                 self.pid = Some(job.pid);

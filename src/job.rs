@@ -1,10 +1,9 @@
-//! Windows 10+ atomic job assignment and explicit inherited stdio.
+//! Windows 10 1809+ atomic job assignment and native ConPTY.
 //! All raw handles are scoped here; the rest of the app uses safe OwnedHandle.
-use crate::config::ProcessConfig;
+use crate::{config::ProcessConfig, terminal::{Output, Terminal}};
 use anyhow::{Result, Context, ensure};
 use std::{
     ffi::{OsStr, c_void},
-    fs::{File, OpenOptions},
     io,
     mem::{size_of, size_of_val, zeroed},
     os::windows::{ffi::OsStrExt, io::{AsRawHandle, FromRawHandle, OwnedHandle}},
@@ -12,7 +11,7 @@ use std::{
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
-    Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation},
+    Foundation::HANDLE,
     System::{
         JobObjects::*,
         SystemInformation::GetSystemDirectoryW,
@@ -23,7 +22,7 @@ use windows_sys::Win32::{
 // ProcThreadAttributeValue(13, FALSE, TRUE, FALSE): JOB_LIST.
 // The explicit value also works with SDK bindings that omit this macro.
 const JOB_LIST: usize = 0x0002_000D;
-const HANDLE_LIST: usize = 0x0002_0002;
+const PSEUDOCONSOLE: usize = 0x0002_0016;
 
 fn check(ok: i32) -> io::Result<()> {
     if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
@@ -92,6 +91,10 @@ impl Attributes {
         unsafe { check(InitializeProcThreadAttributeList(ptr, 2, 0, &mut size))?; }
         Ok(Self { _storage: storage, ptr })
     }
+    fn set_terminal(&self, handle: isize) -> io::Result<()> {
+        // Unlike JOB_LIST, the pseudoconsole attribute takes the HPCON value, not its address.
+        unsafe { check(UpdateProcThreadAttribute(self.ptr, 0, PSEUDOCONSOLE, handle as *const c_void, size_of::<isize>(), null_mut(), null_mut())) }
+    }
     fn set_handles(&self, attr: usize, handles: &mut [HANDLE]) -> io::Result<()> {
         // The caller keeps the backing handle arrays alive through CreateProcessW.
         unsafe { check(UpdateProcThreadAttribute(self.ptr, 0, attr, handles.as_mut_ptr().cast(), size_of_val(handles), null_mut(), null_mut())) }
@@ -105,9 +108,11 @@ pub struct Job {
     handle: OwnedHandle,
     root: OwnedHandle,
     pub pid: u32,
+    // Dropped after the job/root handles; the reader drains the final frame.
+    _terminal: Terminal,
 }
 impl Job {
-    pub fn launch(p: &ProcessConfig, log: &Path) -> Result<Self> {
+    pub fn launch(p: &ProcessConfig, log: &Path, updates: Output) -> Result<Self> {
         let (exe, cmd) = command(p)?;
         let mut cmd = wide(OsStr::new(&cmd));
         let exe = wide(exe.as_os_str());
@@ -119,29 +124,26 @@ impl Job {
             check(SetInformationJobObject(handle.as_raw_handle(), JobObjectExtendedLimitInformation, (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast::<c_void>(), size_of_val(&limits) as u32)).context("set job limits")?;
         }
 
-        let output = OpenOptions::new().create(true).append(true).open(log).context("open process log")?;
-        let input = File::open("NUL").context("open NUL")?;
-        let mut inherited = [input.as_raw_handle(), output.as_raw_handle()];
-        for h in inherited { unsafe { check(SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT))?; } }
+        let mut terminal = Terminal::new(log, updates)?;
         let mut job_handles = [handle.as_raw_handle()];
         let attrs = Attributes::new()?;
         attrs.set_handles(JOB_LIST, &mut job_handles).context("atomic job assignment requires Windows 10+")?;
-        attrs.set_handles(HANDLE_LIST, &mut inherited)?;
+        attrs.set_terminal(terminal.handle).context("attach native pseudoconsole")?;
         let mut startup: STARTUPINFOEXW = unsafe { zeroed() };
         startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
-        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-        startup.StartupInfo.hStdInput = inherited[0];
-        startup.StartupInfo.hStdOutput = inherited[1];
-        startup.StartupInfo.hStdError = inherited[1];
         startup.lpAttributeList = attrs.ptr;
         let mut info: PROCESS_INFORMATION = unsafe { zeroed() };
-        unsafe {
-            check(CreateProcessW(exe.as_ptr(), cmd.as_mut_ptr(), null(), null(), 1, EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW, null(), cwd.as_ptr(), &startup.StartupInfo, &mut info)).context("launch configured process")?;
-        }
+        // Native ConPTY supplies console handles without a visible host or
+        // inherited redirected stdio. EXEs are still launched directly.
+        let result = unsafe {
+            check(CreateProcessW(exe.as_ptr(), cmd.as_mut_ptr(), null(), null(), 0, EXTENDED_STARTUPINFO_PRESENT, null(), cwd.as_ptr(), &startup.StartupInfo, &mut info))
+        };
+        terminal.release_endpoints();
+        result.context("launch configured process with ConPTY")?;
         // Both handles are returned by successful CreateProcessW.
         let root = owned(info.hProcess)?;
         let _thread = owned(info.hThread)?;
-        Ok(Self { handle, root, pid: info.dwProcessId })
+        Ok(Self { handle, root, pid: info.dwProcessId, _terminal: terminal })
     }
 
     pub fn active(&self) -> io::Result<u32> {
@@ -183,7 +185,7 @@ mod tests {
         let script = dir.join("child.cmd");
         std::fs::write(&script, "@echo off\r\nstart \"\" /b ping.exe -n 60 127.0.0.1\r\nexit /b 0\r\n").unwrap();
         let p = ProcessConfig { id:"test".into(), name:"Test".into(), program:script, cwd:dir.clone(), args:vec![], autostart:false, autorestart:false };
-        let job = Job::launch(&p, &dir.join("output.log")).unwrap();
+        let job = Job::launch(&p, &dir.join("output.log"), crate::terminal::output()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         while job.root_pid().unwrap().is_some() && Instant::now() < deadline { thread::sleep(Duration::from_millis(50)); }
         assert!(job.root_pid().unwrap().is_none());
