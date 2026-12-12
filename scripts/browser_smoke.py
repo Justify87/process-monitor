@@ -11,7 +11,7 @@ import tomllib
 import urllib.request
 import urllib.parse
 from playwright.sync_api import sync_playwright, expect
-from smoke_test import wait, desktop_root, protected_object
+from smoke_test import wait, desktop_root, protected_object, command, service_state
 from native_surfaces import choose_picker, service_consent
 
 exe=Path(sys.argv[1]).resolve()
@@ -100,9 +100,16 @@ def main():
             page.screenshot(path="desktop-empty.png",full_page=True)
             page.emulate_media(forced_colors="active", reduced_motion="reduce")
             theme.focus()
-            assert theme.evaluate("(e) => getComputedStyle(e).outlineStyle")=="solid", "forced-color focus missing"
+            page.keyboard.press("Tab")
+            expect(page.locator("#logout")).to_be_focused()
+            assert page.locator("#logout").evaluate("(e) => getComputedStyle(e).outlineStyle")=="solid", "forced-color keyboard focus missing"
             assert page.locator(".brand").evaluate("(e) => getComputedStyle(e,'::before').maskImage")!="none", "forced-color brand missing"
             page.emulate_media(forced_colors="none", reduced_motion="no-preference")
+            # Exercise text enlargement separately from the 320px reflow check.
+            page.evaluate("document.documentElement.style.fontSize='200%'")
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "enlarged dashboard text overflows"
+            expect(page.get_by_role("button",name="Add application")).to_be_visible()
+            page.evaluate("document.documentElement.style.removeProperty('font-size')")
             page.get_by_role("button",name="Add application").click()
             page.locator('[data-key="name"]').fill("Ping from UI")
             system=Path(os.environ["SystemRoot"])/"System32"
@@ -269,6 +276,7 @@ def main():
             page.once("dialog",lambda dialog:dialog.accept())
             page.get_by_role("button",name="Exit monitor").click()
             assert proc.wait(timeout=15)==0
+            blocker.close()
             # Actual service consent wiring needs a trusted operator-staged
             # copy of the exact tested EXE. The service-specific OS contracts
             # are independently owned by the native integration tests.
@@ -308,6 +316,49 @@ def main():
                 expect(page.get_by_role("button",name="Start service")).to_be_enabled()
                 expect(page.get_by_role("button",name="Stop service")).to_be_disabled()
                 page.screenshot(path="desktop-service-installed.png",full_page=True)
+                # Read only the disposable, administrator-protected fixture's
+                # actual service credential. Never put it in a URL or capture.
+                service_config=tomllib.loads((product/"data"/"config.toml").read_text(encoding="utf-8"))
+                service_url=f"http://127.0.0.1:{service_config['port']}/"
+                command("sc.exe","start","ProcessMonitor")
+                wait(lambda:service_state()==4)
+                def service_ready():
+                    with urllib.request.urlopen(service_url,timeout=1) as response:
+                        return response.status==200
+                wait(service_ready)
+                service_page=browser.new_page(viewport={"width":1100,"height":800})
+                try:
+                    service_page.on("pageerror",lambda e: errors.append(str(e)))
+                    service_page.goto(service_url)
+                    expect(service_page.locator("#login")).to_be_visible()
+                    service_page.locator("#token").fill(service_config["token"])
+                    service_page.get_by_role("button",name="Connect",exact=True).click()
+                    expect(service_page.locator("#dashboard")).to_be_visible(timeout=15000)
+                    expect(service_page.locator("#token")).to_have_value("")
+                    expect(service_page.locator("#quit")).to_be_hidden()
+                    expect(service_page.locator("#total")).to_have_text("0")
+                    service_page.locator("#theme").select_option("dark")
+                    service_page.screenshot(path="service-dashboard-dark.png",full_page=True)
+                    service_page.get_by_role("button",name="Add application").click()
+                    expect(service_page.locator("#editor-panel")).to_be_visible()
+                    expect(service_page.get_by_role("button",name="Browse application…")).to_have_count(0)
+                    expect(service_page.get_by_role("button",name="Browse folder…")).to_have_count(0)
+                    service_page.get_by_role("button",name="Back to applications").click()
+                    service_page.get_by_role("button",name="Settings",exact=True).click()
+                    expect(service_page.locator("#startup-settings")).to_be_hidden()
+                    expect(service_page.locator("#port")).to_have_value(str(service_config["port"]))
+                    service_page.get_by_role("button",name="Windows Service",exact=True).click()
+                    expect(service_page.locator("#service-controls")).to_be_hidden()
+                    expect(service_page.locator("#service-setup")).to_be_hidden()
+                    service_page.get_by_role("button",name="Diagnostics",exact=True).click()
+                    expect(service_page.locator("#open-data")).to_be_hidden()
+                    service_page.get_by_role("button",name="About",exact=True).click()
+                    expect(service_page.locator("#about-version")).to_contain_text("Version ")
+                    assert not errors, errors
+                finally:
+                    service_page.close()
+                    command("sc.exe","stop","ProcessMonitor")
+                    wait(lambda:service_state()==1)
                 act(page.get_by_role("button",name="Remove service"),"service-remove","Yes")
                 expect(page.locator("#service-state")).to_have_text("Not installed")
                 page.once("dialog",lambda dialog:dialog.accept())
