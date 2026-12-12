@@ -1,10 +1,11 @@
 //! Native ConPTY capture. The pipe reader never performs transcript I/O.
 use anyhow::{Context, Result, ensure};
+use crate::history::{History, Recording, Session};
 use std::{
     collections::VecDeque,
-    fs::{File, OpenOptions}, io::{self, Read, Write},
+    fs::File, io::{self, Read, Write},
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
-    path::{Path, PathBuf}, ptr::null,
+    path::PathBuf, ptr::null,
     sync::{Arc, Condvar, Mutex, atomic::{AtomicUsize, Ordering}},
     thread::{self, JoinHandle},
 };
@@ -17,7 +18,6 @@ pub const COLS: i16 = 120;
 pub const ROWS: i16 = 30;
 const WINDOW_BYTES: usize = 1024 * 1024;
 const MAX_WINDOWS: usize = 16;
-const PREFIX_LIMIT: u64 = 16 * 1024 * 1024;
 static WINDOWS: AtomicUsize = AtomicUsize::new(0);
 
 struct Permit;
@@ -48,13 +48,13 @@ pub struct Capture {
     window: Mutex<Window>,
     changed: Condvar,
     capacity: usize,
-    _permit: Option<Permit>,
+    permit: Mutex<Option<Permit>>,
 }
 impl Capture {
     fn new() -> Self {
         let permit = Permit::acquire();
         Self { window: Mutex::new(Window::default()), changed: Condvar::new(),
-            capacity: if permit.is_some() { WINDOW_BYTES } else { 0 }, _permit: permit }
+            capacity: if permit.is_some() { WINDOW_BYTES } else { 0 }, permit: Mutex::new(permit) }
     }
     fn push(&self, bytes: &[u8]) {
         let mut w = self.window.lock().unwrap();
@@ -88,6 +88,12 @@ impl Capture {
     pub fn read(&self, offset: u64) -> ReadWindow {
         Self::at(&self.window.lock().unwrap(), offset)
     }
+    fn retire(&self) {
+        let mut w = self.window.lock().unwrap();
+        w.chunks.clear();
+        w.bytes = 0;
+        self.permit.lock().unwrap().take();
+    }
     fn wait(&self, offset: u64) -> ReadWindow {
         let mut w = self.window.lock().unwrap();
         loop {
@@ -102,6 +108,7 @@ impl Capture {
 pub struct OutputState {
     pub generation: u64,
     pub path: Option<PathBuf>,
+    pub session_id: Option<String>,
     pub capture: Option<Arc<Capture>>,
     pub committed: u64,
     pub error: Option<String>,
@@ -119,25 +126,46 @@ fn pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
     Ok(unsafe { (OwnedHandle::from_raw_handle(read), OwnedHandle::from_raw_handle(write)) })
 }
 
-fn record(path: &Path, capture: &Capture, updates: &Output) -> Result<()> {
-    std::fs::create_dir_all(path.parent().context("missing transcript directory")?)?;
-    let mut file = OpenOptions::new().create_new(true).write(true).open(path)?;
+fn record(history: &History, session: Session, capture: &Capture, updates: &Output) -> Result<()> {
+    let id = session.id.clone();
+    let (mut file, limit) = history.begin(session)?;
     let mut offset = 0;
-    loop {
-        match capture.wait(offset) {
-            ReadWindow::Data(bytes, skip) => {
-                let available = &bytes[skip..];
-                let count = available.len().min((PREFIX_LIMIT - offset) as usize);
-                file.write_all(&available[..count])?;
-                offset += count as u64;
-                updates.send_modify(|s| s.committed = offset);
-                ensure!(count == available.len(), "session recording limit reached");
+    let mut checkpoint = 0;
+    let result = (|| -> Result<Recording> {
+        loop {
+            match capture.wait(offset) {
+                ReadWindow::Data(bytes, skip) => {
+                    let available = &bytes[skip..];
+                    let count = available.len().min((limit - offset) as usize);
+                    file.write_all(&available[..count])?;
+                    offset += count as u64;
+                    updates.send_modify(|s| s.committed = offset);
+                    if offset - checkpoint >= 256 * 1024 {
+                        file.sync_all()?;
+                        history.checkpoint(&id, offset)?;
+                        checkpoint = offset;
+                    }
+                    if count != available.len() { return Ok(Recording::Limited); }
+                }
+                ReadWindow::Gap => return Ok(Recording::Incomplete),
+                ReadWindow::End => return Ok(Recording::Complete),
+                ReadWindow::Pending => unreachable!(),
             }
-            ReadWindow::Gap => anyhow::bail!("recording fell behind native output; retained prefix is incomplete"),
-            ReadWindow::End => return Ok(()),
-            ReadWindow::Pending => unreachable!(),
         }
-    }
+    })();
+    let sync = file.sync_all();
+    let physical = file.metadata().ok().map(|m| m.len());
+    drop(file);
+    let durable = if sync.is_ok() { offset } else { checkpoint };
+    let state = match (&result, &sync) {
+        (Ok(state), Ok(())) => *state,
+        _ => Recording::Incomplete,
+    };
+    history.finish(&id, durable, physical, state)?;
+    result?;
+    sync?;
+    ensure!(state == Recording::Complete, "terminal recording is {state:?}");
+    Ok(())
 }
 
 pub struct Terminal {
@@ -147,11 +175,12 @@ pub struct Terminal {
     endpoints: Option<(OwnedHandle, OwnedHandle)>,
     reader: Option<JoinHandle<()>>,
     recorder: Option<JoinHandle<()>>,
+    capture: Option<Arc<Capture>>,
 }
 impl Terminal {
-    pub fn new(history: &Path, updates: Output) -> Result<Self> {
-        let session = crate::config::random_token()?;
-        let path = history.join(format!("{session}.vt"));
+    pub fn new(history: &Arc<History>, app_id: &str, app_name: &str, updates: Output) -> Result<Self> {
+        let session = Session::new(crate::config::random_token()?, app_id, app_name);
+        let path = history.path(&session.id);
         let (input_read, input_write) = pipe().context("create terminal input pipe")?;
         let (output_read, output_write) = pipe().context("create terminal output pipe")?;
         let mut handle = 0;
@@ -159,9 +188,11 @@ impl Terminal {
             input_read.as_raw_handle(), output_write.as_raw_handle(), 0, &mut handle) };
         ensure!(result >= 0, "CreatePseudoConsole failed (HRESULT 0x{:08x})", result as u32);
         let mut terminal = Self { handle, _input: input_write,
-            endpoints: Some((input_read, output_write)), reader: None, recorder: None };
+            endpoints: Some((input_read, output_write)), reader: None, recorder: None, capture: None };
         let capture = Arc::new(Capture::new());
+        terminal.capture = Some(capture.clone());
         updates.send_modify(|s| {
+            s.session_id = Some(session.id.clone());
             s.generation = s.generation.wrapping_add(1);
             s.path = Some(path.clone());
             s.capture = Some(capture.clone());
@@ -198,8 +229,9 @@ impl Terminal {
             updates.send_modify(|s| s.recording_error = Some("Terminal capture capacity exhausted; output is drained but not retained".into()));
         } else {
             let recorder_updates = updates.clone();
+            let history = history.clone();
             match thread::Builder::new().name("conpty-recorder".into()).spawn(move || {
-                if let Err(e) = record(&path, &capture, &recorder_updates) {
+                if let Err(e) = record(&history, session, &capture, &recorder_updates) {
                     tracing::warn!(error = %e, "terminal recording incomplete; native capture continues");
                     recorder_updates.send_modify(|s| s.recording_error = Some("Terminal recording incomplete".into()));
                 }
@@ -226,6 +258,7 @@ impl Drop for Terminal {
         if let Some(recorder) = self.recorder.take() {
             if recorder.join().is_err() { tracing::error!("terminal recorder panicked"); }
         }
+        if let Some(capture) = self.capture.take() { capture.retire(); }
     }
 }
 
@@ -235,7 +268,7 @@ mod tests {
     #[test]
     fn slow_consumer_does_not_block_capture_or_splice_evicted_bytes() {
         let c = Capture { window: Mutex::new(Window::default()), changed: Condvar::new(),
-            capacity: 8, _permit: None };
+            capacity: 8, permit: Mutex::new(None) };
         c.push(b"abcd");
         c.push(b"efgh");
         c.push(b"ijkl");
@@ -250,7 +283,7 @@ mod tests {
     #[test]
     fn zero_capacity_still_advances_and_finishes() {
         let c = Capture { window: Mutex::new(Window::default()), changed: Condvar::new(),
-            capacity: 0, _permit: None };
+            capacity: 0, permit: Mutex::new(None) };
         c.push(b"discarded");
         assert!(matches!(c.read(0), ReadWindow::Gap));
         c.finish();

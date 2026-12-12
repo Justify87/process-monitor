@@ -7,7 +7,7 @@ use std::{
     io,
     mem::{size_of, size_of_val, zeroed},
     os::windows::{ffi::OsStrExt, io::{AsRawHandle, FromRawHandle, OwnedHandle}},
-    path::{Path, PathBuf},
+    path::PathBuf,
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
@@ -112,7 +112,7 @@ pub struct Job {
     _terminal: Terminal,
 }
 impl Job {
-    pub fn launch(p: &ProcessConfig, log: &Path, updates: Output) -> Result<Self> {
+    pub fn launch(p: &ProcessConfig, history: &std::sync::Arc<crate::history::History>, updates: Output) -> Result<Self> {
         let (exe, cmd) = command(p)?;
         let mut cmd = wide(OsStr::new(&cmd));
         let exe = wide(exe.as_os_str());
@@ -126,7 +126,7 @@ impl Job {
             check(SetInformationJobObject(handle.as_raw_handle(), JobObjectExtendedLimitInformation, (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast::<c_void>(), size_of_val(&limits) as u32)).context("set job limits")?;
         }
 
-        let mut terminal = Terminal::new(log, updates)?;
+        let mut terminal = Terminal::new(history, &p.id, &p.name, updates)?;
         let mut job_handles = [handle.as_raw_handle()];
         let attrs = Attributes::new()?;
         attrs.set_handles(JOB_LIST, &mut job_handles).context("atomic job assignment requires Windows 10+")?;
@@ -187,7 +187,8 @@ mod tests {
         let script = dir.join("child.cmd");
         std::fs::write(&script, "@echo off\r\nstart \"\" /b ping.exe -n 60 127.0.0.1\r\nexit /b 0\r\n").unwrap();
         let p = ProcessConfig { id:"test".into(), name:"Test".into(), program:script, cwd:dir.clone(), args:vec![], autostart:false, autorestart:false, env:Default::default() };
-        let job = Job::launch(&p, &dir.join("output.log"), crate::terminal::output()).unwrap();
+        let history = crate::history::History::open(dir.join("terminal-history"), 256);
+        let job = Job::launch(&p, &history, crate::terminal::output()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         while job.root_pid().unwrap().is_some() && Instant::now() < deadline { thread::sleep(Duration::from_millis(50)); }
         assert!(job.root_pid().unwrap().is_none());

@@ -19,7 +19,7 @@ struct App {
     localhost: String,
     state: Mutex<Option<SettingsState>>,
     config_path: PathBuf,
-    logs: PathBuf,
+    history: Arc<crate::history::History>,
     shutdown: tokio::sync::watch::Sender<bool>,
     mode: Mode,
     picker: Option<crate::picker::Client>,
@@ -140,7 +140,7 @@ async fn get_settings(State(app): State<Shared>) -> Response {
     Json(settings_view(&app, state)).into_response()
 }
 
-fn apply_settings(state: &mut SettingsState, update: SettingsUpdate, path: &Path, logs: &Path, service: bool) -> Result<()> {
+fn apply_settings(state: &mut SettingsState, update: SettingsUpdate, path: &Path, history: &Arc<crate::history::History>, service: bool) -> Result<()> {
     let candidate = Config { port: update.port, token: state.config.token.clone(), debug: update.debug, process: update.process };
     candidate.validate()?;
     for p in &candidate.process {
@@ -162,7 +162,7 @@ fn apply_settings(state: &mut SettingsState, update: SettingsUpdate, path: &Path
     state.entries = candidate.process.iter().map(|p| {
         if let Some(i) = previous.iter().position(|e| e.config() == p) {
             previous.swap_remove(i)
-        } else { Entry::new_idle(p.clone(), logs).for_service(service) }
+        } else { Entry::new_idle(p.clone(), history.clone()).for_service(service) }
     }).collect();
     state.config = candidate;
     state.revision += 1;
@@ -184,7 +184,7 @@ async fn save_settings(State(app): State<Shared>, Json(update): Json<SettingsUpd
         && std::net::TcpListener::bind(("127.0.0.1", update.port)).is_err() {
         return (StatusCode::BAD_REQUEST, "The selected port is already in use. Choose another.").into_response();
     }
-    if let Err(e) = apply_settings(state, update, &app.config_path, &app.logs, app.mode == Mode::Service) {
+    if let Err(e) = apply_settings(state, update, &app.config_path, &app.history, app.mode == Mode::Service) {
         return (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response();
     }
     Json(settings_view(&app, state)).into_response()
@@ -413,7 +413,7 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         Err(e) => return Err(e).context("read configuration"),
     };
     let logs = config_path.parent().context("configuration directory")?.join("logs");
-    std::fs::create_dir_all(&logs).context("create logs directory")?;
+    let history = crate::history::History::open(logs.join("terminal-history"), 256);
     if !interactive {
         config.validate_service_port()?;
         for entry in &config.process { crate::service_security::workload(entry)?; }
@@ -439,8 +439,8 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
     let session_token = crate::config::random_token()?;
     let url = format!("http://{host}/#{session_token}");
     let entries = config.process.iter().cloned().map(|p| {
-        if mode.separate() { Entry::new_idle(p, &logs) }
-        else { Entry::new(p, &logs).for_service(mode == Mode::Service) }
+        if mode.separate() { Entry::new_idle(p, history.clone()) }
+        else { Entry::new(p, history.clone()).for_service(mode == Mode::Service) }
     }).collect();
     if mode.separate() { tracing::info!("Separate desktop session: automatic workload startup suppressed"); }
     let app = Arc::new(App {
@@ -451,7 +451,7 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         localhost: format!("localhost:{active_port}"),
         state: Mutex::new(Some(SettingsState { config, revision: 0, instance: crate::config::random_token()?, entries })),
         config_path: config_path.to_owned(),
-        logs,
+        history,
         shutdown: stop.clone(),
         mode,
         picker,

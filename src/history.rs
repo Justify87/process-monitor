@@ -1,0 +1,300 @@
+//! Sole durable application-terminal store. Legacy process-*.log files are outside it.
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap, fs::{self, File, OpenOptions}, io::{Read, Write},
+    os::windows::fs::MetadataExt, path::{Path, PathBuf},
+    sync::{Arc, Mutex}, time::{SystemTime, UNIX_EPOCH},
+};
+const MIB: u64 = 1024 * 1024;
+const MAX_RECORDS: usize = 128;
+const MAX_META: u64 = 16 * 1024;
+const REPARSE: u32 = 0x400;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Recording { Recording, Complete, Limited, Incomplete }
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Session {
+    version: u8,
+    pub id: String,
+    pub app_id: String,
+    pub app_name: String,
+    pub started_ms: u64,
+    pub committed: u64,
+    pub recording: Recording,
+}
+impl Session {
+    pub fn new(id: String, app_id: &str, app_name: &str) -> Self {
+        Self { version: 1, id, app_id: app_id.to_owned(),
+            app_name: app_name.chars().take(512).collect(),
+            started_ms: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
+            committed: 0, recording: Recording::Recording }
+    }
+}
+
+struct Record {
+    meta: Session,
+    physical: u64,
+    reservation: u64,
+    pins: usize,
+    blocked: bool,
+}
+impl Record {
+    fn charge(&self) -> u64 { self.physical.max(self.reservation) }
+}
+#[derive(Default)]
+struct Catalog {
+    records: HashMap<String, Record>,
+    error: Option<String>,
+}
+pub struct History {
+    root: PathBuf,
+    limit: u64,
+    count_limit: usize,
+    catalog: Mutex<Catalog>,
+}
+
+fn valid_session(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+fn valid_app(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 48 && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+fn regular(path: &Path, directory: bool) -> Result<fs::Metadata> {
+    let m = fs::symlink_metadata(path)?;
+    ensure!(m.file_attributes() & REPARSE == 0 &&
+        if directory { m.is_dir() } else { m.is_file() }, "unsafe terminal store path");
+    Ok(m)
+}
+fn publish(dir: &Path, meta: &Session) -> Result<()> {
+    regular(dir, true)?;
+    let temp = dir.join("meta.tmp");
+    let target = dir.join("meta.toml");
+    if target.exists() { regular(&target, false)?; }
+    let bytes = toml::to_string(meta)?;
+    ensure!(bytes.len() as u64 <= MAX_META, "terminal metadata too large");
+    let mut file = OpenOptions::new().create_new(true).write(true).open(&temp)?;
+    let result = (|| -> Result<()> {
+        file.write_all(bytes.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp, target)?;
+        Ok(())
+    })();
+    if result.is_err() { let _ = fs::remove_file(temp); }
+    result
+}
+fn read_meta(dir: &Path) -> Result<Record> {
+    regular(dir, true)?;
+    let path = dir.join("meta.toml");
+    regular(&path, false)?;
+    let mut text = String::new();
+    File::open(path)?.take(MAX_META + 1).read_to_string(&mut text)?;
+    ensure!(text.len() as u64 <= MAX_META, "terminal metadata too large");
+    let mut meta: Session = toml::from_str(&text)?;
+    ensure!(meta.version == 1 && valid_session(&meta.id) && valid_app(&meta.app_id)
+        && dir.file_name().and_then(|n| n.to_str()) == Some(format!("session-{}", meta.id).as_str()),
+        "invalid terminal metadata identity");
+    let data = dir.join("output.vt");
+    let physical = match regular(&data, false) {
+        Ok(m) => m.len(),
+        Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => 0,
+        Err(e) => return Err(e),
+    };
+    let temp = dir.join("meta.tmp");
+    if temp.exists() { regular(&temp, false)?; fs::remove_file(&temp)?; }
+    let mut blocked = false;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if !matches!(entry.file_name().to_str(), Some("meta.toml" | "output.vt")) { blocked = true; }
+    }
+    let old = meta.committed;
+    meta.committed = meta.committed.min(physical);
+    if meta.recording == Recording::Recording || old != physical {
+        meta.recording = Recording::Incomplete;
+        if let Err(e) = publish(dir, &meta) {
+            tracing::warn!(error=%e, "could not publish recovered terminal metadata");
+            blocked = true;
+        }
+    }
+    Ok(Record { meta, physical, reservation: 0, pins: 0, blocked })
+}
+impl History {
+    pub fn open(root: PathBuf, limit_mib: u64) -> Arc<Self> {
+        Self::open_limits(root, limit_mib * MIB, MAX_RECORDS)
+    }
+    fn open_limits(root: PathBuf, limit: u64, count_limit: usize) -> Arc<Self> {
+        let mut catalog = Catalog::default();
+        let recovered = (|| -> Result<()> {
+            let parent = root.parent().context("missing terminal store parent")?;
+            fs::create_dir_all(parent)?;
+            regular(parent, true)?;
+            fs::create_dir_all(&root)?;
+            regular(&root, true)?;
+            for entry in fs::read_dir(&root)? {
+                let entry = entry?;
+                let record = read_meta(&entry.path())?;
+                ensure!(catalog.records.insert(record.meta.id.clone(), record).is_none(), "duplicate terminal identity");
+            }
+            Ok(())
+        })();
+        if let Err(e) = recovered {
+            tracing::error!(error=%e, "terminal store unavailable; native capture remains enabled");
+            catalog.error = Some("Terminal history requires recovery; existing data was preserved".into());
+        }
+        Arc::new(Self { root, limit, count_limit, catalog: Mutex::new(catalog) })
+    }
+    pub fn path(&self, id: &str) -> PathBuf { self.dir(id).join("output.vt") }
+    fn dir(&self, id: &str) -> PathBuf { self.root.join(format!("session-{id}")) }
+    fn charged(c: &Catalog) -> u64 {
+        c.records.values().fold(0u64, |sum, r| sum.saturating_add(r.charge()))
+    }
+    fn prune(&self, catalog: &mut Catalog, reserve: u64) -> Result<()> {
+        while catalog.records.len() >= self.count_limit ||
+            Self::charged(catalog).saturating_add(reserve) > self.limit {
+            let id = catalog.records.values()
+                .filter(|r| r.meta.recording != Recording::Recording && r.pins == 0 && !r.blocked)
+                .min_by_key(|r| (r.meta.started_ms, r.meta.id.clone()))
+                .map(|r| r.meta.id.clone()).context("terminal retention has no reclaimable capacity")?;
+            let dir = self.dir(&id);
+            let result = (|| -> Result<()> {
+                regular(&dir, true)?;
+                // Never recursively delete an unknown file or follow a reparse point.
+                let data = dir.join("output.vt");
+                if data.exists() { regular(&data, false)?; fs::remove_file(data)?; }
+                let meta = dir.join("meta.toml");
+                regular(&meta, false)?;
+                fs::remove_file(meta)?;
+                fs::remove_dir(dir)?;
+                Ok(())
+            })();
+            if let Err(e) = result {
+                tracing::warn!(error=%e, "terminal history deletion failed");
+                if let Some(record) = catalog.records.get_mut(&id) { record.blocked = true; }
+            } else {
+                catalog.records.remove(&id);
+            }
+        }
+        Ok(())
+    }
+    pub fn begin(&self, meta: Session) -> Result<(File, u64)> {
+        ensure!(valid_session(&meta.id) && valid_app(&meta.app_id), "invalid terminal identity");
+        let reserve = (16 * MIB).min(self.limit);
+        let mut c = self.catalog.lock().unwrap();
+        ensure!(c.error.is_none(), "terminal store is unavailable");
+        ensure!(!c.records.contains_key(&meta.id), "duplicate terminal session");
+        self.prune(&mut c, reserve)?;
+        regular(&self.root, true)?;
+        let dir = self.dir(&meta.id);
+        fs::create_dir(&dir)?;
+        let created = (|| -> Result<File> {
+            publish(&dir, &meta)?;
+            Ok(OpenOptions::new().create_new(true).write(true).open(self.path(&meta.id))?)
+        })();
+        match created {
+            Ok(file) => {
+                c.records.insert(meta.id.clone(), Record { meta, physical: 0, reservation: reserve, pins: 0, blocked: false });
+                Ok((file, reserve))
+            }
+            Err(e) => {
+                // A partially created session is never silently overwritten.
+                c.error = Some("Terminal session creation failed; existing data was preserved".into());
+                Err(e)
+            }
+        }
+    }
+    pub fn checkpoint(&self, id: &str, committed: u64) -> Result<()> {
+        let mut c = self.catalog.lock().unwrap();
+        let r = c.records.get_mut(id).context("terminal record missing")?;
+        ensure!(committed <= r.reservation, "terminal reservation exceeded");
+        let mut meta = r.meta.clone();
+        meta.committed = committed;
+        publish(&self.dir(id), &meta)?;
+        r.meta = meta;
+        r.physical = committed;
+        Ok(())
+    }
+    pub fn finish(&self, id: &str, committed: u64, physical: Option<u64>, state: Recording) -> Result<()> {
+        let mut c = self.catalog.lock().unwrap();
+        let r = c.records.get_mut(id).context("terminal record missing")?;
+        let mut meta = r.meta.clone();
+        meta.committed = committed;
+        meta.recording = state;
+        let result = publish(&self.dir(id), &meta);
+        if result.is_ok() { r.meta = meta; }
+        else { r.meta.recording = Recording::Incomplete; r.blocked = true; }
+        // Unknown physical usage remains conservatively charged to the reservation.
+        r.physical = physical.unwrap_or(r.reservation);
+        r.reservation = 0;
+        result
+    }
+    pub fn sessions(&self) -> Vec<Session> {
+        let c = self.catalog.lock().unwrap();
+        let mut sessions = c.records.values().map(|r| r.meta.clone()).collect::<Vec<_>>();
+        sessions.sort_by(|a,b| b.started_ms.cmp(&a.started_ms).then_with(|| a.id.cmp(&b.id)));
+        sessions
+    }
+    pub fn pin(self: &Arc<Self>, id: &str) -> Result<Pin> {
+        ensure!(valid_session(id), "invalid terminal session");
+        let mut c = self.catalog.lock().unwrap();
+        ensure!(c.records.values().map(|r| r.pins).sum::<usize>() < 8, "terminal viewer capacity reached");
+        let r = c.records.get_mut(id).context("terminal session unavailable")?;
+        regular(&self.root, true)?;
+        regular(&self.dir(id), true)?;
+        regular(&self.path(id), false)?;
+        r.pins += 1;
+        Ok(Pin { history: self.clone(), id: id.into(), meta: r.meta.clone() })
+    }
+}
+pub struct Pin {
+    history: Arc<History>,
+    id: String,
+    pub meta: Session,
+}
+impl Pin {
+    pub fn path(&self) -> PathBuf { self.history.path(&self.id) }
+}
+impl Drop for Pin {
+    fn drop(&mut self) {
+        if let Ok(mut c) = self.history.catalog.lock() {
+            if let Some(r) = c.records.get_mut(&self.id) { r.pins -= 1; }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reservations_prune_only_unpinned_finalized_sessions_and_recover() {
+        let root = std::env::temp_dir().join(format!("pm-history-{}", crate::config::random_token().unwrap()));
+        let history = History::open_limits(root.clone(), 32, 2);
+        // Full-session reservation consumes the tiny fixture quota.
+        let first = Session::new("a".repeat(64), "app", "first");
+        let (mut file, limit) = history.begin(first.clone()).unwrap();
+        assert_eq!(limit, 32);
+        assert!(history.begin(Session::new("b".repeat(64), "app", "second")).is_err());
+        file.write_all(b"hello").unwrap(); file.sync_all().unwrap(); drop(file);
+        history.finish(&first.id, 5, Some(5), Recording::Complete).unwrap();
+        let pin = history.pin(&first.id).unwrap();
+        assert!(history.begin(Session::new("b".repeat(64), "app", "second")).is_err());
+        drop(pin);
+        let second = Session::new("b".repeat(64), "app", "second");
+        let (mut file, _) = history.begin(second.clone()).unwrap();
+        file.write_all(b"prefix").unwrap(); file.sync_all().unwrap();
+        history.checkpoint(&second.id, 6).unwrap();
+        file.write_all(b"uncommitted").unwrap(); drop(file);
+        assert_eq!(history.sessions().len(), 1);
+        drop(history);
+        let reopened = History::open_limits(root.clone(), 32, 2);
+        let records = reopened.sessions();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].committed, 6);
+        assert_eq!(records[0].recording, Recording::Incomplete);
+        drop(reopened);
+        fs::remove_dir_all(root).unwrap();
+    }
+}

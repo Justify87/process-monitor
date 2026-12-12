@@ -51,7 +51,7 @@ pub struct Snapshot {
 
 pub struct Entry {
     config: ProcessConfig,
-    log: PathBuf,
+    history: Arc<crate::history::History>,
     output: crate::terminal::Output,
     job: Option<Job>,
     worker: Option<Worker>,
@@ -70,10 +70,9 @@ pub struct Entry {
 }
 
 impl Entry {
-    pub fn new(config: ProcessConfig, logs: &std::path::Path) -> Self {
-        let log = logs.join(format!("terminal-{}", config.id));
+    pub fn new(config: ProcessConfig, history: Arc<crate::history::History>) -> Self {
         let desired = config.autostart;
-        let mut e = Self { config, log, output:crate::terminal::output(), job:None, worker:None, phase:Phase::Stopped, started:None, pending:None, desired, stopping:false, retries:0, exit:None, error:None, observation_error:None, active:Some(0), pid:None, service:false };
+        let mut e = Self { config, history, output:crate::terminal::output(), job:None, worker:None, phase:Phase::Stopped, started:None, pending:None, desired, stopping:false, retries:0, exit:None, error:None, observation_error:None, active:Some(0), pid:None, service:false };
         if desired { e.pending = Some(Instant::now()); e.phase = Phase::RestartWait; }
         e
     }
@@ -84,8 +83,8 @@ impl Entry {
     }
     pub fn config(&self) -> &ProcessConfig { &self.config }
     pub fn editable(&self) -> bool { !self.has_job() && self.pending.is_none() }
-    pub fn new_idle(config: ProcessConfig, logs: &std::path::Path) -> Self {
-        let mut entry = Self::new(config, logs);
+    pub fn new_idle(config: ProcessConfig, history: Arc<crate::history::History>) -> Self {
+        let mut entry = Self::new(config, history);
         entry.pending = None;
         entry.desired = false;
         entry.phase = Phase::Stopped;
@@ -125,7 +124,7 @@ impl Entry {
         self.observation_error = None;
         self.phase = Phase::Starting;
         let config = self.config.clone();
-        let log = self.log.clone();
+        let history = self.history.clone();
         let updates = self.output.clone();
         let service = self.service;
         let cancel = Arc::new(AtomicBool::new(false));
@@ -136,7 +135,7 @@ impl Entry {
             let _permit = permit;
             let _guards = if service { crate::service_security::workload(&config)? } else { Vec::new() };
             anyhow::ensure!(!cancelled.load(Ordering::Acquire), "launch cancelled");
-            let job = Job::launch(&config, &log, updates)?;
+            let job = Job::launch(&config, &history, updates)?;
             if cancelled.load(Ordering::Acquire) {
                 let _ = job.stop();
                 // Job's kill-on-close and terminal drain complete before this
@@ -195,6 +194,7 @@ impl Entry {
                         self.job = Some(job);
                         self.started = Some(now);
                         self.phase = Phase::Running;
+                        tracing::info!(process = %self.config.id, pid = ?self.pid, "process started");
                         if self.stopping {
                             // Stop could race the worker's last cancellation check.
                             if let Some(job) = &self.job {
@@ -238,6 +238,7 @@ impl Entry {
                     self.pid = pid;
                     if n == 0 && pid.is_none() {
                         self.exit = job.exit_code().ok();
+                        tracing::info!(process = %self.config.id, exit = ?self.exit, "process tree ended");
                         self.reset_retry_budget(now);
                         self.close_generation();
                     } else {
@@ -335,21 +336,17 @@ mod tests {
             cwd: PathBuf::from(r"C:\nonexistent-pm-test"),
             args: vec![], autostart, autorestart: true, env:Default::default(),
         };
-        Entry::new(config, std::path::Path::new(r"C:\nonexistent-pm-test"))
+        Entry::new(config, crate::history::History::open(std::env::temp_dir().join(format!("pm-intent-store-{}", crate::config::random_token().unwrap())), 256))
     }
-    fn assert_stop_cancels_pending(mut e: Entry, label: &str) {
-        let dir = std::env::temp_dir().join(format!("pm-intent-{label}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        e.log = dir.join("attempt.log");
-        // Even a failed launch opens the log before CreateProcessW. This detects
-        // a transient launch attempt whose error would otherwise be cleared by stop.
-        assert!(!e.log.exists());
+    fn assert_stop_cancels_pending(mut e: Entry, _label: &str) {
+        let before = e.output.borrow().generation;
         e.action("stop").unwrap();
         e.tick();
         assert_eq!(e.phase, Phase::Stopped);
-        assert!(e.pending.is_none() && e.job.is_none() && !e.desired);
-        assert!(e.error.is_none() && !e.log.exists());
-        std::fs::remove_dir_all(dir).unwrap();
+        assert!(e.pending.is_none() && !e.has_job() && !e.desired);
+        assert!(e.error.is_none());
+        assert_eq!(e.output.borrow().generation, before);
+        assert!(e.history.sessions().is_empty());
     }
     #[test]
     fn stop_cancels_due_autostart_without_launching() {
@@ -375,7 +372,7 @@ mod tests {
             program: system.join("PING.EXE"), cwd: system,
             args: vec!["-n".into(), "60".into(), "127.0.0.1".into()],
             autostart: false, autorestart: true, env:Default::default(),
-        }, &dir);
+        }, crate::history::History::open(dir.join("terminal-history"), 256));
         e.action("start").unwrap();
         let launch_deadline = Instant::now() + Duration::from_secs(10);
         while e.job.is_none() && Instant::now() < launch_deadline {
@@ -395,7 +392,7 @@ mod tests {
         }
         assert_eq!(job.active().unwrap(), 0);
         assert!(job.root_pid().unwrap().is_none());
-        e.log = dir.join("unexpected-restart.log");
+        let previous_generation = e.output.borrow().generation;
         e.observe();
         let close_deadline = Instant::now() + Duration::from_secs(10);
         while e.has_job() && Instant::now() < close_deadline {
@@ -408,7 +405,7 @@ mod tests {
         e.tick();
         assert_eq!(e.phase, Phase::Stopped);
         assert!(e.job.is_none() && e.pending.is_none() && !e.desired);
-        assert!(!e.log.exists());
+        assert_eq!(e.output.borrow().generation, previous_generation);
         drop(e);
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {

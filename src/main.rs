@@ -9,6 +9,8 @@ mod job;
 #[cfg(windows)]
 mod terminal;
 #[cfg(windows)]
+mod history;
+#[cfg(windows)]
 mod environment;
 #[cfg(windows)]
 mod manager;
