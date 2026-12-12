@@ -42,6 +42,8 @@ struct Record {
     pins: Arc<AtomicUsize>,
     blocked: bool,
     active: bool,
+    ready: bool,
+    pruning: bool,
 }
 impl Record {
     fn charge(&self) -> u64 { self.physical.max(self.reservation) }
@@ -66,6 +68,7 @@ pub struct History {
     limit: u64,
     count_limit: usize,
     catalog: Mutex<Catalog>,
+    admission: Mutex<()>,
 }
 
 fn valid_session(id: &str) -> bool {
@@ -131,7 +134,7 @@ fn read_meta(dir: &Path) -> Result<Record> {
             blocked = true;
         }
     }
-    Ok(Record { meta, physical, reservation: 0, pins: Arc::new(AtomicUsize::new(0)), blocked, active: false })
+    Ok(Record { meta, physical, reservation: 0, pins: Arc::new(AtomicUsize::new(0)), blocked, active: false, ready: true, pruning: false })
 }
 impl History {
     pub fn open(root: PathBuf, limit_mib: u64) -> Arc<Self> {
@@ -147,8 +150,13 @@ impl History {
             regular(&root, true)?;
             for entry in fs::read_dir(&root)? {
                 let entry = entry?;
-                let record = read_meta(&entry.path())?;
-                ensure!(catalog.records.insert(record.meta.id.clone(), record).is_none(), "duplicate terminal identity");
+                match read_meta(&entry.path()) {
+                    Ok(record) => { catalog.records.insert(record.meta.id.clone(), record); }
+                    Err(e) => {
+                        tracing::warn!(error=%e, "unrecognized terminal record preserved");
+                        catalog.error = Some("Terminal history contains unaccounted files; new recordings are disabled".into());
+                    }
+                }
             }
             Ok(())
         })();
@@ -156,13 +164,11 @@ impl History {
             tracing::error!(error=%e, "terminal store unavailable; native capture remains enabled");
             catalog.error = Some("Terminal history requires recovery; existing data was preserved".into());
         }
-        let history = Arc::new(Self { root, limit, count_limit, catalog: Mutex::new(catalog) });
-        {
-            let mut catalog = history.catalog.lock().unwrap();
-            if catalog.error.is_none() {
-                if let Err(e) = history.prune(&mut catalog, 0, false) {
-                    tracing::warn!(error=%e, "existing terminal store exceeds reclaimable retention");
-                }
+        let history = Arc::new(Self { root, limit, count_limit, catalog: Mutex::new(catalog), admission: Mutex::new(()) });
+        let recovered = history.catalog.lock().unwrap().error.is_none();
+        if recovered {
+            if let Err(e) = history.prune(0, false) {
+                tracing::warn!(error=%e, "existing terminal store exceeds reclaimable retention");
             }
         }
         history
@@ -172,13 +178,22 @@ impl History {
     fn charged(c: &Catalog) -> u64 {
         c.records.values().fold(0u64, |sum, r| sum.saturating_add(r.charge()))
     }
-    fn prune(&self, catalog: &mut Catalog, reserve: u64, new_record: bool) -> Result<()> {
-        while catalog.records.len().saturating_add(usize::from(new_record)) > self.count_limit ||
-            Self::charged(catalog).saturating_add(reserve) > self.limit {
-            let id = catalog.records.values()
-                .filter(|r| !r.active && r.meta.recording != Recording::Recording && r.pins.load(Ordering::Acquire) == 0 && !r.blocked)
-                .min_by_key(|r| (r.meta.started_ms, r.meta.id.clone()))
-                .map(|r| r.meta.id.clone()).context("terminal retention has no reclaimable capacity")?;
+    // Admission serializes reservation and pruning, but no file I/O is
+    // performed under the catalog lock. Readers/status and other finalizers
+    // stay responsive even while storage admission is blocked by the OS.
+    fn prune(&self, reserve: u64, new_record: bool) -> Result<()> {
+        loop {
+            let id = {
+                let mut catalog = self.catalog.lock().unwrap();
+                if catalog.records.len().saturating_add(usize::from(new_record)) <= self.count_limit &&
+                    Self::charged(&catalog).saturating_add(reserve) <= self.limit { return Ok(()); }
+                let id = catalog.records.values()
+                    .filter(|r| r.ready && !r.active && !r.pruning && r.meta.recording != Recording::Recording && r.pins.load(Ordering::Acquire) == 0 && !r.blocked)
+                    .min_by_key(|r| (r.meta.started_ms, r.meta.id.clone()))
+                    .map(|r| r.meta.id.clone()).context("terminal retention has no reclaimable capacity")?;
+                catalog.records.get_mut(&id).unwrap().pruning = true;
+                id
+            };
             let dir = self.dir(&id);
             let result = (|| -> Result<()> {
                 regular(&dir, true)?;
@@ -191,59 +206,75 @@ impl History {
                 fs::remove_dir(dir)?;
                 Ok(())
             })();
+            let mut catalog = self.catalog.lock().unwrap();
             if let Err(e) = result {
                 tracing::warn!(error=%e, "terminal history deletion failed");
-                if let Some(record) = catalog.records.get_mut(&id) { record.blocked = true; }
+                if let Some(record) = catalog.records.get_mut(&id) { record.blocked = true; record.pruning = false; }
             } else {
                 catalog.records.remove(&id);
             }
         }
-        Ok(())
     }
     pub fn begin(&self, meta: Session) -> Result<(File, u64)> {
         ensure!(valid_session(&meta.id) && valid_app(&meta.app_id), "invalid terminal identity");
         let reserve = (16 * MIB).min(self.limit);
-        let mut c = self.catalog.lock().unwrap();
-        ensure!(c.error.is_none(), "terminal store is unavailable");
-        ensure!(!c.records.contains_key(&meta.id), "duplicate terminal session");
-        self.prune(&mut c, reserve, true)?;
-        regular(&self.root, true)?;
-        let dir = self.dir(&meta.id);
-        fs::create_dir(&dir)?;
+        let _admission = self.admission.lock().unwrap();
+        {
+            let c = self.catalog.lock().unwrap();
+            ensure!(c.error.is_none(), "terminal store is unavailable");
+            ensure!(!c.records.contains_key(&meta.id), "duplicate terminal session");
+        }
+        self.prune(reserve, true)?;
+        {
+            let mut c = self.catalog.lock().unwrap();
+            c.records.insert(meta.id.clone(), Record { meta: meta.clone(), physical: 0, reservation: reserve,
+                pins: Arc::new(AtomicUsize::new(0)), blocked: false, active: true, ready: false, pruning: false });
+        }
         let created = (|| -> Result<File> {
+            regular(&self.root, true)?;
+            let dir = self.dir(&meta.id);
+            fs::create_dir(&dir)?;
             publish(&dir, &meta)?;
             Ok(OpenOptions::new().create_new(true).write(true).open(self.path(&meta.id))?)
         })();
+        let mut c = self.catalog.lock().unwrap();
+        let r = c.records.get_mut(&meta.id).context("reserved terminal record missing")?;
         match created {
-            Ok(file) => {
-                c.records.insert(meta.id.clone(), Record { meta, physical: 0, reservation: reserve, pins: Arc::new(AtomicUsize::new(0)), blocked: false, active: true });
-                Ok((file, reserve))
-            }
+            Ok(file) => { r.ready = true; Ok((file, reserve)) }
             Err(e) => {
                 // A partially created session is never silently overwritten.
+                r.blocked = true;
+                r.meta.recording = Recording::Incomplete;
                 c.error = Some("Terminal session creation failed; existing data was preserved".into());
                 Err(e)
             }
         }
     }
     pub fn checkpoint(&self, id: &str, committed: u64) -> Result<()> {
-        let mut c = self.catalog.lock().unwrap();
-        let r = c.records.get_mut(id).context("terminal record missing")?;
-        ensure!(committed <= r.reservation, "terminal reservation exceeded");
-        let mut meta = r.meta.clone();
+        let mut meta = {
+            let c = self.catalog.lock().unwrap();
+            let r = c.records.get(id).context("terminal record missing")?;
+            ensure!(r.active && committed <= r.reservation, "terminal reservation exceeded");
+            r.meta.clone()
+        };
         meta.committed = committed;
         publish(&self.dir(id), &meta)?;
+        let mut c = self.catalog.lock().unwrap();
+        let r = c.records.get_mut(id).context("terminal record missing")?;
         r.meta = meta;
         r.physical = committed;
         Ok(())
     }
     pub fn finish(&self, id: &str, committed: u64, physical: Option<u64>, state: Recording) -> Result<()> {
-        let mut c = self.catalog.lock().unwrap();
-        let r = c.records.get_mut(id).context("terminal record missing")?;
-        let mut meta = r.meta.clone();
+        let mut meta = {
+            let c = self.catalog.lock().unwrap();
+            c.records.get(id).context("terminal record missing")?.meta.clone()
+        };
         meta.committed = committed;
         meta.recording = state;
         let result = publish(&self.dir(id), &meta);
+        let mut c = self.catalog.lock().unwrap();
+        let r = c.records.get_mut(id).context("terminal record missing")?;
         if result.is_ok() { r.meta = meta; }
         else { r.meta.recording = Recording::Incomplete; r.blocked = true; }
         // Unknown physical usage remains conservatively charged to the reservation.
@@ -265,21 +296,25 @@ impl History {
     }
     pub fn sessions(&self) -> Vec<Session> {
         let c = self.catalog.lock().unwrap();
-        let mut sessions = c.records.values().map(|r| r.meta.clone()).collect::<Vec<_>>();
+        let mut sessions = c.records.values().filter(|r| r.ready && !r.pruning).map(|r| r.meta.clone()).collect::<Vec<_>>();
         sessions.sort_by(|a,b| b.started_ms.cmp(&a.started_ms).then_with(|| a.id.cmp(&b.id)));
         sessions
     }
     pub fn pin(self: &Arc<Self>, id: &str) -> Result<(Pin, File)> {
         ensure!(valid_session(id), "invalid terminal session");
-        let mut c = self.catalog.lock().unwrap();
-        ensure!(c.records.values().map(|r| r.pins.load(Ordering::Acquire)).sum::<usize>() < 8, "terminal viewer capacity reached");
-        let r = c.records.get_mut(id).context("terminal session unavailable")?;
+        let pin = {
+            let c = self.catalog.lock().unwrap();
+            ensure!(c.records.values().map(|r| r.pins.load(Ordering::Acquire)).sum::<usize>() < 8, "terminal viewer capacity reached");
+            let r = c.records.get(id).context("terminal session unavailable")?;
+            ensure!(r.ready && !r.pruning, "terminal session unavailable");
+            r.pins.fetch_add(1, Ordering::AcqRel);
+            Pin { pins: r.pins.clone(), meta: r.meta.clone() }
+        };
         let _logs = directory_handle(self.root.parent().context("missing log directory")?)?;
         let _root = directory_handle(&self.root)?;
         let _session = directory_handle(&self.dir(id))?;
         let file = open_original(&self.path(id), true)?;
-        r.pins.fetch_add(1, Ordering::AcqRel);
-        Ok((Pin { pins: r.pins.clone(), meta: r.meta.clone() }, file))
+        Ok((pin, file))
     }
 }
 pub struct Pin {

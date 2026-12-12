@@ -284,6 +284,21 @@ impl ConsoleFeed {
                 self.status = status;
                 return Ok(Some(frame(5, self.status.as_bytes())));
             }
+            // Prefer bytes still in the shared native window: live viewers
+            // never need to wait for the filesystem when those bytes are present.
+            let mut gap = None;
+            if let Some(capture) = live.and_then(|s| s.capture.as_ref()) {
+                match capture.read(self.offset) {
+                    ReadWindow::Data(bytes, skip) => {
+                        self.opened = None;
+                        let output = data_frame(self.offset, &bytes[skip..]);
+                        self.offset += (bytes.len() - skip) as u64;
+                        return Ok(Some(output));
+                    }
+                    ReadWindow::Gap(next) => { gap = Some(next); }
+                    ReadWindow::Pending | ReadWindow::End => {}
+                }
+            }
             if self.offset < committed {
                 if self.opened.is_none() {
                     let id = self.session.clone().ok_or_else(|| Error::other("missing session"))?;
@@ -298,22 +313,11 @@ impl ConsoleFeed {
                 self.offset += bytes.len() as u64;
                 return Ok(Some(output));
             }
-            // No retained handle while waiting for live output.
             self.opened = None;
-            if let Some(capture) = live.and_then(|s| s.capture.as_ref()) {
-                match capture.read(self.offset) {
-                    ReadWindow::Data(bytes, skip) => {
-                        let output = data_frame(self.offset, &bytes[skip..]);
-                        self.offset += (bytes.len() - skip) as u64;
-                        return Ok(Some(output));
-                    }
-                    ReadWindow::Gap(next) => {
-                        if self.latest.as_ref().is_some_and(|r| r.borrow().committed > self.offset) { continue; }
-                        self.offset = next;
-                        return Ok(Some(frame(3, &next.to_be_bytes())));
-                    }
-                    ReadWindow::Pending | ReadWindow::End => {}
-                }
+            if let Some(next) = gap {
+                if self.latest.as_ref().is_some_and(|r| r.borrow().committed > self.offset) { continue; }
+                self.offset = next;
+                return Ok(Some(frame(3, &next.to_be_bytes())));
             }
             if ended && !self.ended {
                 self.ended = true;

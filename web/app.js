@@ -128,6 +128,8 @@ async function exclusive(label,work){
 function uptime(s){return s==null?'—':Math.floor(s/3600)+'h '+Math.floor(s%3600/60)+'m '+s%60+'s';}
 function render(items){
   $('running').textContent=items.filter(p=>p.phase==='running').length;
+  const selected=items.find(p=>p.id===selectedLog);
+  $('console-process-state').textContent=selected&&!selectedHistory?'Application: '+(phases[selected.phase]||selected.phase)+' · Root PID: '+(selected.root_pid??'—')+' · Tree: '+(selected.active_processes??'—'):selectedHistory?'Historical session · independent of current process state':'';
   $('total').textContent=items.length;
   $('attention').textContent=items.filter(p=>['failed','unknown','restart_wait'].includes(p.phase)).length;
   const focusKey=document.activeElement?.dataset.controlKey;
@@ -436,8 +438,8 @@ async function loadView(name,id=null){
     if(id&&!entry)throw new Error('Application no longer exists.');
     const log=id?'':await request('/api/diagnostics');
     closeConsole();clearDraft();selectedLog=id;selectedHistory=null;canQuit(s);
-    await loadHistory();
-    await loadLegacy();
+    // A storage failure must not prevent a live console from opening.
+    try{await Promise.all([loadHistory(),loadLegacy()]);}catch(e){$('history-status').textContent='History unavailable: '+e.message;}
     $('log-title').textContent=entry?entry.name+' — console':'Diagnostics';
     $('log-location').textContent=entry?'Managed terminal sessions · read-only':s.log_path;
     $('open-data').hidden=!s.desktop;
