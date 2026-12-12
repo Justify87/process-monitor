@@ -8,7 +8,6 @@ use std::{
     path::PathBuf, ptr::null,
     sync::{Arc, Condvar, Mutex, atomic::{AtomicUsize, Ordering}},
     thread::{self, JoinHandle}, time::Duration,
-    os::windows::thread::JoinHandleExt,
 };
 use tokio::sync::watch;
 use windows_sys::Win32::{
@@ -261,7 +260,7 @@ impl Terminal {
 // worker enters the cancellation path. Cancellation is a request, never proof:
 // ownership stays here until the actual thread exits and is joined.
 fn join_io(worker: JoinHandle<()>, stage: &str, updates: &Output, recording: bool) {
-    let raw = JoinHandleExt::as_raw_handle(&worker);
+    let raw = worker.as_raw_handle();
     if unsafe { WaitForSingleObject(raw, 2000) } != 0 {
         tracing::warn!(stage, "terminal I/O did not complete; requesting cancellation");
         updates.send_modify(|s| {
@@ -334,7 +333,7 @@ mod tests {
             file.read(&mut [0u8; 1])
         });
         waiting.recv_timeout(Duration::from_secs(2)).unwrap();
-        let raw = JoinHandleExt::as_raw_handle(&task);
+        let raw = task.as_raw_handle();
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while !task.is_finished() && std::time::Instant::now() < deadline {
             unsafe { CancelSynchronousIo(raw); }
