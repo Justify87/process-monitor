@@ -70,6 +70,14 @@ def main():
                 locked_page.close()
             page=browser.new_page(viewport={"width":1100,"height":800})
             page.on("pageerror",lambda e: errors.append(str(e)))
+            terminal_requests=[];terminal_ended=[]
+            def terminal_request(req):
+                if req.url.endswith("/console"):terminal_requests.append(req)
+            def terminal_end(req):
+                if req.url.endswith("/console"):terminal_ended.append(req)
+            page.on("request",terminal_request)
+            page.on("requestfailed",terminal_end)
+            page.on("requestfinished",terminal_end)
             page.goto(url)
             expect(page.locator("#dashboard")).to_be_visible(timeout=15000)
             expect(page.locator("#total")).to_have_text("0")
@@ -149,12 +157,31 @@ def main():
             expect(page.get_by_role("heading",name="Ping from UI")).to_be_visible(timeout=10000)
             page.get_by_role("button",name="Start",exact=True).click()
             expect(page.locator("#running")).to_have_text("1",timeout=10000)
+            assert not terminal_requests and page.evaluate("typeof globalThis.Terminal")=="undefined", "terminal not lazy"
             page.screenshot(path="desktop-smoke.png",full_page=True)
             theme.select_option("dark")
             page.screenshot(path="desktop-dashboard-dark.png",full_page=True)
             theme.select_option("system")
             page.reload()
             expect(page.locator("#running")).to_have_text("1",timeout=10000)
+            page.get_by_role("button",name="Console",exact=True).click()
+            expect(page.locator("#console-status")).to_contain_text("Live",timeout=10000)
+            rows=page.locator("#console-terminal .xterm-rows")
+            expect(rows).to_contain_text("127.0.0.1",timeout=10000)
+            prior=rows.text_content()
+            page.wait_for_function("(prior) => document.querySelector(\'#console-terminal .xterm-rows\').textContent !== prior",arg=prior,timeout=10000)
+            assert len(terminal_requests)==1,"unexpected duplicate stream"
+            page.screenshot(path="desktop-console.png",full_page=True)
+            with page.expect_event("requestfailed",predicate=lambda req:req.url.endswith("/console"),timeout=10000):
+                page.get_by_role("button",name="Applications",exact=True).click()
+            assert not page.locator("#console-terminal .xterm").count(),"closed view retained terminal renderer"
+            assert len(terminal_requests)==len(terminal_ended)==1,"closed view retained active stream"
+            page.get_by_role("button",name="Console",exact=True).click()
+            expect(page.locator("#console-status")).to_contain_text("Live",timeout=10000)
+            expect(rows).to_contain_text("127.0.0.1",timeout=10000)
+            assert len(terminal_requests)==2,"reopened view did not reconnect"
+            with page.expect_event("requestfailed",predicate=lambda req:req.url.endswith("/console"),timeout=10000):
+                page.get_by_role("button",name="Applications",exact=True).click()
             page.once("dialog",lambda dialog:dialog.accept())
             page.get_by_role("button",name="Stop",exact=True).click()
             expect(page.locator("#running")).to_have_text("0",timeout=10000)
@@ -162,7 +189,7 @@ def main():
             expect(page.locator("#log-title")).to_contain_text("Ping from UI")
             expect(page.locator("#console-status")).to_contain_text("Live",timeout=10000)
             expect(page.locator("#console-terminal .xterm")).to_be_visible()
-            page.screenshot(path="desktop-console.png",full_page=True)
+            expect(page.locator("#console-terminal .xterm-rows")).to_contain_text("127.0.0.1",timeout=10000)
             page.get_by_role("button",name="Monitor log",exact=True).click()
             expect(page.locator("#diagnostic-log")).to_contain_text("settings saved")
             page.locator("#show-about").click()

@@ -96,7 +96,7 @@ async fn guard(State(app): State<Shared>, req: Request, next: Next) -> Response 
 #[derive(Serialize)]
 struct About { version: &'static str, license: &'static str, dependencies: &'static str }
 async fn about() -> Json<About> {
-    Json(About { version: env!("CARGO_PKG_VERSION"), license: include_str!("../LICENSE"), dependencies: concat!(include_str!("../THIRD_PARTY_NOTICES.txt"), "\n\n@xterm/xterm 6.0.0 (MIT)\n", include_str!("../web/vendor/XTERM-LICENSE")) })
+    Json(About { version: env!("CARGO_PKG_VERSION"), license: include_str!("../LICENSE"), dependencies: include_str!("../THIRD_PARTY_NOTICES.txt") })
 }
 
 async fn index() -> Html<&'static str> { Html(include_str!("../web/index.html")) }

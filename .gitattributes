@@ -2,3 +2,8 @@ LICENSE text eol=lf
 THIRD_PARTY_NOTICES.txt text eol=lf
 assets/*.svg text eol=lf
 assets/*.ico binary
+
+# Preserve exact upstream asset bytes across Windows checkouts.
+web/vendor/xterm.js -text
+web/vendor/xterm.css -text
+web/vendor/XTERM-LICENSE -text

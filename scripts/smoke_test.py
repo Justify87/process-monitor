@@ -97,7 +97,7 @@ def smoke(exe):
         token = secrets.token_hex(32)
         system = Path(os.environ["SystemRoot"]) / "System32"
         script = root / "listener.py"
-        script.write_text("import socket,time,sys,ctypes\nassert sys.stdout.isatty(), 'not a native console'\nassert not ctypes.windll.user32.IsWindowVisible(ctypes.windll.kernel32.GetConsoleWindow()), 'visible console'\nprint('CONPTY Unicode: \\u00fc \\u96ea \\U0001f680', flush=True)\ns=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1);s.bind(('127.0.0.1',int(sys.argv[1])));s.listen();time.sleep(180)\n")
+        script.write_text("import socket,time,sys,ctypes\nassert sys.stdout.isatty(), 'not a native console'\nctypes.windll.kernel32.GetConsoleWindow.restype=ctypes.c_void_p\nctypes.windll.user32.IsWindowVisible.argtypes=[ctypes.c_void_p]\nassert not ctypes.windll.user32.IsWindowVisible(ctypes.windll.kernel32.GetConsoleWindow()), 'visible console'\nprint('CONPTY Unicode: \\u00fc \\u96ea \\U0001f680', flush=True)\ns=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1);s.bind(('127.0.0.1',int(sys.argv[1])));s.listen();time.sleep(180)\n")
         def app(id, program, cwd, args, retry):
             return dict(id=id, name=id, program=str(program), cwd=str(cwd), args=args, autostart=True, autorestart=retry)
         entries = [app("ping", system/"PING.EXE", system, ["-n","120","127.0.0.1"], True),
@@ -152,6 +152,17 @@ def smoke(exe):
                 if "CONPTY Unicode:" in transcript and "\U0001f680" in transcript: break
                 time.sleep(.1)
             check("CONPTY Unicode:" in transcript and "\U0001f680" in transcript,"native Unicode console output missing")
+            with urllib.request.urlopen(urllib.request.Request(base+"/api/processes/listener/console/download",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
+                data=response.read()
+                check("CONPTY Unicode: \u00fc \u96ea \U0001f680".encode("utf-8") in data,"download lost native Unicode bytes")
+            with urllib.request.urlopen(urllib.request.Request(base+"/api/processes/listener/console",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
+                # A finite read from the open stream must deliver prior output
+                # without waiting for the still-running process to exit.
+                received=bytearray()
+                while "CONPTY Unicode: \u00fc \u96ea \U0001f680".encode("utf-8") not in received:
+                    received.extend(response.read1(4096))
+                    check(len(received)<65536,"missing streamed Unicode")
+            print("Native ConPTY, invisible console, UTF-8 download and running history verified")
             bad={k:settings[k] for k in ("instance","revision","port","debug","process")}
             bad["process"]=json.loads(json.dumps(bad["process"]))
             bad["process"][0]["name"]="changed while running"
@@ -255,7 +266,7 @@ def protected_service_smoke(exe):
     protected_object(staged)
     try:
         protected_object(staged/child_name,(system/"PING.EXE").read_bytes())
-        protected_object(script,('@echo off\r\nstart "" /b "'+str(staged/child_name)+'" -n 120 127.0.0.1\r\n').encode("ascii"))
+        protected_object(script,('@echo off\r\necho SERVICE_CONPTY_READY\r\nstart "" /b "'+str(staged/child_name)+'" -n 120 127.0.0.1\r\n').encode("ascii"))
         protected_object(image,exe.read_bytes())
         writable_parent=staged/"sibling-creation"
         protected_object(writable_parent,allow_sibling_creation=True)
@@ -360,6 +371,12 @@ def protected_service_smoke(exe):
         wait(lambda:service_state()==4)
         wait(child)
         initial_child=wait(owned_child)
+        wait(lambda: "SERVICE_CONPTY_READY" in api("/api/processes/child/log"))
+        with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{fixed_port}/api/processes/child/console",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
+            captured=bytearray()
+            while b"SERVICE_CONPTY_READY" not in captured:
+                captured.extend(response.read1(4096))
+                check(len(captured)<65536,"missing service terminal history")
         try:api("/api/settings",credential=tomllib.loads(source.read_text(encoding="utf-8"))["token"])
         except urllib.error.HTTPError as e:check(e.code==401,"import token was not rejected")
         else:raise AssertionError("import token authenticated to service")
@@ -428,13 +445,17 @@ def measure_idle(proc, exe):
     try:
         time.sleep(5)
         start=time.monotonic();before=sample()
-        time.sleep(60)
+        # Meet the actual measured 60-second interval even if Windows wakes
+        # a relative sleep just before its deadline. Do not relax the gate.
+        deadline=start+60
+        while (remaining:=deadline-time.monotonic())>0:
+            time.sleep(remaining)
         after=sample();elapsed=time.monotonic()-start
         result=dict(mode="silent native tray, zero configured applications, no launched browser",
             warmup_seconds=5,elapsed_seconds=elapsed,logical_processors=os.cpu_count(),
             cpu_one_core_percent=100*(after["cpu_seconds"]-before["cpu_seconds"])/elapsed,
             before=before,after=after,sha256=hashlib.sha256(exe.read_bytes()).hexdigest())
-        check(elapsed>=60 and result["cpu_one_core_percent"]>=0,"invalid idle measurement")
+        check(elapsed>=60 and result["cpu_one_core_percent"]>=0,f"invalid idle measurement: {result}")
         (Path("target")/"idle-footprint.json").write_text(json.dumps(result,indent=2),encoding="utf-8")
         print("Native idle footprint:",json.dumps(result))
     finally:kernel.CloseHandle(handle)
