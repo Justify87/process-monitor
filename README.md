@@ -1,34 +1,92 @@
-# Process Monitor
+<h1 align="center">Process Monitor</h1>
 
-A small native Windows 10/11 x64 process supervisor. One EXE, embedded browser interface, no installer, PowerShell, Python, Node, database or external service wrapper needed at runtime.
+<p align="center"><strong>Keep your Windows applications running.</strong><br>
+Start, stop, restart and supervise your local tools from one simple browser dashboard.</p>
 
-## Get started
+<p align="center">Windows 10 / 11 · x64 · Standalone EXE · MIT</p>
 
-1. Download the Windows EXE from [GitHub Releases](https://github.com/Justify87/process-monitor/releases) (or the executable from a successful CI artifact).
-2. Put it in a permanent directory and double-click it. The default browser opens automatically. If it is Microsoft Edge, Process Monitor supplies `--no-first-run` to avoid its initial setup wizard; no browser policy or default-app settings are changed.
-3. Choose **Add application**, choose or enter the application's executable or BAT/CMD path and working directory, optionally add individual arguments and enable autostart/automatic restart.
-4. Save, then Start. Use Edit on an application to change it, or Settings for the monitor’s own preferences. Stop an application and cancel scheduled restarts before editing or removing it. Saves are scoped to the current editor and reject stale revisions.
+<p align="center"><strong><a href="https://github.com/Justify87/process-monitor/releases">↓ Download for Windows</a></strong><br>
+<a href="#quick-start">Quick start</a> · <a href="#windows-service">Windows service</a> · <a href="#help--troubleshooting">Help</a></p>
 
-The first run creates a randomly authenticated local configuration in the Windows LocalAppData known folder (`ProcessMonitor\config.toml`), plus `monitor.log` and per-process logs. The default dashboard port is automatic (configuration value 0). An existing nonzero desktop port remains a preference; if unavailable at startup, the monitor uses a free loopback port for that session without overwriting the preference. Settings displays the active endpoint. Windows service mode requires a fixed nonzero port and never silently falls back. Changes to dashboard port and managed-application autostart apply on the next monitor start. Closing the browser does not stop applications. The Windows notification area has Open dashboard, Settings, Diagnostics and Exit Process Monitor. Exit requests stop all managed trees; the tray disappears when cleanup finishes. Double-click the EXE again to reopen the running dashboard. Do not copy tokens or configuration to public locations. If the configuration is invalid, desktop startup offers an explicit backup-and-reset, opening the configuration folder, or cancelling without changes. Do not edit the file externally while the monitor is running; use Settings instead.
+![Process Monitor dashboard showing a running test application, live status and process controls](docs/images/dashboard.png)
 
-The browser receives a random per-run access token in the URL fragment (not a server request), removes it from the visible URL, and keeps it in tab session storage. This automatic credential expires when the monitor stops; the configuration token is only needed for explicit/manual authentication. The active endpoint is recorded in the user-protected lock file while running. The API requires the token and checks local Host/Origin. This is a local tool, not a remote administrator; malware under the same user account is outside the threat model.
+*The real dashboard with a sample application from automated Windows testing.*
 
-Own Windows login startup is optional and disabled by default. Enable it under Settings; the dashboard stays closed on login unless explicitly selected. Registration is shown from the actual current-user Run value and does not guarantee Windows will execute it on every login.
+## What it does
 
-## Protected service installation (administrator)
+Keep tools such as ComfyUI, local servers and background scripts in one place instead of managing separate terminal windows.
 
-Open **Windows Service** in the dashboard to inspect actual SCM state, install, start, stop, change startup type or remove the service. Privileged actions open native Windows elevation/confirmation; no privileged web server. Service setup requires an explicitly administrator-protected source EXE, for example a trusted copy placed in an Administrators-owned Program Files folder. Do not install the service directly from Downloads. `process-monitor.exe install-service` provisions a separate protected image and private data directory under the Windows Program Files known folder (`ProcessMonitor.Service`), with LocalService read/execute on the image and modify access only to its data. It registers Manual start; no automatic workload migration. The native dedicated-account option accepts an existing local non-administrator user, verifies the actual account token and adds only Log on as a service when needed. The password is prompted natively and passed directly to SCM; not stored by the application. Account rights are retained on uninstall because other services may rely on them. An optional absolute, administrator-protected TOML import receives a new service access token; retained service data is never overwritten. Stop the previous supervisor/workloads before configuring or starting the service. Only trusted local non-reparse application paths and working directories are accepted; review the application-specific meaning of its arguments and dependencies. `uninstall-service` stops and removes only the matching protected registration and retains its files. The protected service token is separate from the desktop token; authorized operators can unlock the separate service endpoint with its configuration token. Session 0 never opens the browser or native picker. Verify actual GPU, application and network access under the selected account.
+- **One portable EXE:** no installer, separate runtime or manual configuration required. Uses your installed browser.
+- **Application control:** start, stop and restart EXE, BAT and CMD applications; view their status and logs.
+- **Automatic recovery:** optionally restart an application after it exits and start it when the monitor starts.
+- **System tray:** keep supervision running with the browser closed; optionally launch at Windows sign-in.
+- **Optional Windows service:** supervise background applications even when nobody is signed in.
 
-## Diagnostics
+## Quick start
 
-Open **Diagnostics** in the UI for recent monitor events, including startup, configuration saves, process launches, exits and failures. The `monitor.log` file is written by tracing/tracing-subscriber; size-based rotation during operation keeps a current and previous file of at most 2 MiB each. Unavailable monitor diagnostics are reported in the dashboard without stopping supervision. Enable Verbose diagnostics in Settings (applies after restart), or set PM_LOG=debug (or trace) before launching. The desktop Diagnostics panel can open the monitor's own data folder. Each application has a Logs button for recent stdout/stderr. A startup error is shown in a Windows dialog instead of silently closing. Per-application stdout/stderr is in `logs\process-ID.log`; logs are append-only and should be archived while the process is stopped.
+1. Open [Releases](https://github.com/Justify87/process-monitor/releases) and download the Windows x64 **.exe** under Assets from the newest published release (including previews). You don't need the source archives.
+2. Save it in a folder where you want to keep it, then double-click it. Your browser opens the dashboard and the configuration is created automatically.
+3. Click **Add application**. Enter a name, select the application's EXE or batch file and its working directory. Add arguments if needed (one field per argument, EXE only).
+4. Enable **Start when monitor starts** or **Restart automatically after exit** if desired. Click **Save application**, then **Start**.
 
-Explicit foreground operation: `process-monitor.exe run C:\absolute\config.toml`. A missing config is created. Version: `process-monitor.exe --version`. About and `process-monitor.exe --licenses` include the project license and exact locked third-party notices. For explicit headless operation use `run` with the configuration path. `PM_NO_BROWSER=1` suppresses automatic browser launch for isolated desktop validation; the desktop tray remains available.
+<details>
+<summary>Show the application editor</summary>
 
-## Behavior and limitations
+![Application editor showing executable selection, working directory, arguments and automatic restart options](docs/images/add-application.png)
 
-Native Windows Job Objects own complete launched process trees. Start/stop/restart, capped recovery, live status and logs are retained. Stop/restart is forceful, not application-specific graceful shutdown. Running means a process exists, not readiness. No adoption of already-running apps or existing SCM services. No remote access, online updates, health checks or resource metrics. EXE files are not Authenticode-signed. Preview until actual application and GPU validation on the target machine is complete.
+*Example from the Windows test suite; replace the test program and arguments with your own.*
 
-## Development
+</details>
 
-Windows Rust stable (MSVC and installed Windows SDK): cargo test --locked, cargo build --release --locked. After intentional dependency updates, run `python scripts/licenses.py --write` and review the exact notices diff. CI uses a GitHub-hosted Windows runner for native Rust/Win32 and SCM integration, Python standard-library smoke tests, pinned Playwright browser tests and pinned WinApp CLI native UI interactions. It packages the exact tested EXE; Python and the test tools are not shipped with or required by the app. Release procedure: [Release guide](docs/RELEASING.md). See [development rules](AGENTS.md) and [product contract](.project/PRODUCT.md) for development and intended behavior; this README describes the current implementation.
+To reopen the dashboard, double-click the EXE again or use the Process Monitor icon in the Windows notification area. Closing the browser does **not** stop supervision. To change or remove an application, stop it first. To exit the monitor and stop all its applications, choose **Exit Process Monitor** in the tray.
+
+> [!NOTE]
+> Releases are currently previews and the executable is unsigned. Windows may show a SmartScreen warning. Only run a download you trust from this repository; the release also includes a SHA-256 checksum for integrity verification.
+
+## Choose how it starts
+
+| I want my applications to run… | Use |
+| --- | --- |
+| Whenever I open Process Monitor | Enable **Start when monitor starts** for each application. |
+| Automatically after I sign in to Windows | Also enable **Start Process Monitor when I sign in** in **Settings**. The dashboard can stay closed. |
+| Even before sign-in or after sign-out | Use the optional **Windows Service** mode below. |
+
+These are separate options. You do not need a Windows service for normal desktop use.
+
+## Windows service
+
+Use this mode for unattended background workloads. Administrator approval is required for setup and service management.
+
+1. Exit the desktop monitor. Place the trusted EXE in a protected folder, for example a dedicated folder inside Windows **Program Files**. The folder and EXE must be owned by Administrators or SYSTEM and not writable by ordinary users. In File Explorer, check **Properties → Security → Advanced** if setup reports an untrusted source. Do not install directly from Downloads.
+2. Open that copy normally, go to **Windows Service** and choose **Install with LocalService**. If your application needs its own user-specific files or resources, choose **Use dedicated account** instead and supply an existing local non-administrator account. Confirm the native Windows prompts.
+3. Stop desktop-managed workloads and disable their duplicate startup options before starting the service. Desktop and service configurations are separate; applications are not copied automatically.
+4. Click **Start service**. Using an administrator-elevated text editor, open the protected configuration at the path shown in the service panel (normally C:\Program Files\ProcessMonitor.Service\data\config.toml). Read its port and token without changing the file or its permissions. Open **http://127.0.0.1:8787** in your browser (or the configured port), then enter the service token to unlock its dashboard.
+5. Add the applications in that separate dashboard using trusted local paths. Enter paths manually; the service cannot show a file picker. Enable their startup options as needed and verify they run under the chosen account, including any GPU or network access.
+6. In the desktop **Windows Service** panel, choose **Automatic startup** if the service should start at boot. Use **Stop service** or **Remove service** there when needed. Removal retains the service executable, settings and logs.
+
+The initial service startup type is Manual. The service has no tray or browser of its own. Its dashboard is local-only, just like desktop mode. Keep the token and configuration private.
+
+## Help & troubleshooting
+
+| What happened? | What to do |
+| --- | --- |
+| Dashboard closed or won't open | Double-click the EXE again or select **Open dashboard** in the tray. Check the tray's hidden icons. |
+| An application won't start or keeps exiting | Verify its executable, working directory and arguments. Open **Logs** for application output and **Diagnostics** for supervisor errors. |
+| I need to find my configuration or logs | Open **Settings** for the data location or **Diagnostics → Open data folder** in desktop mode. Normally this is the ProcessMonitor folder under %LOCALAPPDATA%. |
+| I want to change the dashboard port | Use **Settings** and restart the monitor. Desktop mode uses an automatic port by default; service mode requires a fixed port. |
+| I want to update or remove the app | In desktop mode, exit before replacing the EXE in the same location. Disable sign-in startup before deleting it. For service updates, stop the service and have an administrator explicitly update the protected executable; preserve permissions and data. |
+
+**Good to know:** stop and restart forcibly terminate the complete owned process tree. Running means a process exists, not that the application is healthy. This is a local supervisor for applications it launches, not a general Task Manager, remote administration tool or health/resource monitor. Application output logs are append-only; archive them while the application is stopped.
+
+## Development & license
+
+Build on Windows with stable Rust (MSVC toolchain and Windows SDK):
+
+~~~sh
+cargo test --locked
+cargo build --release --locked
+~~~
+
+For contributor and release details, see [development rules](AGENTS.md), the [product contract](.project/PRODUCT.md) and [release guide](docs/RELEASING.md). The [Windows CI](https://github.com/Justify87/process-monitor/actions/workflows/windows.yml) validates the packaged executable and its browser and native desktop interfaces.
+
+[MIT license](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.txt)
