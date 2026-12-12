@@ -63,6 +63,14 @@ def main():
             page.goto(url)
             expect(page.locator("#dashboard")).to_be_visible(timeout=15000)
             expect(page.locator("#total")).to_have_text("0")
+            logo=page.locator("img.brand-mark")
+            expect(logo).to_be_visible()
+            expect(logo).to_have_js_property("complete",True)
+            assert logo.evaluate("(img) => img.naturalWidth > 0"), "brand image failed to load"
+            expect(page.locator('link[rel="icon"]')).to_have_attribute("href","/process-monitor.svg")
+            asset=page.request.get(urllib.parse.urljoin(page.url,"/process-monitor.svg"))
+            assert asset.ok and asset.headers["content-type"]=="image/svg+xml"
+            assert asset.body() == (Path(__file__).resolve().parents[1]/"assets/process-monitor.svg").read_bytes()
             assert "#" not in page.url
             page.get_by_role("button",name="+ Add application").click()
             page.locator('[data-key="name"]').fill("Ping from UI")

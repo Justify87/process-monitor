@@ -8,7 +8,7 @@ h1,h2,h3,p{margin:0}h1{font-size:21px;font-weight:650;letter-spacing:-.03em}h2{f
 .muted{color:var(--muted)}.path{overflow-wrap:anywhere}.note{font-size:13px;margin-top:12px}
 .app-header,.brand,.session,.section-title,.controls,.input-row,.process-title,.form-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .app-header,.section-title{justify-content:space-between}.app-header{padding-bottom:18px;border-bottom:1px solid var(--line);margin-bottom:16px}
-.brand-mark{height:36px;width:36px;border-radius:8px;display:grid;place-items:center;background:var(--accent-bg);color:var(--accent);font-weight:750;font-size:13px}
+.brand-mark{display:block;width:44px;height:44px;flex:0 0 44px}
 .session{font-size:13px}.session span{color:var(--muted)}
 nav{display:flex;gap:6px;flex-wrap:wrap;border-bottom:1px solid var(--line);padding-bottom:12px;margin:12px 0 24px}
 nav button{background:transparent;border-color:transparent}
