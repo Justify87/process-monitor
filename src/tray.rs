@@ -117,8 +117,12 @@ impl Owner {
             icon.uID = 1;
             icon.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
             icon.uCallbackMessage = TRAY;
-            icon.hIcon = LoadIconW(instance, 101usize as *const u16);
-            ensure!(!icon.hIcon.is_null(), "embedded Process Monitor icon unavailable");
+            icon.hIcon = LoadImageW(instance, 101usize as *const u16, IMAGE_ICON,
+                GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0) as HICON;
+            if icon.hIcon.is_null() {
+                DestroyWindow(hwnd);
+                anyhow::bail!("embedded Process Monitor icon unavailable");
+            }
             icon.szTip[..title.len()].copy_from_slice(&title);
             let owner = Self { hwnd, icon };
             owner.add_icon()?;
@@ -183,7 +187,7 @@ impl Owner {
 }
 impl Drop for Owner {
     fn drop(&mut self) {
-        unsafe { Shell_NotifyIconW(NIM_DELETE, &self.icon); DestroyWindow(self.hwnd); }
+        unsafe { Shell_NotifyIconW(NIM_DELETE, &self.icon); DestroyIcon(self.icon.hIcon); DestroyWindow(self.hwnd); }
     }
 }
 
