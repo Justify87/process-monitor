@@ -69,6 +69,8 @@ pub struct History {
     count_limit: usize,
     catalog: Mutex<Catalog>,
     admission: Mutex<()>,
+    #[cfg(test)]
+    recorder_stall: Mutex<Option<(String, std::sync::mpsc::Sender<()>)>>,
 }
 
 fn valid_session(id: &str) -> bool {
@@ -164,7 +166,9 @@ impl History {
             tracing::error!(error=%e, "terminal store unavailable; native capture remains enabled");
             catalog.error = Some("Terminal history requires recovery; existing data was preserved".into());
         }
-        let history = Arc::new(Self { root, limit, count_limit, catalog: Mutex::new(catalog), admission: Mutex::new(()) });
+        let history = Arc::new(Self { root, limit, count_limit, catalog: Mutex::new(catalog), admission: Mutex::new(()),
+            #[cfg(test)] recorder_stall: Mutex::new(None),
+        });
         let recovered = history.catalog.lock().unwrap().error.is_none();
         if recovered {
             if let Err(e) = history.prune(0, false) {
@@ -172,6 +176,23 @@ impl History {
             }
         }
         history
+    }
+    #[cfg(test)]
+    pub(crate) fn stall_recording_for_test(&self, app: &str) -> std::sync::mpsc::Receiver<()> {
+        let (entered, observed) = std::sync::mpsc::channel();
+        *self.recorder_stall.lock().unwrap() = Some((app.to_owned(), entered));
+        observed
+    }
+    #[cfg(test)]
+    pub(crate) fn apply_test_recorder_stall(&self, app: &str) {
+        let stall = {
+            let mut slot = self.recorder_stall.lock().unwrap();
+            if slot.as_ref().is_some_and(|(id, _)| id == app) { slot.take() } else { None }
+        };
+        if let Some((_, entered)) = stall {
+            let _ = entered.send(());
+            std::thread::sleep(std::time::Duration::from_secs(5));
+        }
     }
     pub fn path(&self, id: &str) -> PathBuf { self.dir(id).join("output.vt") }
     fn dir(&self, id: &str) -> PathBuf { self.root.join(format!("session-{id}")) }

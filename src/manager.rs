@@ -418,6 +418,62 @@ mod tests {
         }
     }
     #[test]
+    fn stalled_recorder_does_not_block_another_native_generation() {
+        let dir = std::env::temp_dir().join(format!("pm-stall-{}", crate::config::random_token().unwrap()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let history = crate::history::History::open(dir.join("terminal-history"), 256);
+        let batch = dir.join("wait.cmd");
+        std::fs::write(&batch, "@echo off\r\necho NATIVE_PAUSE_READY\r\npause >nul\r\necho UNEXPECTED_INPUT\r\n").unwrap();
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        let make = |id: &str, program: PathBuf, cwd: PathBuf, args: Vec<String>| {
+            Entry::new(ProcessConfig { id: id.into(), name: id.into(), program, cwd,
+                args, autostart: false, autorestart: false, env: Default::default() }, history.clone())
+        };
+        let mut stalled = make("stall", batch, dir.clone(), vec![]);
+        let mut other = make("other", system.join("PING.EXE"), system,
+            vec!["-n".into(), "60".into(), "127.0.0.1".into()]);
+        let entered = history.stall_recording_for_test("stall");
+        stalled.action("start").unwrap();
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        let start = Instant::now();
+        other.action("start").unwrap();
+        while Instant::now() - start < Duration::from_secs(2) {
+            stalled.observe(); other.observe();
+            if other.phase == Phase::Running && stalled.phase == Phase::Running { break; }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let ready = other.phase == Phase::Running && stalled.phase == Phase::Running;
+        let elapsed = start.elapsed();
+        // Inspect real live capture while the recorder has not written yet.
+        let state = stalled.output.borrow().clone();
+        let mut captured = Vec::new();
+        if let Some(capture) = state.capture {
+            let until = Instant::now() + Duration::from_secs(1);
+            while Instant::now() < until {
+                match capture.read(captured.len() as u64) {
+                    crate::terminal::ReadWindow::Data(bytes, skip) => captured.extend_from_slice(&bytes[skip..]),
+                    crate::terminal::ReadWindow::Pending => thread::sleep(Duration::from_millis(10)),
+                    _ => break,
+                }
+                if captured.windows(b"NATIVE_PAUSE_READY".len()).any(|x| x == b"NATIVE_PAUSE_READY") { break; }
+            }
+        }
+        let had_live = captured.windows(b"NATIVE_PAUSE_READY".len()).any(|x| x == b"NATIVE_PAUSE_READY");
+        let not_recorded = stalled.output.borrow().committed == 0;
+        let stop = Instant::now();
+        other.action("stop").unwrap(); stalled.action("stop").unwrap();
+        while (stalled.has_job() || other.has_job()) && stop.elapsed() < Duration::from_secs(10) {
+            stalled.observe(); other.observe();
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!stalled.has_job() && !other.has_job(), "owned cleanup deadline exceeded");
+        assert!(ready && elapsed < Duration::from_secs(2), "unrelated native readiness: {elapsed:?}");
+        assert!(had_live && not_recorded, "native CMD pause did not retain live output independently of recorder");
+        println!("stalled recorder: unrelated readiness={elapsed:?}, both generations finalized={:?}", stop.elapsed());
+        drop(stalled); drop(other); drop(history);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
     fn retry_budget_is_capped_and_resets_after_stable_run() {
         let mut e = entry(false);
         let now = Instant::now();

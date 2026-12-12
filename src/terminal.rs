@@ -130,7 +130,9 @@ fn pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
 
 fn record(history: &History, session: Session, capture: &Capture, updates: &Output) -> Result<()> {
     let id = session.id.clone();
+    #[cfg(test)] let app = session.app_id.clone();
     let (mut file, limit) = history.begin(session)?;
+    #[cfg(test)] history.apply_test_recorder_stall(&app);
     let mut offset = 0;
     let mut checkpoint = 0;
     let result = (|| -> Result<Recording> {
