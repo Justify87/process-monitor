@@ -46,7 +46,7 @@ pub struct Entry {
 
 impl Entry {
     pub fn new(config: ProcessConfig, logs: &std::path::Path) -> Self {
-        let log = logs.join(format!("process-{}.log", config.id));
+        let log = logs.join(format!("terminal-{}", config.id));
         let desired = config.autostart;
         let mut e = Self { config, log, output:crate::terminal::output(), job:None, phase:Phase::Stopped, started:None, pending:None, desired, stopping:false, retries:0, exit:None, error:None, observation_error:None, active:Some(0), pid:None, service:false };
         if desired { e.pending = Some(Instant::now()); e.phase = Phase::RestartWait; }
@@ -54,8 +54,8 @@ impl Entry {
     }
     pub fn for_service(mut self, service: bool) -> Self { self.service = service; self }
     pub fn id(&self) -> &str { &self.config.id }
-    pub fn terminal(&self) -> (PathBuf, tokio::sync::watch::Receiver<crate::terminal::OutputState>) {
-        (self.log.clone(), self.output.subscribe())
+    pub fn terminal(&self) -> tokio::sync::watch::Receiver<crate::terminal::OutputState> {
+        self.output.subscribe()
     }
     pub fn config(&self) -> &ProcessConfig { &self.config }
     pub fn editable(&self) -> bool { self.job.is_none() && self.pending.is_none() }

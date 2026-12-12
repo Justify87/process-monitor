@@ -141,15 +141,13 @@ def smoke(exe):
             with urllib.request.urlopen(base+"/",timeout=3) as response: check(b"Process Monitor" in response.read(),"dashboard missing")
             settings=api("/api/settings")
             check("token" not in settings,"token leaked")
-            denied("/api/processes/unknown/log","GET",404)
-            denied("/api/processes/ping/log","GET",401,auth=False)
             denied("/api/processes/ping/console","GET",401,auth=False)
             denied("/api/processes/unknown/console","GET",404)
             denied("/api/processes/ping/console/download","GET",401,auth=False)
-            check(isinstance(api("/api/processes/ping/log"),str),"process log not readable")
             end=time.monotonic()+10
             while time.monotonic()<end:
-                transcript=api("/api/processes/listener/log")
+                with urllib.request.urlopen(urllib.request.Request(base+"/api/processes/listener/console/download",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
+                    transcript=response.read().decode("utf-8",errors="replace")
                 if "CONPTY Unicode:" in transcript and "\U0001f680" in transcript: break
                 time.sleep(.1)
             check("CONPTY Unicode:" in transcript and "\U0001f680" in transcript,"native Unicode console output missing")
@@ -374,7 +372,6 @@ def protected_service_smoke(exe):
         wait(lambda:service_state()==4)
         wait(child)
         initial_child=wait(owned_child)
-        wait(lambda: "SERVICE_CONPTY_READY" in api("/api/processes/child/log"))
         with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{fixed_port}/api/processes/child/console",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
             captured=bytearray()
             while b"SERVICE_CONPTY_READY" not in captured:

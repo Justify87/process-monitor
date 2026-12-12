@@ -208,13 +208,13 @@ fn tail_log(path: &Path) -> Response {
     }
 }
 
-// Byte-preserving stream of the actual console. The file is the history and
-// watch is only a wake-up signal; no per-view queue, file polling or producer
-// backpressure. Every client starts at the latest known generation's beginning.
+// Temporary raw latest-session transport; the shared capture window can
+// supply live bytes even while recording is unavailable. Never splice a gap.
 async fn console_stream(State(app): State<Shared>, RoutePath(id): RoutePath<String>) -> Response {
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
     use std::io::{self, SeekFrom};
-    let (path, mut changes) = {
+    use crate::terminal::ReadWindow;
+    let mut changes = {
         let Ok(guard) = app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
         let Some(state) = guard.as_ref() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
         let Some(entry) = state.entries.iter().find(|e| e.id() == id) else { return StatusCode::NOT_FOUND.into_response(); };
@@ -223,42 +223,50 @@ async fn console_stream(State(app): State<Shared>, RoutePath(id): RoutePath<Stri
     let initial = changes.borrow_and_update().clone();
     let shutdown = app.shutdown.subscribe();
     let stream = futures_util::stream::unfold(
-        (path, changes, shutdown, initial.start, initial.generation, false),
-        |(path, mut changes, mut shutdown, mut offset, mut generation, failed)| async move {
+        (changes, shutdown, 0u64, initial.generation, false),
+        |(mut changes, mut shutdown, mut offset, mut generation, failed)| async move {
             if failed { return None; }
             loop {
                 if *shutdown.borrow() { return None; }
                 let state = changes.borrow_and_update().clone();
-                if let Some(error) = state.error {
-                    return Some((Err(io::Error::other(error)), (path, changes, shutdown, offset, generation, true)));
-                }
-                // Restarts reset the display, also if the old transcript was
-                // archived while stopped. No file handles retained at idle.
                 if generation != state.generation {
                     generation = state.generation;
-                    offset = state.start;
+                    offset = 0;
+                    // Compatibility with the preliminary raw transport only;
+                    // this reset is not written to any transcript.
+                    return Some((Ok(vec![0x1b, b'c']), (changes, shutdown, offset, generation, false)));
                 }
-                let result = async {
-                    let mut file = match tokio::fs::File::open(&path).await {
-                        Ok(file) => file,
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-                        Err(e) => return Err(e),
-                    };
-                    file.seek(SeekFrom::Start(offset)).await?;
-                    let mut chunk = vec![0u8; 32768];
-                    let count = file.read(&mut chunk).await?;
-                    chunk.truncate(count);
-                    Ok::<_, io::Error>(chunk)
-                }.await;
-                // A concurrent generation switch invalidates the old read.
+                if let Some(error) = state.error {
+                    return Some((Err(io::Error::other(error)), (changes, shutdown, offset, generation, true)));
+                }
+                let result = if offset < state.committed {
+                    async {
+                        let path = state.path.as_ref().ok_or_else(|| io::Error::other("missing session path"))?;
+                        let mut file = tokio::fs::File::open(path).await?;
+                        file.seek(SeekFrom::Start(offset)).await?;
+                        let mut chunk = vec![0u8; (state.committed - offset).min(32768) as usize];
+                        file.read_exact(&mut chunk).await?;
+                        Ok(Some(chunk))
+                    }.await
+                } else if let Some(capture) = state.capture {
+                    match capture.read(offset) {
+                        ReadWindow::Data(bytes, skip) => Ok(Some(bytes[skip..].to_vec())),
+                        ReadWindow::Gap => {
+                            // A recorder commit may have advanced since the snapshot.
+                            if changes.borrow().committed > offset { continue; }
+                            Err(io::Error::other("Terminal output gap; reconnect to restore retained prefix"))
+                        }
+                        ReadWindow::Pending | ReadWindow::End => Ok(None),
+                    }
+                } else { Ok(None) };
                 if changes.borrow().generation != generation { continue; }
                 match result {
-                    Ok(chunk) if !chunk.is_empty() => {
+                    Ok(Some(chunk)) => {
                         offset += chunk.len() as u64;
-                        return Some((Ok(chunk), (path, changes, shutdown, offset, generation, false)));
+                        return Some((Ok(chunk), (changes, shutdown, offset, generation, false)));
                     }
-                    Err(e) => return Some((Err(e), (path, changes, shutdown, offset, generation, true))),
-                    _ => {}
+                    Err(e) => return Some((Err(e), (changes, shutdown, offset, generation, true))),
+                    Ok(None) => {}
                 }
                 tokio::select! {
                     changed = changes.changed() => if changed.is_err() { return None; },
@@ -269,22 +277,23 @@ async fn console_stream(State(app): State<Shared>, RoutePath(id): RoutePath<Stri
     ([(header::CONTENT_TYPE, "application/octet-stream")], axum::body::Body::from_stream(stream)).into_response()
 }
 
-// Snapshot download is finite and streamed; it includes all retained generations.
+// Stream exactly the committed prefix of the current immutable session file.
 async fn console_download(State(app): State<Shared>, RoutePath(id): RoutePath<String>) -> Response {
     use tokio::io::AsyncReadExt;
-    let path = {
+    let session = {
         let Ok(guard) = app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
         let Some(state) = guard.as_ref() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
         let Some(entry) = state.entries.iter().find(|e| e.id() == id) else { return StatusCode::NOT_FOUND.into_response(); };
-        entry.terminal().0
+        let session = entry.terminal().borrow().clone();
+        session
     };
+    let Some(path) = session.path else { return StatusCode::NO_CONTENT.into_response(); };
+    let len = session.committed;
+    if len == 0 { return StatusCode::NO_CONTENT.into_response(); }
     let file = match tokio::fs::File::open(path).await {
         Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return StatusCode::NO_CONTENT.into_response(),
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
-    let Ok(meta) = file.metadata().await else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
-    let len = meta.len();
     let stream = futures_util::stream::unfold(Some(file.take(len)), |file| async move {
         let mut file = file?;
         let mut buf = vec![0u8; 32768];
@@ -294,7 +303,7 @@ async fn console_download(State(app): State<Shared>, RoutePath(id): RoutePath<St
             Err(e) => Some((Err(e), None)),
         }
     });
-    let disposition = format!("attachment; filename=\"process-{id}.log\"");
+    let disposition = format!("attachment; filename=\"terminal-{id}.vt\"");
     ([(header::CONTENT_TYPE, "application/octet-stream".to_owned()), (header::CONTENT_DISPOSITION, disposition), (header::CONTENT_LENGTH, len.to_string())], axum::body::Body::from_stream(stream)).into_response()
 }
 
@@ -317,16 +326,6 @@ async fn open_data(State(app): State<Shared>) -> Response {
 }
 async fn diagnostic_log(State(app): State<Shared>) -> Response {
     tail_log(&app.config_path.with_file_name("monitor.log"))
-}
-
-async fn process_log(State(app): State<Shared>, RoutePath(id): RoutePath<String>) -> Response {
-    {
-        let Ok(guard) = app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
-        let Some(state) = guard.as_ref() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
-        // A log path is derived only from a validated, configured identifier.
-        if !state.entries.iter().any(|e| e.id() == id) { return StatusCode::NOT_FOUND.into_response(); }
-    }
-    tail_log(&app.logs.join(format!("process-{id}.log")))
 }
 
 #[derive(Serialize)]
@@ -470,7 +469,6 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         .route("/api/diagnostics", get(diagnostic_log))
         .route("/api/diagnostics/open-data", post(open_data))
         .route("/api/diagnostics/status", get(diagnostic_status))
-        .route("/api/processes/{id}/log", get(process_log))
         .route("/api/processes/{id}/console", get(console_stream))
         .route("/api/processes/{id}/console/download", get(console_download))
         .route("/api/picker/{kind}", post(choose_path))
