@@ -22,7 +22,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Release regression tests (no GitHub writes)
+      - name: Verify canonical derived icon (development tooling only)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/icon-tools"
+          "$RUNNER_TEMP/icon-tools/bin/pip" install -r scripts/icon-requirements.txt
+          "$RUNNER_TEMP/icon-tools/bin/python" scripts/generate_icon.py --check
+      - name: Release and resource regression tests (no GitHub writes)
         run: python3 -m unittest discover -s scripts/tests -v
       - name: Validate automatic version assignment against actual locked Cargo project
         run: |

@@ -1,3 +1,4 @@
+<p align="center"><img src="assets/process-monitor.svg" width="100" height="100" alt="Process Monitor logo"></p>
 <h1 align="center">Process Monitor</h1>
 
 <p align="center"><strong>Keep your Windows applications running.</strong><br>
@@ -86,6 +87,6 @@ cargo test --locked
 cargo build --release --locked
 ~~~
 
-[Development rules](AGENTS.md) · [Product contract](.project/PRODUCT.md) · [Release guide](docs/RELEASING.md) · [Windows CI](https://github.com/Justify87/process-monitor/actions/workflows/windows.yml)
+[Development rules](AGENTS.md) · [Product contract](.project/PRODUCT.md) · [Design contract](DESIGN.md) · [Release guide](docs/RELEASING.md) · [Windows CI](https://github.com/Justify87/process-monitor/actions/workflows/windows.yml)
 
 [MIT license](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.txt)

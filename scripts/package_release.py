@@ -8,6 +8,7 @@ import subprocess
 import struct
 import sys
 from release import input_hashes
+from icon_resource import read_ico, validate_group
 root=Path(__file__).resolve().parents[1]
 exe=root/"target/release/process-monitor.exe"
 identity=root/"target"/"tested-exe.json"
@@ -24,21 +25,19 @@ def icon_sizes(path):
     module=k.LoadLibraryExW(str(path),None,0x22)
     if not module:raise c.WinError(c.get_last_error())
     try:
-        group=k.FindResourceW(module,101,14)
-        if not group:raise SystemExit("Required embedded RT_GROUP_ICON is missing")
-        size=k.SizeofResource(module,group)
-        data=c.string_at(k.LockResource(k.LoadResource(module,group)),size)
-        reserved,kind,count=struct.unpack_from("<HHH",data)
-        if reserved or kind!=1 or count!=4 or len(data)!=6+14*count:raise SystemExit("Invalid icon group")
-        sizes=[]
-        for i in range(count):
-            width,height,_,_,planes,bits,length,rid=struct.unpack_from("<BBBBHHIH",data,6+14*i)
-            resource=k.FindResourceW(module,rid,3)
-            if width!=height or planes!=1 or bits!=32 or not resource or k.SizeofResource(module,resource)!=length:
-                raise SystemExit("Invalid individual icon resource")
-            sizes.append(width)
-        if sorted(sizes)!=[16,32,48,64]:raise SystemExit("Missing required icon resolutions")
-        return sorted(sizes)
+        def resource_bytes(identifier, kind):
+            resource=k.FindResourceW(module,identifier,kind)
+            if not resource:return None
+            size=k.SizeofResource(module,resource)
+            pointer=k.LockResource(k.LoadResource(module,resource))
+            return c.string_at(pointer,size) if pointer and size else None
+        group=resource_bytes(101,14)
+        if group is None:raise SystemExit("Required embedded RT_GROUP_ICON is missing")
+        try:
+            source=read_ico((root/"assets/process-monitor.ico").read_bytes())
+            return validate_group(group,lambda rid:resource_bytes(rid,3),source)
+        except ValueError as error:
+            raise SystemExit(str(error)) from error
     finally:k.FreeLibrary(module)
 
 def inspect_binary(path):

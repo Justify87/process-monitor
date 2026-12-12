@@ -9,7 +9,7 @@ use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM, POINT},
     System::{Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED},
         LibraryLoader::GetModuleHandleW},
-    UI::{Shell::{Shell_NotifyIconW, NOTIFYICONDATAW, NIM_ADD, NIM_DELETE, NIM_SETVERSION,
+    UI::{Controls::{LoadIconMetric, LIM_SMALL}, Shell::{Shell_NotifyIconW, NOTIFYICONDATAW, NIM_ADD, NIM_DELETE, NIM_SETVERSION,
         NIF_MESSAGE, NIF_ICON, NIF_TIP, NIF_SHOWTIP, NIN_SELECT, NOTIFYICON_VERSION_4},
         WindowsAndMessaging::*},
 };
@@ -117,8 +117,12 @@ impl Owner {
             icon.uID = 1;
             icon.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
             icon.uCallbackMessage = TRAY;
-            icon.hIcon = LoadIconW(instance, 101usize as *const u16);
-            ensure!(!icon.hIcon.is_null(), "embedded Process Monitor icon unavailable");
+            let result = LoadIconMetric(instance, 101usize as *const u16, LIM_SMALL, &mut icon.hIcon);
+            if result != 0 || icon.hIcon.is_null() {
+                if !icon.hIcon.is_null() { DestroyIcon(icon.hIcon); }
+                DestroyWindow(hwnd);
+                anyhow::bail!("embedded Process Monitor tray icon unavailable (HRESULT {result:#x})");
+            }
             icon.szTip[..title.len()].copy_from_slice(&title);
             let owner = Self { hwnd, icon };
             owner.add_icon()?;
@@ -183,7 +187,7 @@ impl Owner {
 }
 impl Drop for Owner {
     fn drop(&mut self) {
-        unsafe { Shell_NotifyIconW(NIM_DELETE, &self.icon); DestroyWindow(self.hwnd); }
+        unsafe { Shell_NotifyIconW(NIM_DELETE, &self.icon); DestroyIcon(self.icon.hIcon); DestroyWindow(self.hwnd); }
     }
 }
 

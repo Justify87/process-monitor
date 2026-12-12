@@ -1,2 +1,4 @@
 LICENSE text eol=lf
 THIRD_PARTY_NOTICES.txt text eol=lf
+assets/*.svg text eol=lf
+assets/*.ico binary
