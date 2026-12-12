@@ -42,6 +42,7 @@ struct Settings {
     process: Vec<ProcessConfig>,
     can_quit: bool,
     desktop: bool,
+    separate_desktop: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -56,8 +57,12 @@ struct SettingsUpdate {
 type Shared = Arc<App>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Mode { Desktop, Foreground, Service }
-impl Mode { fn can_quit(self) -> bool { self != Self::Service } }
+pub enum Mode { Desktop { separate: bool }, Foreground, Service }
+impl Mode {
+    fn can_quit(self) -> bool { self != Self::Service }
+    fn desktop(self) -> bool { matches!(self, Self::Desktop { .. }) }
+    fn separate(self) -> bool { matches!(self, Self::Desktop { separate: true }) }
+}
 
 fn same_token(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |diff, (x, y)| diff | (x ^ y)) == 0
@@ -124,7 +129,7 @@ async fn action(State(app): State<Shared>, RoutePath((id, action)): RoutePath<(S
 fn settings_view(app: &App, state: &SettingsState) -> Settings {
     Settings { instance: state.instance.clone(), revision: state.revision, port: state.config.port, config_path: app.config_path.clone(),
         log_path: app.config_path.with_file_name("monitor.log"), active_port: app.active_port, debug: state.config.debug, process: state.config.process.clone(),
-        can_quit: app.mode.can_quit(), desktop: app.mode == Mode::Desktop }
+        can_quit: app.mode.can_quit(), desktop: app.mode.desktop(), separate_desktop: app.mode.separate() }
 }
 
 async fn get_settings(State(app): State<Shared>) -> Response {
@@ -209,7 +214,7 @@ async fn diagnostic_status() -> Json<DiagnosticStatus> {
 }
 
 async fn open_data(State(app): State<Shared>) -> Response {
-    if app.mode != Mode::Desktop { return StatusCode::NOT_FOUND.into_response(); }
+    if !app.mode.desktop() { return StatusCode::NOT_FOUND.into_response(); }
     if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
     let Some(folder) = app.config_path.parent().map(Path::to_owned) else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
     match tokio::task::spawn_blocking(move || crate::desktop::open_data_folder(&folder)).await {
@@ -278,7 +283,7 @@ async fn service_action(State(app): State<Shared>, RoutePath(action): RoutePath<
 }
 
 async fn get_startup(State(app): State<Shared>) -> Response {
-    if app.mode != Mode::Desktop { return StatusCode::NOT_FOUND.into_response(); }
+    if !app.mode.desktop() { return StatusCode::NOT_FOUND.into_response(); }
     match crate::startup::status() {
         Ok(status) => Json(status).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response(),
@@ -290,7 +295,7 @@ async fn get_startup(State(app): State<Shared>) -> Response {
 struct StartupUpdate { enabled: bool, open_dashboard: bool }
 
 async fn set_startup(State(app): State<Shared>, Json(update): Json<StartupUpdate>) -> Response {
-    if app.mode != Mode::Desktop { return StatusCode::NOT_FOUND.into_response(); }
+    if !app.mode.desktop() { return StatusCode::NOT_FOUND.into_response(); }
     let Ok(_guard) = app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
     if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
     match crate::startup::set(update.enabled, update.open_dashboard) {
@@ -322,7 +327,8 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         config.validate_service_port()?;
         for entry in &config.process { crate::service_security::workload(entry)?; }
     }
-    let listener = match tokio::net::TcpListener::bind(("127.0.0.1", config.port)).await {
+    let requested_port = if mode.separate() { 0 } else { config.port };
+    let listener = match tokio::net::TcpListener::bind(("127.0.0.1", requested_port)).await {
         Ok(listener) => listener,
         // Windows exclusive/reserved port conflicts may appear as WSAEACCES.
         // Only a desktop preference can fall back; never rewrite it on disk.
@@ -341,7 +347,11 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
     // The automatic browser credential expires with this monitor instance.
     let session_token = crate::config::random_token()?;
     let url = format!("http://{host}/#{session_token}");
-    let entries = config.process.iter().cloned().map(|p| Entry::new(p, &logs).for_service(mode == Mode::Service)).collect();
+    let entries = config.process.iter().cloned().map(|p| {
+        if mode.separate() { Entry::new_idle(p, &logs) }
+        else { Entry::new(p, &logs).for_service(mode == Mode::Service) }
+    }).collect();
+    if mode.separate() { tracing::info!("Separate desktop session: automatic workload startup suppressed"); }
     let app = Arc::new(App {
         token: config.token.clone(),
         session_token,

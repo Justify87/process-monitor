@@ -127,6 +127,34 @@ fn owned(service: &Service) -> Result<String> {
     Ok(sid)
 }
 
+// Startup discovery uses public SCM metadata only. Protected service
+// configuration and session credentials stay in their original trust boundary.
+pub fn registered_state() -> Result<Option<ServiceState>> {
+    let manager = manager(ServiceManagerAccess::CONNECT)?;
+    let service = match manager.open_service(NAME, ServiceAccess::QUERY_CONFIG | ServiceAccess::QUERY_STATUS) {
+        Ok(service) => service,
+        Err(e) if missing(&e) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    identity(&service)?;
+    Ok(Some(service.query_status()?.current_state))
+}
+
+pub fn dashboard_port() -> Result<u16> {
+    let manager = manager(ServiceManagerAccess::CONNECT)?;
+    let service = manager.open_service(NAME, ServiceAccess::QUERY_CONFIG | ServiceAccess::QUERY_STATUS)?;
+    let _guard = crate::service_security::protected(&crate::service_security::image()?)?;
+    identity(&service)?;
+    let before = service.query_status()?;
+    ensure!(before.current_state == ServiceState::Running, "The Windows service is not running. Start it through Windows Services first.");
+    let pid = before.process_id.filter(|p| *p != 0).context("Service process identity unavailable")?;
+    let port = crate::config::service_listener_port(pid)?;
+    let after = service.query_status()?;
+    ensure!(after.current_state == ServiceState::Running && after.process_id == Some(pid),
+        "The Windows service changed during dashboard discovery. Try again.");
+    Ok(port)
+}
+
 pub fn install(source: Option<&Path>) -> Result<()> {
     install_as(&std::env::current_exe()?, source, crate::service_account::Account::local_service())
 }

@@ -92,7 +92,7 @@ A single consistent header and workspace shell; authenticated navigation stays a
 | Windows Service | observed SCM state/account/start type/path, setup guidance, explicit privileged boundary, current mode restrictions, workload handover and errors; no fake credentials field or custom elevation flow |
 | Diagnostics | readable actual logs, refresh/copy/open-data as supported, path and retention text, error/empty feedback; keyboard-accessible preformatted content |
 | About | product name/identity, actual version, MIT and locked third-party notices, accessible expandable license content |
-| Native shell | shared icon, native menu/confirmation/chooser/error controls; no custom UI for OS-owned prompts |
+| Native shell | shared icon, native menu/confirmation/chooser/error controls; native startup-mode selection when the protected service is installed, with explicit service/desktop/cancel choices; no custom UI for OS-owned prompts |
 | Existing public surfaces | current README logo/screenshots, existing release notes and documentation where relevant; no newly invented website, publishing workflow, installer or store listing |
 
 State mapping is driven by backend phase, not inferred from color or optimistic action:

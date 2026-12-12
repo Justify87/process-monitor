@@ -75,7 +75,7 @@ function connected(){
 }
 function disconnected(error){
   connection('Disconnected','warning');
-  if(error?.status===401){remember('');$('login').hidden=false;}
+  if(error?.status===401){remember('');$('login').hidden=false;$('separate-session').hidden=true;}
   $('processes').replaceChildren(el('p','Status unavailable. Reconnect or wait for the monitor.','empty'));
   for(const id of ['running','total','attention'])$(id).textContent='—';
 }
@@ -177,6 +177,7 @@ async function connect(value,initial=null){
     const s=await request('/api/settings','GET',undefined,undefined,value);
     const rows=await request('/api/processes','GET',undefined,undefined,value);
     remember(value);canQuit(s);render(rows);connected();
+    $('separate-session').hidden=!s.separate_desktop;
     notice('Connected.');
     if(['settings','service','diagnostics','about'].includes(initial))await loadView(initial);
   });
@@ -186,7 +187,7 @@ $('logout').onclick=()=>{
   if(busy||!mayLeave())return;
   generation++;clearTimeout(timer);remember('');clearDraft();showPanel('process');
   $('processes').replaceChildren();$('diagnostic-log').textContent='';$('log-warning').hidden=true;
-  $('login').hidden=false;$('dashboard').hidden=true;$('logout').hidden=true;connection('Not connected','neutral');notice('');
+  $('login').hidden=false;$('dashboard').hidden=true;$('logout').hidden=true;$('separate-session').hidden=true;connection('Not connected','neutral');notice('');
 };
 function unquote(s){return s.length>=2&&s.startsWith('"')&&s.endsWith('"')?s.slice(1,-1):s;}
 function parentDirectory(s){
@@ -327,7 +328,7 @@ function renderGeneral(s,startup,error){
   showPanel('settings');
 }
 function portStatus(s){
-  $('port-status').textContent='Active endpoint: http://127.0.0.1:'+s.active_port+' · '+(s.port===0?'Automatic port':s.port===s.active_port?'Fixed port':'Preferred port '+s.port+' unavailable at startup or not yet applied.');
+  $('port-status').textContent='Active endpoint: http://127.0.0.1:'+s.active_port+' · '+(s.separate_desktop?'Separate session · saved preference '+(s.port||'Automatic'):s.port===0?'Automatic port':s.port===s.active_port?'Fixed port':'Preferred port '+s.port+' unavailable at startup or not yet applied.');
 }
 $('settings-form').oninput=()=>{generalDirty=true;reportDraft();};
 $('settings-form').onsubmit=e=>{

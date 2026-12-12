@@ -62,6 +62,8 @@ Normal desktop use does **not** require a service. Set one up only for unattende
 4. Open http://127.0.0.1:8787 (or the configured port) and unlock the separate service dashboard with its token. Add applications manually; the service cannot display file pickers. Use administrator-protected local program paths, working directories and referenced files. Verify access under the selected account.
 5. Enable each application's **Start when monitor starts** option as needed. Back in the desktop **Windows Service** panel, choose **Automatic startup** to start the service at boot.
 
+Once the service is installed, double-clicking Process Monitor offers a choice: open the service dashboard (or explicitly request starting the stopped service), open the existing desktop monitor or start a separate desktop session, or cancel. The service portal requires its own access token. A new separate desktop session uses an automatically chosen free port without changing your saved preference, and skips automatic application startup. Only start distinct workloads. Windows sign-in startup does not create another desktop supervisor while the service is installed; the optional dashboard startup opens the service portal only if it is running.
+
 Desktop applications and credentials are not copied to the service. Setup starts with Manual startup. The same panel can stop or remove the service; removal retains its executable, configuration and logs. Keep both configurations and tokens private.
 
 ## Help

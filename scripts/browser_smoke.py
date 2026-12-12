@@ -1,5 +1,6 @@
 """Real Chromium UI test against the release EXE's no-argument startup."""
 import os
+import json
 import uuid
 from pathlib import Path
 import socket
@@ -12,7 +13,7 @@ import urllib.request
 import urllib.parse
 from playwright.sync_api import sync_playwright, expect
 from smoke_test import wait, desktop_root, protected_object, command, service_state
-from native_surfaces import choose_picker, service_consent
+from native_surfaces import choose_picker, service_consent, startup_choice, service_portal_activation
 
 exe=Path(sys.argv[1]).resolve()
 def main():
@@ -276,7 +277,8 @@ def main():
             page.once("dialog",lambda dialog:dialog.accept())
             page.get_by_role("button",name="Exit monitor").click()
             assert proc.wait(timeout=15)==0
-            blocker.close()
+            # Keep the occupied-port fixture until the staging desktop has
+            # bound a different port, leaving 8787 free for the actual service.
             # Actual service consent wiring needs a trusted operator-staged
             # copy of the exact tested EXE. The service-specific OS contracts
             # are independently owned by the native integration tests.
@@ -288,10 +290,14 @@ def main():
             assert not product.exists()
             assert subprocess.run(["sc.exe","query","ProcessMonitor"],capture_output=True).returncode==1060
             protected_object(stage)
+            activation=None
             try:
                 protected_object(image,exe.read_bytes())
                 proc=subprocess.Popen([str(image)],env=env)
-                page.goto(wait(ready))
+                staged_url=wait(ready)
+                assert urllib.parse.urlsplit(staged_url).port != 8787
+                blocker.close()
+                page.goto(staged_url)
                 expect(page.locator("#dashboard")).to_be_visible(timeout=15000)
                 page.get_by_role("button",name="Windows Service",exact=True).click()
                 expect(page.locator("#service-state")).to_have_text("Not installed")
@@ -320,8 +326,21 @@ def main():
                 # actual service credential. Never put it in a URL or capture.
                 service_config=tomllib.loads((product/"data"/"config.toml").read_text(encoding="utf-8"))
                 service_url=f"http://127.0.0.1:{service_config['port']}/"
-                command("sc.exe","start","ProcessMonitor")
-                wait(lambda:service_state()==4)
+                assert service_config["port"]==8787, "unexpected fresh service port"
+                # Exercise the actual startup chooser against the installed,
+                # stopped service; no silent service start on cancellation.
+                activation=subprocess.Popen([str(image)],env=env)
+                startup_choice(activation.pid,"Yes","startup-stopped-service-cancel")
+                service_consent([image,product/"process-monitor.exe"],"startup-service-start-cancel","No")
+                assert activation.wait(timeout=15)==0 and service_state()==1
+                activation=subprocess.Popen([str(image)],env=env)
+                startup_choice(activation.pid,"Yes","startup-stopped-service")
+                service_consent([image,product/"process-monitor.exe"],"startup-service-start","Yes")
+                assert activation.wait(timeout=35)==0
+                assert service_state()==4
+                # Running service choice must really open the native default
+                # browser at the SCM-owned port, without a credential fragment.
+                service_portal_activation(image,service_config["port"],env)
                 def service_ready():
                     with urllib.request.urlopen(service_url,timeout=1) as response:
                         return response.status==200
@@ -354,7 +373,55 @@ def main():
                     expect(service_page.locator("#open-data")).to_be_hidden()
                     service_page.get_by_role("button",name="About",exact=True).click()
                     expect(service_page.locator("#about-version")).to_contain_text("Version ")
+                    # Choosing Desktop again reuses its existing owner.
+                    record=lock.read_bytes()
+                    activation=subprocess.Popen([str(image)],env=env)
+                    startup_choice(activation.pid,"No","startup-existing-desktop")
+                    assert activation.wait(timeout=15)==0 and lock.read_bytes()==record
+                    assert proc.poll() is None and service_state()==4
+                    # Exit only the old desktop. Exercise clean activation while
+                    # the service stays live and continues owning its port.
+                    page.once("dialog",lambda dialog:dialog.accept())
+                    page.get_by_role("button",name="Exit monitor").click()
+                    assert proc.wait(timeout=15)==0
+                    page.close()
+                    saved=path.read_bytes()
+                    activation=subprocess.Popen([str(image)],env=env)
+                    startup_choice(activation.pid,"Cancel","startup-cancel")
+                    assert activation.wait(timeout=15)==0
+                    assert path.read_bytes()==saved and service_state()==4
+                    assert not lock.read_text(encoding="utf-8").strip(), "unexpected second monitor"
+                    for login in ("--login","--login-dashboard"):
+                        activation=subprocess.Popen([str(image),login],env=env)
+                        assert activation.wait(timeout=15)==0
+                        assert not lock.read_text(encoding="utf-8").strip()
+                        assert path.read_bytes()==saved and service_state()==4
+                    # Seed a real desktop autostart workload. Explicit parallel
+                    # startup must leave it idle and preserve its configuration.
+                    rows=saved.decode("utf-8")+'\n[[process]]\nid="parallel-check"\nname="Parallel check"\nprogram='+json.dumps(str(system/"PING.EXE"))+'\ncwd='+json.dumps(str(system))+'\nargs=["-n","120","127.0.0.1"]\nautostart=true\nautorestart=true\n'
+                    path.write_text(rows,encoding="utf-8")
+                    separate_config=path.read_bytes()
+                    proc=subprocess.Popen([str(image)],env=env)
+                    startup_choice(proc.pid,"No","startup-separate-desktop")
+                    separate_url=wait(ready)
+                    assert urllib.parse.urlsplit(separate_url).port != service_config["port"]
+                    page=browser.new_page(viewport={"width":1100,"height":800})
+                    page.on("pageerror",lambda e: errors.append(str(e)))
+                    page.goto(separate_url)
+                    expect(page.locator("#dashboard")).to_be_visible(timeout=15000)
+                    expect(page.locator("#separate-session")).to_be_visible()
+                    expect(page.locator("#running")).to_have_text("0")
+                    expect(page.locator("#total")).to_have_text("1")
+                    expect(page.locator(".phase.stopped")).to_have_text("Stopped")
+                    # An ordinary refresh must not launch the configured workload.
+                    page.reload()
+                    expect(page.locator("#separate-session")).to_be_visible(timeout=15000)
+                    expect(page.locator(".phase.stopped")).to_have_text("Stopped")
+                    assert path.read_bytes()==separate_config and service_state()==4
+                    page.get_by_role("button",name="Windows Service",exact=True).click()
+                    expect(page.locator("#service-state")).to_have_text("Running")
                     assert not errors, errors
+                    print("Installed-service startup choices, credential-free portal, separate desktop and silent login verified",flush=True)
                 finally:
                     service_page.close()
                     command("sc.exe","stop","ProcessMonitor")
@@ -366,6 +433,8 @@ def main():
                 assert proc.wait(timeout=15)==0
                 print("Browser-triggered native service consent, credential cancellation, installation and removal verified",flush=True)
             finally:
+                if activation is not None and activation.poll() is None:
+                    activation.kill();activation.wait(timeout=10)
                 if proc.poll() is None: proc.kill();proc.wait(timeout=10)
                 if product.exists():
                     if subprocess.run(["sc.exe","query","ProcessMonitor"],capture_output=True).returncode!=1060:

@@ -205,7 +205,7 @@ fn open(owner: &Owner, url: &str, panel: Option<&str>) {
     }
 }
 
-pub fn run(config: PathBuf, lock: File, open_on_start: bool) -> Result<()> {
+pub fn run(config: PathBuf, lock: File, open_on_start: bool, separate: bool) -> Result<()> {
     let _apartment = Apartment::new()?;
     let owner = Owner::create()?;
     let (tx, mut rx) = watch::channel(false);
@@ -225,7 +225,7 @@ pub fn run(config: PathBuf, lock: File, open_on_start: bool) -> Result<()> {
                 ready_tx.send(url.to_owned()).context("desktop owner exited")?;
                 ensure!(unsafe { PostMessageW(window as HWND, READY, 0, 0) } != 0, "notify desktop readiness");
                 Ok(())
-            }, || { lock.set_len(0)?; Ok(()) }, Some(picker), crate::web::Mode::Desktop))
+            }, || { lock.set_len(0)?; Ok(()) }, Some(picker), crate::web::Mode::Desktop { separate }))
         })();
         unsafe { PostMessageW(window as HWND, DONE, 0, 0); }
         result

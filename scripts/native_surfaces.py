@@ -392,6 +392,132 @@ def service_consent(images, label, choice, credential_cancel=False):
         until(lambda:not visible(hwnd),"native credential cancellation did not dismiss")
 
 
+# Titles/selector diagnostics are useful, but never store raw URL, token or
+# whole browser UI tree. The fragment may be visible during first navigation.
+def redact(value):
+    return re.sub(r"(?i)[0-9a-f]{64}", "[redacted]", str(value))[:200]
+
+def chrome_elements(items):
+    for item in items:
+        if item.get("type") == "Document":
+            continue
+        yield item
+        yield from chrome_elements(item.get("children", []))
+
+def native_query(hwnd, *args):
+    try:
+        result = subprocess.run([shutil.which("winapp"), "ui", *args,
+                                 "-w", str(hwnd), "--json"], capture_output=True,
+                                encoding="utf-8", errors="replace", timeout=10)
+        try:
+            payload = json.loads(result.stdout)
+        except ValueError:
+            return None, {"exit": result.returncode, "json": False}
+        return (payload if result.returncode == 0 else None,
+                {"exit": result.returncode,
+                 "error": redact(payload.get("errorCode", payload.get("code", "")))})
+    except subprocess.TimeoutExpired:
+        return None, {"timeout": True}
+
+
+def browser_observer(expected_browser, port, before, observed, product_pid=None, summary=None):
+    def observe(view=''):
+        for window in windows():
+            if window["pid"] == product_pid:
+                if window["class"] == "#32770":
+                    summary["product_modal"] = True
+                continue
+            if image_name(window["pid"]) != expected_browser:
+                continue
+            hwnd = window["hwnd"]
+            if window["session"] != session_id(os.getpid()):
+                continue
+            record = {"hwnd": hwnd, "pid": window["pid"], "class": window["class"],
+                      "title": redact(window["title"]), "new_window": before.get(hwnd) != window["pid"]}
+            observed[str(hwnd)] = record
+            # Accept reused browser windows too: the new unique loopback
+            # origin and actual product title, not a new HWND, prove navigation.
+            payload, status = native_query(hwnd, "inspect", "--depth", "12")
+            record["inspect"] = status
+            if not payload:
+                continue
+            elements = list(chrome_elements([e for w in payload.get("windows", [])
+                                             for e in w.get("elements", [])]))
+            # Record only native chrome labels for diagnosis, never UIA Values.
+            record["chrome"] = [{"type": e.get("type"), "name": redact(e.get("name", "")),
+                                 "id": redact(e.get("automationId", ""))}
+                                for e in elements if e.get("type") in ("Edit", "Button", "Window")
+                                and not e.get("isOffscreen")][:40]
+            edits = [e for e in elements if e.get("type") == "Edit" and
+                     not e.get("isOffscreen") and
+                     (e.get("automationId", "").lower() == "addresseditbox" or
+                      "address" in e.get("name", "").lower())]
+            record["address_candidates"] = len(edits)
+            for edit in edits:
+                if not edit.get("selector"):
+                    continue
+                value, status = native_query(hwnd, "get-value", edit["selector"])
+                record["address_query"] = status
+                if not value:
+                    continue
+                raw = value.get("text", "").strip()
+                try:
+                    address = urllib.parse.urlsplit(raw if "://" in raw else "http://" + raw)
+                    matched = (address.scheme == "http" and address.hostname == "127.0.0.1"
+                               and address.port == port and address.path in ("", "/")
+                               and address.query == ("view="+view if view else ""))
+                except ValueError:
+                    matched = False
+                    address = None
+                record["target_origin"] = matched
+                record["fragment_absent"] = bool(address is not None and not address.fragment)
+                if matched and not address.fragment and "Process Monitor" in window["title"]:
+                    return window
+        return None
+    return observe
+
+
+def startup_choice(pid, choice, label):
+    def locate():
+        found = [w for w in windows(pid) if w["title"] == "Process Monitor — choose startup mode"]
+        require(len(found) <= 1, "ambiguous startup choice")
+        return found[0] if found else None
+    hwnd = until(locate, "native startup choice missing")["hwnd"]
+    capture(label, hwnd)
+    cli(label+"-decision", "ui", "click", choice, "-w", str(hwnd), "--type", "Button", "--json")
+    until(lambda: not visible(hwnd), "native startup choice did not dismiss")
+
+
+def service_portal_activation(image, port, env):
+    """Observe actual default-browser navigation without exposing credentials."""
+    before = {w["hwnd"]: w["pid"] for w in windows()}
+    handler = browser_executable("http")
+    require(handler and handler.is_file(), "missing HTTP browser executable")
+    launch_env = dict(env)
+    launch_env.pop("PM_NO_BROWSER", None)
+    activation = subprocess.Popen([str(image)], env=launch_env)
+    opened = None
+    observed = {}
+    summary = {"browser": handler.name.lower(), "endpoint_port": port}
+    try:
+        startup_choice(activation.pid, "Yes", "startup-service-portal")
+        require(activation.wait(timeout=15) == 0, "service activation failed")
+        observe = browser_observer(handler.name.lower(), port, before, observed, activation.pid, summary)
+        opened = until(observe, "default browser did not open the actual service dashboard", 45)
+        summary.update(navigation_verified=True, fragment_absent=True)
+        print("Actual default-browser navigation to service dashboard verified", flush=True)
+    finally:
+        if activation.poll() is None:
+            activation.kill()
+            activation.wait(timeout=10)
+        summary["observed_browser_windows"] = list(observed.values())
+        (EVIDENCE/"service-portal-activation.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        # Close only a newly opened, still identifiable browser window.
+        if opened and before.get(opened["hwnd"]) != opened["pid"] and visible(opened["hwnd"]):
+            if window_identity(opened["hwnd"]) == {k: opened[k] for k in ("hwnd", "pid", "session")}:
+                post(opened["hwnd"], 0x0010, 0, 0)
+
+
 def shell_case(exe):
     # Existing product already supplies shell launch. Do not substitute a fixture.
     root = desktop_root()
@@ -418,33 +544,6 @@ def shell_case(exe):
     observed = {}
     summary = {"browser": expected_browser, "endpoint_ready": False,
                "navigation_verified": False}
-    # Titles/selector diagnostics are useful, but never store raw URL, token or
-    # whole browser UI tree. The fragment may be visible during first navigation.
-    def redact(value):
-        return re.sub(r"(?i)[0-9a-f]{64}", "[redacted]", str(value))[:200]
-
-    def chrome_elements(items):
-        for item in items:
-            if item.get("type") == "Document":
-                continue
-            yield item
-            yield from chrome_elements(item.get("children", []))
-
-    def native_query(hwnd, *args):
-        try:
-            result = subprocess.run([shutil.which("winapp"), "ui", *args,
-                                     "-w", str(hwnd), "--json"], capture_output=True,
-                                    encoding="utf-8", errors="replace", timeout=10)
-            try:
-                payload = json.loads(result.stdout)
-            except ValueError:
-                return None, {"exit": result.returncode, "json": False}
-            return (payload if result.returncode == 0 else None,
-                    {"exit": result.returncode,
-                     "error": redact(payload.get("errorCode", payload.get("code", "")))})
-        except subprocess.TimeoutExpired:
-            return None, {"timeout": True}
-
     try:
         pid = pid_of(request.hProcess)
         require(pid and session_id(pid) == session_id(os.getpid()), "unexpected launched EXE session")
@@ -467,59 +566,7 @@ def shell_case(exe):
                 return None
         port = until(ready, "actual product endpoint not ready", 30)
         summary.update(endpoint_ready=True, endpoint_port=port)
-        def observe(view=''):
-            for window in windows():
-                if window["pid"] == pid:
-                    if window["class"] == "#32770":
-                        summary["product_modal"] = True
-                    continue
-                if image_name(window["pid"]) != expected_browser:
-                    continue
-                hwnd = window["hwnd"]
-                if window["session"] != session_id(os.getpid()):
-                    continue
-                record = {"hwnd": hwnd, "pid": window["pid"], "class": window["class"],
-                          "title": redact(window["title"]), "new_window": before.get(hwnd) != window["pid"]}
-                observed[str(hwnd)] = record
-                # Accept reused browser windows too: the new unique loopback
-                # origin and actual product title, not a new HWND, prove navigation.
-                payload, status = native_query(hwnd, "inspect", "--depth", "12")
-                record["inspect"] = status
-                if not payload:
-                    continue
-                elements = list(chrome_elements([e for w in payload.get("windows", [])
-                                                 for e in w.get("elements", [])]))
-                # Record only native chrome labels for diagnosis, never UIA Values.
-                record["chrome"] = [{"type": e.get("type"), "name": redact(e.get("name", "")),
-                                     "id": redact(e.get("automationId", ""))}
-                                    for e in elements if e.get("type") in ("Edit", "Button", "Window")
-                                    and not e.get("isOffscreen")][:40]
-                edits = [e for e in elements if e.get("type") == "Edit" and
-                         not e.get("isOffscreen") and
-                         (e.get("automationId", "").lower() == "addresseditbox" or
-                          "address" in e.get("name", "").lower())]
-                record["address_candidates"] = len(edits)
-                for edit in edits:
-                    if not edit.get("selector"):
-                        continue
-                    value, status = native_query(hwnd, "get-value", edit["selector"])
-                    record["address_query"] = status
-                    if not value:
-                        continue
-                    raw = value.get("text", "").strip()
-                    try:
-                        address = urllib.parse.urlsplit(raw if "://" in raw else "http://" + raw)
-                        matched = (address.scheme == "http" and address.hostname == "127.0.0.1"
-                                   and address.port == port and address.path in ("", "/")
-                                   and address.query == ("view="+view if view else ""))
-                    except ValueError:
-                        matched = False
-                        address = None
-                    record["target_origin"] = matched
-                    record["fragment_absent"] = bool(address is not None and not address.fragment)
-                    if matched and not address.fragment and "Process Monitor" in window["title"]:
-                        return window
-            return None
+        observe = browser_observer(expected_browser, port, before, observed, pid, summary)
         owned_browser = until(observe, "default browser did not show actual product endpoint", 45)
         summary.update(navigation_verified=True, browser_pid=owned_browser["pid"],
                        browser_hwnd=owned_browser["hwnd"], fragment_absent=True)
