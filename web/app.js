@@ -295,7 +295,7 @@ function readEditor(){
   if(/\.(bat|cmd)$/i.test(value.program)&&value.args.length)throw new Error('Batch files require an empty argument list.');
   return value;
 }
-const payload=(s,process=s.process,port=s.port,debug=s.debug)=>({instance:s.instance,revision:s.revision,port,debug,process});
+const payload=(s,process=s.process,port=s.port,debug=s.debug,terminal_retention_mib=s.terminal_retention_mib)=>({instance:s.instance,revision:s.revision,port,debug,terminal_retention_mib,process});
 async function openEditor(id=null){
   if(busy||!mayLeave())return;
   await exclusive('Loading application…',async()=>{
@@ -346,7 +346,7 @@ function renderStartup(s){
 }
 function renderGeneral(s,startup,error){
   clearDraft();base=s;canQuit(s);
-  $('port').value=s.port;$('port').min=s.can_quit?'0':'1';$('debug').checked=s.debug;
+  $('port').value=s.port;$('port').min=s.can_quit?'0':'1';$('debug').checked=s.debug;$('terminal-retention').value=s.terminal_retention_mib;
   $('config-location').textContent=s.config_path;
   portStatus(s);
   $('startup-settings').hidden=!s.desktop;
@@ -363,8 +363,8 @@ $('settings-form').oninput=()=>{generalDirty=true;reportDraft();};
 $('settings-form').onsubmit=e=>{
   e.preventDefault();
   exclusive('Saving preferences…',async()=>{
-    const s=await request('/api/settings','PUT',payload(base,base.process,Number($('port').value),$('debug').checked));
-    base=s;generalDirty=false;portStatus(s);notice('Settings saved. Port and diagnostic level apply after restart.','success');
+    const s=await request('/api/settings','PUT',payload(base,base.process,Number($('port').value),$('debug').checked,Number($('terminal-retention').value)));
+    base=s;generalDirty=false;portStatus(s);notice('Settings saved. Port, diagnostic level and terminal retention apply after restart.','success');
   });
 };
 $('startup-enabled').onchange=()=>{

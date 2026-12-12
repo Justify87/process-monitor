@@ -52,7 +52,8 @@
     <label for="port">Preferred dashboard port</label><input id="port" type="number" min="0" max="65535" required>
     <p id="port-status" class="muted" role="status"></p>
     <label class="check"><input id="debug" type="checkbox">Verbose diagnostics</label>
-    <p class="muted note">Port and diagnostic level changes apply on the next monitor start.</p>
+    <label for="terminal-retention">Terminal history budget (MiB)</label><input id="terminal-retention" type="number" min="16" max="1024" step="1" required>
+    <p class="muted note">The oldest inactive, unpinned sessions are reclaimed when space is needed. Each session retains at most 16 MiB. Port, diagnostic level and retention changes apply on the next monitor start.</p>
     <div class="form-actions"><span id="general-draft" class="muted" role="status"></span><button type="button" id="reload-settings">Discard / reload</button><button type="submit" class="primary">Save settings</button></div>
   </form>
   <section class="surface"><h3>Data location</h3><p id="config-location" class="path"></p></section>

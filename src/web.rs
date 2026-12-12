@@ -41,6 +41,7 @@ struct Settings {
     log_path: PathBuf,
     active_port: u16,
     debug: bool,
+    terminal_retention_mib: u64,
     process: Vec<ProcessConfig>,
     can_quit: bool,
     desktop: bool,
@@ -54,6 +55,8 @@ struct SettingsUpdate {
     port: u16,
     #[serde(default)]
     debug: bool,
+    #[serde(default)]
+    terminal_retention_mib: Option<u64>,
     process: Vec<ProcessConfig>,
 }
 type Shared = Arc<App>;
@@ -132,7 +135,7 @@ async fn action(State(app): State<Shared>, RoutePath((id, action)): RoutePath<(S
 
 fn settings_view(app: &App, state: &SettingsState) -> Settings {
     Settings { instance: state.instance.clone(), revision: state.revision, port: state.config.port, config_path: app.config_path.clone(),
-        log_path: app.config_path.with_file_name("monitor.log"), active_port: app.active_port, debug: state.config.debug, process: state.config.process.clone(),
+        log_path: app.config_path.with_file_name("monitor.log"), active_port: app.active_port, debug: state.config.debug, terminal_retention_mib: state.config.terminal_retention_mib, process: state.config.process.clone(),
         can_quit: app.mode.can_quit(), desktop: app.mode.desktop(), separate_desktop: app.mode.separate() }
 }
 
@@ -143,7 +146,7 @@ async fn get_settings(State(app): State<Shared>) -> Response {
 }
 
 fn apply_settings(state: &mut SettingsState, update: SettingsUpdate, path: &Path, history: &Arc<crate::history::History>, service: bool) -> Result<()> {
-    let candidate = Config { port: update.port, token: state.config.token.clone(), debug: update.debug, process: update.process };
+    let candidate = Config { port: update.port, token: state.config.token.clone(), debug: update.debug, terminal_retention_mib: update.terminal_retention_mib.unwrap_or(state.config.terminal_retention_mib), process: update.process };
     candidate.validate()?;
     for p in &candidate.process {
         if service { crate::service_security::workload(p)?; }
@@ -349,7 +352,8 @@ async fn console_stream(State(app): State<Shared>, RoutePath(id): RoutePath<Stri
     let Some(latest) = current_output(&app, &id) else { return StatusCode::NOT_FOUND.into_response(); };
     let Ok(viewer) = app.viewers.clone().try_acquire_owned() else { return StatusCode::TOO_MANY_REQUESTS.into_response(); };
     let history = app.history.clone();
-    let initial = if latest.borrow().session_id.is_none() {
+    let has_current = latest.borrow().session_id.is_some();
+    let initial = if !has_current {
         let history = history.clone();
         tokio::task::spawn_blocking(move || history.sessions().into_iter().find(|s| s.app_id == id)).await.ok().flatten()
     } else { None };
@@ -556,7 +560,7 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         Err(e) => return Err(e).context("read configuration"),
     };
     let logs = config_path.parent().context("configuration directory")?.join("logs");
-    let history = crate::history::History::open(logs.join("terminal-history"), 256);
+    let history = crate::history::History::open(logs.join("terminal-history"), config.terminal_retention_mib);
     if !interactive {
         config.validate_service_port()?;
         for entry in &config.process { crate::service_security::workload(entry)?; }

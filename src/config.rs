@@ -9,6 +9,8 @@ pub struct Config {
     pub token: String,
     #[serde(default)]
     pub debug: bool,
+    #[serde(default = "default_terminal_retention")]
+    pub terminal_retention_mib: u64,
     #[serde(default)]
     pub process: Vec<ProcessConfig>,
 }
@@ -50,9 +52,11 @@ pub fn acquire(path: &Path) -> Result<std::fs::File> {
     Ok(file)
 }
 
+fn default_terminal_retention() -> u64 { 256 }
+
 impl Config {
     pub fn initial() -> Result<Self> {
-        Ok(Self { port: 0, token: random_token()?, debug: false, process: vec![] })
+        Ok(Self { port: 0, token: random_token()?, debug: false, terminal_retention_mib: default_terminal_retention(), process: vec![] })
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -92,6 +96,7 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
+        ensure!((16..=1024).contains(&self.terminal_retention_mib), "terminal history retention must be 16–1024 MiB");
         ensure!(self.token.len() == 64 && self.token.bytes().all(|b| b.is_ascii_hexdigit()) && self.token != "0".repeat(64), "token must be a randomly generated 64-character hexadecimal string");
         let mut ids = HashSet::new();
         for p in &self.process {

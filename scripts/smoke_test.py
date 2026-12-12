@@ -408,6 +408,8 @@ def protected_service_smoke(exe):
         api("/api/processes/child/stop","POST")
         wait(lambda:api("/api/processes")[0]["active_processes"]==0)
         ended(initial_child)
+        # Tree exit does not imply the native console has finished draining.
+        wait(lambda:api("/api/processes")[0]["editable"])
         settings=api("/api/settings")
         update={k:settings[k] for k in ("instance","revision","port","debug","process")}
         update["process"][0]["program"]=str(exe)
