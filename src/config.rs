@@ -124,7 +124,7 @@ fn process_creation(handle: windows_sys::Win32::Foundation::HANDLE) -> Result<u6
     Ok((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
 }
 
-fn listener_owned(port: u16, pid: u32) -> Result<bool> {
+fn loopback_listeners() -> Result<Vec<(u16, u32, bool)>> {
     use windows_sys::Win32::NetworkManagement::IpHelper::{GetExtendedTcpTable,
         TCP_TABLE_OWNER_PID_LISTENER, MIB_TCPROW_OWNER_PID};
     use windows_sys::Win32::Networking::WinSock::AF_INET;
@@ -144,14 +144,33 @@ fn listener_owned(port: u16, pid: u32) -> Result<bool> {
         ensure!(count <= (buffer.len() * 4 - 4) / std::mem::size_of::<MIB_TCPROW_OWNER_PID>(),
             "invalid TCP listener table");
         let rows = unsafe { std::slice::from_raw_parts(buffer.as_ptr().add(1).cast::<MIB_TCPROW_OWNER_PID>(), count) };
-        let matching = rows.iter().filter(|row| {
-            u16::from_be(row.dwLocalPort as u16) == port
-                && (row.dwLocalAddr.to_ne_bytes() == [127, 0, 0, 1] || row.dwLocalAddr == 0)
-        }).collect::<Vec<_>>();
-        return Ok(matching.len() == 1 && matching[0].dwOwningPid == pid
-            && matching[0].dwLocalAddr.to_ne_bytes() == [127, 0, 0, 1]);
+        return Ok(rows.iter().filter_map(|row| {
+            let loopback = row.dwLocalAddr.to_ne_bytes() == [127, 0, 0, 1];
+            (loopback || row.dwLocalAddr == 0).then_some((u16::from_be(row.dwLocalPort as u16), row.dwOwningPid, loopback))
+        }).collect());
     }
     anyhow::bail!("TCP listener table changed during verification")
+}
+
+fn listener_owned(port: u16, pid: u32) -> Result<bool> {
+    let rows = loopback_listeners()?;
+    let mut matching = rows.iter().filter(|row| row.0 == port);
+    Ok(matching.next() == Some(&(port, pid, true)) && matching.next().is_none())
+}
+
+// Resolve only a unique actual loopback listener owned by the SCM process.
+// Never read the protected service token or probe arbitrary local web servers.
+fn unique_service_port(rows: &[(u16, u32, bool)], pid: u32) -> Result<u16> {
+    ensure!(pid != 0, "Invalid service process identity");
+    let mut ports = rows.iter().filter(|row| row.1 == pid && row.2 && row.0 != 0);
+    let port = ports.next().context("The service has no verified dashboard listener")?.0;
+    ensure!(ports.next().is_none() && rows.iter().filter(|row| row.0 == port).count() == 1,
+        "Ambiguous service dashboard listener");
+    Ok(port)
+}
+
+pub fn service_listener_port(pid: u32) -> Result<u16> {
+    unique_service_port(&loopback_listeners()?, pid)
 }
 
 fn read_owned_endpoint(path: &Path) -> Result<String> {
@@ -215,6 +234,15 @@ pub fn record_url(mut lock: &std::fs::File, url: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn service_port_requires_unique_owned_loopback_listener() {
+        assert_eq!(unique_service_port(&[(9123,42,true),(8787,17,true)],42).unwrap(),9123);
+        assert!(unique_service_port(&[(8787,17,true)],42).is_err());
+        assert!(unique_service_port(&[(9123,42,false)],42).is_err());
+        assert!(unique_service_port(&[(9123,42,true),(9124,42,true)],42).is_err());
+        assert!(unique_service_port(&[(9123,42,true),(9123,17,false)],42).is_err());
+        assert!(unique_service_port(&[(9123,0,true)],0).is_err());
+    }
     fn config() -> Config {
         toml::from_str(&format!(r#"
 port = 8787

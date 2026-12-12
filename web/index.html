@@ -1,18 +1,19 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Process Monitor</title><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script></head>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>Process Monitor</title><link rel="icon" type="image/svg+xml" href="/process-monitor.svg"><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script></head>
 <body><main>
 <header class="app-header">
-  <div class="brand"><div class="brand-mark" aria-hidden="true">PM</div><div><h1>Process Monitor</h1><p class="muted">Local Windows supervisor</p></div></div>
-  <div class="session"><span id="connection" role="status">Not connected</span><button id="logout" hidden>Lock</button></div>
+  <div class="brand"><img class="brand-mark" src="/process-monitor.svg" alt="" width="44" height="44"><div><h1>Process Monitor</h1><p class="muted">Local Windows supervisor</p></div></div>
+  <div class="session"><span id="connection" class="phase" data-state="neutral" role="status">Not connected</span><label class="theme-label" for="theme">Theme</label><select id="theme"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select><button id="logout" hidden>Lock</button></div>
 </header>
 <p id="message" role="status" hidden></p>
 <p id="operation" role="status" hidden></p>
 <p id="log-warning" class="surface error" role="status" hidden></p>
+<p id="separate-session" class="surface" role="status" hidden>Separate desktop session: automatic application startup was skipped. This session uses a free port without changing your preference. Only start workloads that are not managed by the Windows service.</p>
 <section id="login" class="surface">
   <h2>Unlock dashboard</h2><p class="muted">Open the EXE again or enter your local access token. A disconnected draft is retained until you explicitly discard it.</p>
   <form id="login-form"><label for="token">Access token</label><div class="input-row"><input id="token" type="password" required autocomplete="off" spellcheck="false"><button class="primary" type="submit">Connect</button></div></form>
 </section>
-<section id="dashboard" hidden>
+<div id="dashboard" class="workspace" hidden>
 <nav aria-label="Main navigation">
   <button id="show-processes" aria-current="page">Applications</button>
   <button id="show-settings">Settings</button>
@@ -21,8 +22,9 @@
   <button id="show-about">About</button>
   <button id="quit" class="exit" hidden>Exit monitor</button>
 </nav>
+<div class="content">
 <section id="process-panel" aria-labelledby="process-heading">
-  <div class="section-title"><div><h2 id="process-heading">Applications</h2><p class="muted">Manage the processes owned by this monitor.</p></div><button id="add-process" class="primary">+ Add application</button></div>
+  <div class="section-title"><div><h2 id="process-heading">Applications</h2><p class="muted">Manage the processes owned by this monitor.</p></div><button id="add-process" class="primary">Add application</button></div>
   <div class="summary"><div><span>Running</span><strong id="running">—</strong></div><div><span>Configured</span><strong id="total">—</strong></div><div><span>Needs attention</span><strong id="attention">—</strong></div></div>
   <div id="processes"></div>
   <p class="muted note">Stop and restart forcibly terminate the complete owned process tree. Running indicates process existence, not application health.</p>
@@ -86,6 +88,6 @@
 </section>
 <section id="about-panel" hidden aria-labelledby="about-heading">
   <h2 id="about-heading">About Process Monitor</h2>
-  <section class="surface"><h3 id="about-version">Version</h3><p>Standalone local Windows process supervisor. MIT licensed.</p><details><summary>Process Monitor license</summary><pre id="about-license"></pre></details><details><summary>Third-party notices</summary><pre id="about-dependencies"></pre></details></section>
+  <section class="surface"><div class="about-brand"><img src="/process-monitor.svg" width="64" height="64" alt=""><div><h3>Process Monitor</h3><p id="about-version" class="muted">Version</p></div></div><p>Standalone local Windows process supervisor. MIT licensed.</p><details><summary>Process Monitor license</summary><pre id="about-license"></pre></details><details><summary>Third-party notices</summary><pre id="about-dependencies"></pre></details></section>
 </section>
-</section></main></body></html>
+</div></div></main></body></html>
