@@ -161,6 +161,35 @@ class ReleaseTests(unittest.TestCase):
         self.prepare("0.11.0")
         self.assertEqual(self.select(), "0.11.0")
 
+    def test_followup_publication_uses_versioned_source_inputs(self):
+        self.prepare("0.2.0")
+        self.prior_release("v0.2.0")
+        baseline = {name: (self.root / name).read_text() for name in ("Cargo.toml", "Cargo.lock")}
+        chosen = self.select()
+        self.assertEqual(chosen, "0.2.1")
+        self.prepare(chosen)
+        for name, content in baseline.items():
+            (self.root / name).write_text(content)
+        self.publish()
+        self.assertEqual(self.api.releases[1]["tag_name"], "v0.2.1")
+        self.assertEqual(pm.read_version(self.root), "0.2.0")
+        self.assertIn(self.name, self.api.assets)
+        self.assertNotIn("First release overview", self.api.releases[1]["body"])
+        self.assertIn("Generated notes", self.api.releases[1]["body"])
+
+    def test_selection_rejects_missing_published_tag(self):
+        self.api.prior.append({"tag_name": "v0.1.0", "draft": False})
+        with self.assertRaisesRegex(pm.ReleaseError, "missing its version tag"):
+            self.select()
+
+    def test_first_release_notes_explain_download_and_preview(self):
+        self.publish()
+        body = self.api.releases[1]["body"]
+        self.assertIn("First release overview", body)
+        self.assertIn("No installer is needed", body)
+        self.assertIn("Preview:", body)
+        self.assertIn("Generated notes", body)
+
     def test_same_commit_is_noop(self):
         self.prior_release("v0.1.0", SHA)
         self.assertIsNone(self.select())

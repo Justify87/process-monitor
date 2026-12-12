@@ -377,6 +377,7 @@ def verify_published(api, rid, tag, manifest):
     if not confirmed.get("immutable"):
         print("::warning::GitHub did not report this release as immutable; enable repository protection before future releases.")
     print("Published and verified:", confirmed["html_url"])
+    return confirmed["html_url"]
 
 
 def publish(api, expected, root, dist, *, dry_run=False):
@@ -391,8 +392,7 @@ def publish(api, expected, root, dist, *, dry_run=False):
         check_release(release, tag, manifest)
         if not release["draft"]:
             # Lost response after publication: verify only; never edit a public release.
-            verify_published(api, release["id"], tag, manifest)
-            return
+            return verify_published(api, release["id"], tag, manifest)
     if dry_run:
         if release is not None:
             for name, asset in remote_assets(api, release["id"], manifest).items():
@@ -437,12 +437,12 @@ def publish(api, expected, root, dist, *, dry_run=False):
         "draft": False, "prerelease": manifest["prerelease"],
         "make_latest": "false" if manifest["prerelease"] else "true"})
     check_release(result, tag, manifest, draft=False)
-    verify_published(api, rid, tag, manifest)
+    return verify_published(api, rid, tag, manifest)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["select", "apply-version", "preflight", "dry-run", "publish"])
+    parser.add_argument("mode", choices=["select", "apply-version", "dry-run", "publish"])
     parser.add_argument("--dist", type=Path, default=Path("dist"))
     args = parser.parse_args()
     root = Path(__file__).resolve().parent.parent
@@ -465,10 +465,13 @@ def main():
                           "No new source commits. No duplicate release created.\n")
         return
     expected = identity(os.environ["RELEASE_VERSION"], sha, run_id, preview == "true")
-    if args.mode == "preflight":
-        preflight(api, expected, root)
-    else:
-        publish(api, expected, root, args.dist, dry_run=args.mode == "dry-run")
+    url = publish(api, expected, root, args.dist, dry_run=args.mode == "dry-run")
+    with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+        if url:
+            summary.write(f"## [Process Monitor v{expected['version']}]({url})\n\n"
+                          f"Published and verified ({'preview' if expected['prerelease'] else 'stable'}).\n")
+        else:
+            summary.write(f"## v{expected['version']} dry run passed\n\nNo tag or release created.\n")
 
 
 if __name__ == "__main__":
