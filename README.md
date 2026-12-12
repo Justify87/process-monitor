@@ -1,4 +1,3 @@
-<p align="center"><img src="assets/process-monitor.svg" width="100" height="100" alt="Process Monitor logo"></p>
 <h1 align="center">Process Monitor</h1>
 
 <p align="center"><strong>Keep your Windows applications running.</strong><br>

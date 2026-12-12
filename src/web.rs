@@ -81,7 +81,7 @@ async fn guard(State(app): State<Shared>, req: Request, next: Next) -> Response 
     };
     let h = response.headers_mut();
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"));
+    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"));
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
@@ -97,7 +97,6 @@ async fn about() -> Json<About> {
 async fn index() -> Html<&'static str> { Html(include_str!("../web/index.html")) }
 async fn js() -> impl IntoResponse { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../web/app.js")) }
 async fn css() -> impl IntoResponse { ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], include_str!("../web/style.css")) }
-async fn logo() -> impl IntoResponse { ([(header::CONTENT_TYPE, "image/svg+xml")], include_str!("../assets/process-monitor.svg")) }
 
 async fn list(State(app): State<Shared>) -> Response {
     match app.state.lock() {
@@ -359,7 +358,6 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         .route("/", get(index))
         .route("/app.js", get(js))
         .route("/style.css", get(css))
-        .route("/process-monitor.svg", get(logo))
         .route("/api/about", get(about))
         .route("/api/processes", get(list))
         .route("/api/settings", get(get_settings).put(save_settings))
