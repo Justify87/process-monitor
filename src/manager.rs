@@ -213,7 +213,7 @@ mod tests {
             id: "state-test".into(), name: "State test".into(),
             program: PathBuf::from(r"C:\nonexistent-pm-test\missing.exe"),
             cwd: PathBuf::from(r"C:\nonexistent-pm-test"),
-            args: vec![], autostart, autorestart: true,
+            args: vec![], autostart, autorestart: true, env:Default::default(),
         };
         Entry::new(config, std::path::Path::new(r"C:\nonexistent-pm-test"))
     }
@@ -254,7 +254,7 @@ mod tests {
             id: "queued".into(), name: "Queued restart".into(),
             program: system.join("PING.EXE"), cwd: system,
             args: vec!["-n".into(), "60".into(), "127.0.0.1".into()],
-            autostart: false, autorestart: true,
+            autostart: false, autorestart: true, env:Default::default(),
         }, &dir);
         e.action("start").unwrap();
         assert!(e.has_job());

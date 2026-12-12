@@ -117,6 +117,8 @@ impl Job {
         let mut cmd = wide(OsStr::new(&cmd));
         let exe = wide(exe.as_os_str());
         let cwd = wide(p.cwd.as_os_str());
+        let env = crate::environment::block(&p.env)?;
+        let (env_ptr, env_flag) = env.as_ref().map_or((null(), 0), |block| (block.as_ptr().cast::<c_void>(), CREATE_UNICODE_ENVIRONMENT));
         let handle = owned(unsafe { CreateJobObjectW(null(), null()) }).context("create job")?;
         let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -136,7 +138,7 @@ impl Job {
         // Native ConPTY supplies console handles without a visible host or
         // inherited redirected stdio. EXEs are still launched directly.
         let result = unsafe {
-            check(CreateProcessW(exe.as_ptr(), cmd.as_mut_ptr(), null(), null(), 0, EXTENDED_STARTUPINFO_PRESENT, null(), cwd.as_ptr(), &startup.StartupInfo, &mut info))
+            check(CreateProcessW(exe.as_ptr(), cmd.as_mut_ptr(), null(), null(), 0, EXTENDED_STARTUPINFO_PRESENT | env_flag, env_ptr, cwd.as_ptr(), &startup.StartupInfo, &mut info))
         };
         terminal.release_endpoints();
         result.context("launch configured process with ConPTY")?;
@@ -184,7 +186,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let script = dir.join("child.cmd");
         std::fs::write(&script, "@echo off\r\nstart \"\" /b ping.exe -n 60 127.0.0.1\r\nexit /b 0\r\n").unwrap();
-        let p = ProcessConfig { id:"test".into(), name:"Test".into(), program:script, cwd:dir.clone(), args:vec![], autostart:false, autorestart:false };
+        let p = ProcessConfig { id:"test".into(), name:"Test".into(), program:script, cwd:dir.clone(), args:vec![], autostart:false, autorestart:false, env:Default::default() };
         let job = Job::launch(&p, &dir.join("output.log"), crate::terminal::output()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         while job.root_pid().unwrap().is_some() && Instant::now() < deadline { thread::sleep(Duration::from_millis(50)); }

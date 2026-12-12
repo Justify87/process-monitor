@@ -1,6 +1,6 @@
 use anyhow::{Result, ensure, Context};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, path::{Path, PathBuf}};
+use std::{collections::{BTreeMap, HashSet}, path::{Path, PathBuf}};
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -26,6 +26,8 @@ pub struct ProcessConfig {
     pub autostart: bool,
     #[serde(default)]
     pub autorestart: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
 }
 
 pub fn random_token() -> Result<String> {
@@ -99,6 +101,7 @@ impl Config {
             ensure!(!p.name.trim().is_empty(), "empty process name");
             ensure!(p.program.is_absolute() && p.cwd.is_absolute(), "{}: absolute program and cwd required", p.id);
             ensure!(!p.program.to_string_lossy().contains('\0') && !p.cwd.to_string_lossy().contains('\0') && p.args.iter().all(|a| !a.contains('\0')), "{}: NUL in command", p.id);
+            crate::environment::validate(&p.env).with_context(|| format!("{}: invalid environment overrides", p.id))?;
             let extension = p.program.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
             ensure!(matches!(extension.as_str(), "exe" | "bat" | "cmd"), "{}: use EXE, BAT or CMD", p.id);
             if extension != "exe" {
