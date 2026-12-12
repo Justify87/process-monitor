@@ -27,6 +27,8 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/icon-tools"
           "$RUNNER_TEMP/icon-tools/bin/pip" install -r scripts/icon-requirements.txt
           "$RUNNER_TEMP/icon-tools/bin/python" scripts/generate_icon.py --check
+      - name: Verify embedded terminal assets against pinned upstream release
+        run: python3 scripts/verify_terminal_vendor.py
       - name: Release and resource regression tests (no GitHub writes)
         run: python3 -m unittest discover -s scripts/tests -v
       - name: Validate automatic version assignment against actual locked Cargo project
@@ -110,6 +112,7 @@ jobs:
             desktop-narrow-dark.png
             desktop-about.png
             desktop-diagnostics.png
+            desktop-console.png
             desktop-service-untrusted.png
             desktop-service-trusted.png
             desktop-service-installed.png

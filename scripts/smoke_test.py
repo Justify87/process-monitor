@@ -97,7 +97,7 @@ def smoke(exe):
         token = secrets.token_hex(32)
         system = Path(os.environ["SystemRoot"]) / "System32"
         script = root / "listener.py"
-        script.write_text("import socket,time,sys\ns=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1);s.bind(('127.0.0.1',int(sys.argv[1])));s.listen();time.sleep(180)\n")
+        script.write_text("import socket,time,sys,ctypes\nassert sys.stdout.isatty(), 'not a native console'\nassert not ctypes.windll.user32.IsWindowVisible(ctypes.windll.kernel32.GetConsoleWindow()), 'visible console'\nprint('CONPTY Unicode: \\u00fc \\u96ea \\U0001f680', flush=True)\ns=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1);s.bind(('127.0.0.1',int(sys.argv[1])));s.listen();time.sleep(180)\n")
         def app(id, program, cwd, args, retry):
             return dict(id=id, name=id, program=str(program), cwd=str(cwd), args=args, autostart=True, autorestart=retry)
         entries = [app("ping", system/"PING.EXE", system, ["-n","120","127.0.0.1"], True),
@@ -142,7 +142,16 @@ def smoke(exe):
             check("token" not in settings,"token leaked")
             denied("/api/processes/unknown/log","GET",404)
             denied("/api/processes/ping/log","GET",401,auth=False)
+            denied("/api/processes/ping/console","GET",401,auth=False)
+            denied("/api/processes/unknown/console","GET",404)
+            denied("/api/processes/ping/console/download","GET",401,auth=False)
             check(isinstance(api("/api/processes/ping/log"),str),"process log not readable")
+            end=time.monotonic()+10
+            while time.monotonic()<end:
+                transcript=api("/api/processes/listener/log")
+                if "CONPTY Unicode:" in transcript and "\U0001f680" in transcript: break
+                time.sleep(.1)
+            check("CONPTY Unicode:" in transcript and "\U0001f680" in transcript,"native Unicode console output missing")
             bad={k:settings[k] for k in ("instance","revision","port","debug","process")}
             bad["process"]=json.loads(json.dumps(bad["process"]))
             bad["process"][0]["name"]="changed while running"
