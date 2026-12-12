@@ -11,7 +11,7 @@ Manage your local tools from one simple browser dashboard.</p>
 
 ![Real Process Monitor dashboard showing a running test application, live status and process controls](docs/images/dashboard.png)
 
-*Dashboard captured during automated Windows testing.*
+*Sentinel dashboard captured during automated Windows testing with a synthetic test application. Light, Dark and System appearance options are available.*
 
 ## What it does
 
@@ -35,7 +35,7 @@ Keep ComfyUI, local servers and other background applications in one place.
 
 ![Application editor with file and folder selection, arguments and startup options](docs/images/add-application.png)
 
-*Example from the Windows test suite; use your own application paths and arguments.*
+*Sentinel application editor captured during automated Windows testing; use your own application paths and arguments.*
 
 </details>
 

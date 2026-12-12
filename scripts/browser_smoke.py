@@ -334,7 +334,7 @@ def main():
                     service_page.locator("#token").fill(service_config["token"])
                     service_page.get_by_role("button",name="Connect",exact=True).click()
                     expect(service_page.locator("#dashboard")).to_be_visible(timeout=15000)
-                    expect(service_page.locator("#token")).to_have_value("")
+                    assert service_page.locator("#token").input_value()=="", "service login field was not cleared"
                     expect(service_page.locator("#quit")).to_be_hidden()
                     expect(service_page.locator("#total")).to_have_text("0")
                     service_page.locator("#theme").select_option("dark")
