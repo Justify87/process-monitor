@@ -1,6 +1,5 @@
 """Real Chromium UI test against the release EXE's no-argument startup."""
 import os
-import json
 import uuid
 from pathlib import Path
 import socket
@@ -379,6 +378,25 @@ def main():
                     startup_choice(activation.pid,"No","startup-existing-desktop")
                     assert activation.wait(timeout=15)==0 and lock.read_bytes()==record
                     assert proc.poll() is None and service_state()==4
+                    # Use the product's actual editor and TOML serializer.
+                    # Appending [[process]] to a serialized empty process=[]
+                    # would redefine the existing TOML key and trigger recovery.
+                    page.get_by_role("button",name="Applications",exact=True).click()
+                    page.get_by_role("button",name="Add application").click()
+                    page.locator('[data-key="name"]').fill("Parallel check")
+                    page.locator('[data-key="program"]').fill(str(system/"PING.EXE"))
+                    page.locator('[data-key="cwd"]').fill(str(system))
+                    for argument in ["-n","120","127.0.0.1"]:
+                        page.get_by_role("button",name="Add argument").click()
+                        page.locator("[data-arg]").last.fill(argument)
+                    page.locator('[data-key="autostart"]').check()
+                    page.locator('[data-key="autorestart"]').check()
+                    page.get_by_role("button",name="Save application").click()
+                    expect(page.get_by_role("heading",name="Parallel check")).to_be_visible()
+                    expect(page.locator(".phase.stopped")).to_have_text("Stopped")
+                    seeded=tomllib.loads(path.read_text(encoding="utf-8"))
+                    assert seeded["port"]==8787 and len(seeded["process"])==1
+                    assert seeded["process"][0]["autostart"] and seeded["process"][0]["autorestart"]
                     # Exit only the old desktop. Exercise clean activation while
                     # the service stays live and continues owning its port.
                     page.once("dialog",lambda dialog:dialog.accept())
@@ -396,14 +414,13 @@ def main():
                         assert activation.wait(timeout=15)==0
                         assert not lock.read_text(encoding="utf-8").strip()
                         assert path.read_bytes()==saved and service_state()==4
-                    # Seed a real desktop autostart workload. Explicit parallel
-                    # startup must leave it idle and preserve its configuration.
-                    rows=saved.decode("utf-8")+'\n[[process]]\nid="parallel-check"\nname="Parallel check"\nprogram='+json.dumps(str(system/"PING.EXE"))+'\ncwd='+json.dumps(str(system))+'\nargs=["-n","120","127.0.0.1"]\nautostart=true\nautorestart=true\n'
-                    path.write_text(rows,encoding="utf-8")
-                    separate_config=path.read_bytes()
+                    # Explicit parallel startup must leave the saved workload
+                    # idle and preserve the exact product-generated configuration.
+                    separate_config=saved
                     proc=subprocess.Popen([str(image)],env=env)
                     startup_choice(proc.pid,"No","startup-separate-desktop")
                     separate_url=wait(ready)
+                    assert int(lock.read_text(encoding="utf-8").splitlines()[1])==proc.pid
                     assert urllib.parse.urlsplit(separate_url).port != service_config["port"]
                     page=browser.new_page(viewport={"width":1100,"height":800})
                     page.on("pageerror",lambda e: errors.append(str(e)))
