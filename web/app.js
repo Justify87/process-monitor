@@ -462,6 +462,7 @@ function closeConsole(){
   if(old){old.controller.abort();old.term?.dispose();}
   $('console-terminal').replaceChildren();
   $('console-status').textContent='Not connected';
+  delete $('console-status').dataset.replayComplete;
   $('console-search-status').textContent='';
   $('console-search').value='';
   $('console-process-state').textContent='';
@@ -506,7 +507,12 @@ async function openConsole(){
     if(!active())return;
     if(!res.ok||!res.body)throw new Error('Console unavailable (HTTP '+res.status+')');
     const reader=res.body.getReader();
-    let pending=new Uint8Array(0),offset=0n,partial=false,ended=false;
+    let pending=new Uint8Array(0),offset=0n,partial=false,ended=false,statusText='';
+    const statusNode=$('console-status');
+    function renderTerminalStatus(){
+      const restoring=!ended&&(statusText.startsWith('Ended')||statusText.startsWith('Historical snapshot'));
+      statusNode.textContent=statusText+(partial?' · partial display':'')+(restoring?' · restoring output':'');
+    }
     const decoder=new TextDecoder('utf-8',{fatal:true});
     const write=bytes=>new Promise(resolve=>{
       const finish=()=>{signal.removeEventListener('abort',finish);resolve();};
@@ -529,6 +535,7 @@ async function openConsole(){
             const id=decoder.decode(payload);if(!/^[a-f0-9]{64}$/.test(id))throw new Error('Invalid terminal session');
             if(session.sessionId)term=newParser();
             session.sessionId=id;session.lastSearch=null;$('console-search-status').textContent='';offset=0n;partial=false;ended=false;
+            delete statusNode.dataset.replayComplete;
           }else if(kind===2){
             if(!session.sessionId||ended||size<=8||data.getBigUint64(0)!==offset)throw new Error('Terminal byte discontinuity');
             session.writing=true;
@@ -540,9 +547,9 @@ async function openConsole(){
             $('console-status').textContent='Partial output · missing bytes';
           }else if(kind===4){
             if(!session.sessionId||ended||size!==0)throw new Error('Invalid terminal end');
-            ended=true;
+            ended=true;statusNode.dataset.replayComplete='true';renderTerminalStatus();
           }else if(kind===5){
-            $('console-status').textContent=decoder.decode(payload)+(partial?' · partial display':'');
+            statusText=decoder.decode(payload);renderTerminalStatus();
           }else throw new Error('Unknown terminal frame');
           if(active()&&session.follow)term.scrollToBottom();
         }

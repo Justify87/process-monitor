@@ -105,7 +105,8 @@ def measure_replay(page,browser,profiles,partial_id):
             select.select_option(sid)
             peak=dict(before)
             while True:
-                ready=rows.count() and ("🚀"+marker) in (rows.text_content(timeout=1000) or "")
+                ready=(page.locator("#console-status").get_attribute("data-replay-complete")=="true"
+                       and rows.count() and ("🚀"+marker) in (rows.text_content(timeout=1000) or ""))
                 current=sample()
                 for key in ("heap_bytes","working_set_bytes"):
                     peak[key]=max(peak[key],current[key])
@@ -133,6 +134,7 @@ def measure_replay(page,browser,profiles,partial_id):
         # untrusted OSC sequences. No external URL or clipboard operation may occur.
         page.evaluate("""() => {
           window.pmTerminalEffects=[];
+          window.pmOriginalOpen=window.open;
           if(navigator.clipboard){
             Object.defineProperty(navigator.clipboard,'writeText',{configurable:true,value:(...args)=>{window.pmTerminalEffects.push('clipboard');return Promise.resolve();}});
             Object.defineProperty(navigator.clipboard,'write',{configurable:true,value:(...args)=>{window.pmTerminalEffects.push('clipboard');return Promise.resolve();}});
@@ -151,7 +153,7 @@ def measure_replay(page,browser,profiles,partial_id):
         page.remove_listener("request",external_request)
         page.evaluate("""() => {
           if(navigator.clipboard){delete navigator.clipboard.writeText;delete navigator.clipboard.write;}
-          delete window.open;delete window.pmTerminalEffects;
+          window.open=window.pmOriginalOpen;delete window.pmOriginalOpen;delete window.pmTerminalEffects;
         }""")
         page.emulate_media(color_scheme="dark",forced_colors="active",reduced_motion="reduce")
         page.set_viewport_size({"width":320,"height":844})

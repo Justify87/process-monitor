@@ -5,7 +5,7 @@ use std::{
     collections::VecDeque,
     fs::File, io::{self, Read, Write},
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
-    path::PathBuf, ptr::null,
+    ptr::null,
     sync::{Arc, Condvar, Mutex, atomic::{AtomicUsize, Ordering}},
     thread::{self, JoinHandle}, time::Duration,
 };
@@ -116,7 +116,6 @@ impl Capture {
 #[derive(Clone, Default)]
 pub struct OutputState {
     pub generation: u64,
-    pub path: Option<PathBuf>,
     pub session_id: Option<String>,
     pub capture: Option<Arc<Capture>>,
     pub committed: u64,
@@ -197,7 +196,6 @@ pub struct Terminal {
 impl Terminal {
     pub fn new(history: &Arc<History>, app_id: &str, app_name: &str, updates: Output) -> Result<Self> {
         let session = Session::new(crate::config::random_token()?, app_id, app_name);
-        let path = history.path(&session.id);
         let (input_read, input_write) = pipe().context("create terminal input pipe")?;
         let (output_read, output_write) = pipe().context("create terminal output pipe")?;
         let mut handle = 0;
@@ -212,7 +210,6 @@ impl Terminal {
         updates.send_modify(|s| {
             s.session_id = Some(session.id.clone());
             s.generation = s.generation.wrapping_add(1);
-            s.path = Some(path.clone());
             s.capture = Some(capture.clone());
             s.committed = 0;
             s.error = None;
