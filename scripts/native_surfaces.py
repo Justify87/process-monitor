@@ -79,53 +79,44 @@ def search_icon(hwnd, name, label):
 
 def current_tray(label, still_running):
     name = "Process Monitor"
+    close_requested = False
+    open_requested = False
 
-    def ready_taskbar():
+    def locate():
+        nonlocal close_requested, open_requested
         require(still_running(), "actual desktop owner exited")
-        hwnd = find_window("Shell_TrayWnd", None)
-        if not hwnd or not visible(hwnd):
+        taskbar = find_window("Shell_TrayWnd", None)
+        if not taskbar or not visible(taskbar):
             return None
-        if search_icon(hwnd, name, label + "-direct"):
-            return hwnd, None
-        toggle = search_icon(hwnd, "Show Hidden Icons", label + "-overflow-button")
-        return (hwnd, toggle) if toggle else None
-
-    taskbar, toggle = until(ready_taskbar, "replacement taskbar controls unavailable")
-    if toggle is None:
-        return taskbar
-    shell_pid = window_identity(taskbar)["pid"]
-
-    def overflow():
-        require(still_running(), "actual desktop owner exited")
+        if search_icon(taskbar, name, label + "-direct"):
+            return taskbar
+        toggle = search_icon(taskbar, "Show Hidden Icons", label + "-overflow-button")
+        shell_pid = window_identity(taskbar)["pid"]
         for item in windows(shell_pid):
             if "overflow" in item["class"].lower():
                 if search_icon(item["hwnd"], name, label + "-overflow-search"):
                     return item["hwnd"]
+        if not toggle:
+            return None
+
+        # Explorer's overflow label and UIA contents can disagree after a
+        # browser/menu interaction. If already reported open but empty, close
+        # it once, observe the closed state, then open it once. Never toggle
+        # blindly or repeatedly while a shell transition is pending.
+        if toggle["name"].endswith("Hide"):
+            if not close_requested and not open_requested:
+                cli(label + "-overflow-close", "ui", "click", toggle["selector"],
+                    "-w", str(taskbar), "--json")
+                close_requested = True
+        elif not open_requested:
+            cli(label + "-overflow-open", "ui", "click", toggle["selector"],
+                "-w", str(taskbar), "--json")
+            open_requested = True
         return None
 
-    # Browser/menu transitions can dismiss the overflow or move an icon
-    # between surfaces. Observe both surfaces and the current toggle state,
-    # rather than assuming a previous UIA observation remains valid.
-    clicked_closed = False
-    def locate():
-        nonlocal clicked_closed
-        require(still_running(), "actual desktop owner exited")
-        require(find_window("Shell_TrayWnd", None) == taskbar, "taskbar replaced during tray lookup")
-        if search_icon(taskbar, name, label + "-taskbar-search"):
-            return taskbar
-        found = overflow()
-        if found:
-            return found
-        current = search_icon(taskbar, "Show Hidden Icons", label + "-overflow-state")
-        if current:
-            if current["name"].endswith("Hide"):
-                clicked_closed = False
-            elif not clicked_closed:
-                cli(label + "-overflow-open", "ui", "click", current["selector"],
-                    "-w", str(taskbar), "--json")
-                clicked_closed = True
-        return None
-    return until(locate, "actual product tray icon not found on either observed surface")
+    # Re-observe both actual surfaces and the current toggle on every sample.
+    # A missing real icon still fails within the original timeout.
+    return until(locate, "actual product tray icon not found after observing taskbar and overflow")
 
 
 def restart_explorer():
