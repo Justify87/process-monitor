@@ -174,6 +174,32 @@ def smoke(exe):
             return dict(id=id, name=id, program=str(program), cwd=str(cwd), args=args, autostart=True, autorestart=retry)
         entries = [app("ping", system/"PING.EXE", system, ["-n","120","127.0.0.1"], True),
                    app("listener", sys.executable, root, [str(script), str(listener_port)], False)]
+        pause_script=root/"pause.cmd"
+        pause_script.write_text("@echo off\necho CMD_PAUSE_READY\npause >nul\necho CMD_PAUSE_RETURNED\nping -n 120 127.0.0.1 >nul\n",encoding="ascii")
+        input_script=root/"input.py"
+        input_script.write_text("""import ctypes,sys,time
+from ctypes import wintypes
+mode=sys.argv[1]
+print('INPUT_READY',flush=True)
+if mode=='python':
+    try:
+        value=input()
+        print('UNEXPECTED_INPUT' if value else 'INPUT_EMPTY_RETURN',flush=True)
+    except EOFError:
+        print('INPUT_EOF',flush=True)
+else:
+    k=ctypes.WinDLL('kernel32',use_last_error=True)
+    k.GetStdHandle.restype=wintypes.HANDLE
+    k.ReadConsoleW.argtypes=[wintypes.HANDLE,wintypes.LPVOID,wintypes.DWORD,ctypes.POINTER(wintypes.DWORD),wintypes.LPVOID]
+    k.ReadConsoleW.restype=wintypes.BOOL
+    buf=ctypes.create_unicode_buffer(32);count=wintypes.DWORD()
+    ok=k.ReadConsoleW(k.GetStdHandle(-10),buf,len(buf),ctypes.byref(count),None)
+    print('UNEXPECTED_INPUT' if count.value else 'CONSOLE_EMPTY_RETURN',flush=True)
+time.sleep(180)
+""",encoding="utf-8")
+        entries.extend([{**app("pause",pause_script,root,[],False),"autostart":False},
+                        {**app("python-input",sys.executable,root,[str(input_script),"python"],False),"autostart":False},
+                        {**app("console-input",sys.executable,root,[str(input_script),"console"],False),"autostart":False}])
         rows = [f"port={p}", f'token="{token}"']
         for entry in entries:
             rows.append("[[process]]")
@@ -283,7 +309,12 @@ def smoke(exe):
                 with wait(available_view,timeout=2) as replacement:
                     terminal_data(replacement,"CONPTY Unicode: \u00fc \u96ea \U0001f680".encode("utf-8"))
             # A grant holds a real file and permit and expires without redemption.
-            expiring=api(f"/api/console/sessions/{session_id}/grant","POST")["url"]
+            def available_grant():
+                try: return api(f"/api/console/sessions/{session_id}/grant","POST")["url"]
+                except urllib.error.HTTPError as e:
+                    check(e.code==429,"unexpected grant admission status")
+                    return None
+            expiring=wait(available_grant,timeout=2)
             deadline=time.monotonic()+31
             print("Native ConPTY, redirected parent stdio isolation, all three native console handles, invisible console, UTF-8 download, running history, eight-viewer admission, one-use grants and original legacy bytes verified")
             bad={k:settings[k] for k in ("instance","revision","port","debug","process")}
@@ -311,6 +342,24 @@ def smoke(exe):
             grant=api(f"/api/console/sessions/{session_id}/grant","POST")["url"]
             with urllib.request.urlopen(base+grant,timeout=4) as response:
                 check(response.read()==replay,"finite historical replay differs from exact download")
+            # Test actual unattended stdin behavior without manufacturing input.
+            # Both EOF/empty return and an unsupported blocked prompt are valid;
+            # arbitrary input and inability to stop are not.
+            for app_id,marker in (("pause",b"CMD_PAUSE_READY"),("python-input",b"INPUT_READY"),("console-input",b"INPUT_READY")):
+                act("start",app_id); row=running(app_id)
+                with urllib.request.urlopen(urllib.request.Request(base+f"/api/processes/{app_id}/console",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
+                    terminal_data(response,marker)
+                time.sleep(.3)
+                check(find(app_id)["phase"]=="running",f"{app_id} unexpectedly exited")
+                start=time.monotonic();act("stop",app_id)
+                wait(lambda:find(app_id)["phase"]=="stopped",timeout=10)
+                check(time.monotonic()-start<=10 and not alive(row["root_pid"]),f"{app_id} could not be stopped")
+                record=next(r for r in api("/api/console/sessions") if r["app_id"]==app_id)
+                with urllib.request.urlopen(urllib.request.Request(base+f"/api/console/sessions/{record['id']}/stream",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
+                    output=finite_terminal(response,record["id"])
+                check(marker in output and b"UNEXPECTED_INPUT" not in output,"unattended input contract failed")
+                outcome=next((x.decode() for x in (b"CMD_PAUSE_RETURNED",b"INPUT_EOF",b"INPUT_EMPTY_RETURN",b"CONSOLE_EMPTY_RETURN") if x in output),"blocked until explicit stop")
+                print(f"Native unattended {app_id}: {outcome}; explicit stop completed")
             # Keep the expiry measurement concurrent with other smoke work.
             update={k:settings[k] for k in ("instance","revision","port","process")}
             update["process"]=json.loads(json.dumps(update["process"]))
