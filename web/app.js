@@ -486,14 +486,20 @@ async function openConsole(){
   try{
     await terminalAssets();
     if(!active())return;
-    const term=new globalThis.Terminal({cols:120,rows:30,scrollback:10000,disableStdin:true,
-      cursorBlink:false,fontFamily:'Consolas, ui-monospace, monospace',fontSize:terminalFontSize,
-      theme:{background:'#10131c',foreground:'#e4e6f0',cursor:'#a8aec4'},
-      linkHandler:{activate:()=>{},allowNonHttpProtocols:false}});
-    session.term=term;term.open($('console-terminal'));updateTerminalZoom();
-    term.parser.registerOscHandler(52,()=>true);
-    term.parser.registerOscHandler(8,()=>true);
-    term.onScroll(()=>{if(!session.writing&&session.follow&&term.buffer.active.viewportY<term.buffer.active.baseY){session.follow=false;$('console-follow').setAttribute('aria-pressed','false');}});
+    function newParser(){
+      session.term?.dispose();
+      $('console-terminal').replaceChildren();
+      const term=new globalThis.Terminal({cols:120,rows:30,scrollback:10000,disableStdin:true,
+        cursorBlink:false,fontFamily:'Consolas, ui-monospace, monospace',fontSize:terminalFontSize,
+        theme:{background:'#10131c',foreground:'#e4e6f0',cursor:'#a8aec4'},
+        linkHandler:{activate:()=>{},allowNonHttpProtocols:false}});
+      session.term=term;term.open($('console-terminal'));updateTerminalZoom();
+      term.parser.registerOscHandler(52,()=>true);
+      term.parser.registerOscHandler(8,()=>true);
+      term.onScroll(()=>{if(!session.writing&&session.follow&&term.buffer.active.viewportY<term.buffer.active.baseY){session.follow=false;$('console-follow').setAttribute('aria-pressed','false');}});
+      return term;
+    }
+    let term=newParser();
     const endpoint=session.history?'/api/console/sessions/'+encodeURIComponent(session.history)+'/stream':'/api/processes/'+encodeURIComponent(session.id)+'/console';
     const res=await fetch(endpoint,{
       headers:{Authorization:'Bearer '+token},cache:'no-store',credentials:'omit',signal});
@@ -515,24 +521,25 @@ async function openConsole(){
         let pos=0;
         while(active()&&pending.length-pos>=5){
           const view=new DataView(pending.buffer,pending.byteOffset+pos),kind=view.getUint8(0),size=view.getUint32(1);
-          if(size>32768)throw new Error('Invalid terminal frame length');
+          if(size>32763)throw new Error('Invalid terminal frame length');
           if(pending.length-pos<5+size)break;
           const payload=pending.subarray(pos+5,pos+5+size);pos+=5+size;
           const data=new DataView(payload.buffer,payload.byteOffset,payload.byteLength);
           if(kind===1){
             const id=decoder.decode(payload);if(!/^[a-f0-9]{64}$/.test(id))throw new Error('Invalid terminal session');
-            term.reset();session.sessionId=id;session.lastSearch=null;$('console-search-status').textContent='';offset=0n;partial=false;ended=false;
+            if(session.sessionId)term=newParser();
+            session.sessionId=id;session.lastSearch=null;$('console-search-status').textContent='';offset=0n;partial=false;ended=false;
           }else if(kind===2){
-            if(!session.sessionId||size<8||data.getBigUint64(0)!==offset)throw new Error('Terminal byte discontinuity');
+            if(!session.sessionId||ended||size<=8||data.getBigUint64(0)!==offset)throw new Error('Terminal byte discontinuity');
             session.writing=true;
             try{await write(payload.subarray(8));offset+=BigInt(size-8);}
             finally{session.writing=false;}
           }else if(kind===3){
-            if(size!==8||data.getBigUint64(0)<=offset)throw new Error('Invalid terminal gap');
-            offset=data.getBigUint64(0);term.reset();session.lastSearch=null;$('console-search-status').textContent='';partial=true;
+            if(!session.sessionId||ended||size!==8||data.getBigUint64(0)<=offset)throw new Error('Invalid terminal gap');
+            offset=data.getBigUint64(0);term=newParser();session.lastSearch=null;$('console-search-status').textContent='';partial=true;
             $('console-status').textContent='Partial output · missing bytes';
           }else if(kind===4){
-            if(size!==0)throw new Error('Invalid terminal end');
+            if(!session.sessionId||ended||size!==0)throw new Error('Invalid terminal end');
             ended=true;
           }else if(kind===5){
             $('console-status').textContent=decoder.decode(payload)+(partial?' · partial display':'');
@@ -542,7 +549,11 @@ async function openConsole(){
         pending=pending.slice(pos);
       }
       if(active()&&pending.length)throw new Error('Incomplete terminal frame');
-    }finally{reader.releaseLock();}
+    }finally{
+      // Release the server's viewer permit even on a malformed frame.
+      try{await reader.cancel();}catch{}
+      reader.releaseLock();
+    }
     if(active()&&!ended)$('console-status').textContent='Disconnected · reconnect to resume';
   }catch(e){if(active())$('console-status').textContent='Console unavailable: '+(e.message||String(e));}
 }
