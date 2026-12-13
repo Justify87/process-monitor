@@ -85,6 +85,15 @@ impl Capture {
         }
         if w.ended { ReadWindow::End } else { ReadWindow::Pending }
     }
+    #[cfg(test)]
+    pub(crate) fn fixture(capacity: usize) -> Arc<Self> {
+        Arc::new(Self { window: Mutex::new(Window::default()), changed: Condvar::new(),
+            capacity, permit: Mutex::new(None) })
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture_push(&self, bytes: &[u8]) { self.push(bytes); }
+    #[cfg(test)]
+    pub(crate) fn fixture_finish(&self) { self.finish(); }
     pub fn read(&self, offset: u64) -> ReadWindow {
         Self::at(&self.window.lock().unwrap(), offset)
     }

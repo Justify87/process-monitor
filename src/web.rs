@@ -780,3 +780,97 @@ mod tests {
         assert!(!same_token(b"abc", b"abcd"));
     }
 }
+
+#[cfg(test)]
+mod terminal_feed_tests {
+    use super::*;
+    use std::{io::Write, time::Duration};
+
+    fn assert_frame(frame: Vec<u8>, kind: u8, payload: &[u8]) {
+        assert_eq!(frame[0], kind);
+        assert_eq!(u32::from_be_bytes(frame[1..5].try_into().unwrap()) as usize, payload.len());
+        assert_eq!(&frame[5..], payload);
+        assert!(frame.len() <= 32768);
+    }
+    async fn next(feed: &mut ConsoleFeed) -> Vec<u8> {
+        tokio::time::timeout(Duration::from_secs(2), feed.next()).await.unwrap().unwrap().unwrap()
+    }
+    fn bytes_at(offset: u64, bytes: &[u8]) -> Vec<u8> {
+        let mut result = offset.to_be_bytes().to_vec();
+        result.extend_from_slice(bytes);
+        result
+    }
+
+    #[tokio::test]
+    async fn retained_prefix_live_handoff_gap_generation_and_shutdown_are_ordered() {
+        use crate::{history::{History, Session, Recording}, terminal::{Capture, output}};
+        let root = std::env::temp_dir().join(format!("pm-feed-{}", crate::config::random_token().unwrap()));
+        let history = History::open_limits(root.clone(), 32, 2);
+        let id = "a".repeat(64);
+        let meta = Session::new(id.clone(), "fixture", "Replay fixture");
+        let (mut file, _) = history.begin(meta).unwrap();
+        // UTF-8 scalar deliberately split across durable prefix and live data.
+        let prefix = [b'A', 0xf0, 0x9f];
+        file.write_all(&prefix).unwrap(); file.sync_all().unwrap();
+        history.checkpoint(&id, 3).unwrap();
+        let capture = Capture::fixture(6);
+        capture.fixture_push(&prefix);
+        capture.fixture_push(&[0x9a, 0x80, 0x1b]);
+        capture.fixture_push(b"[31");
+        let output = output();
+        output.send_modify(|s| {
+            s.session_id = Some(id.clone());
+            s.capture = Some(capture.clone());
+            s.committed = 3;
+        });
+        let (shutdown, _) = tokio::sync::watch::channel(false);
+        let permits = Arc::new(tokio::sync::Semaphore::new(8));
+        let make = || ConsoleFeed { history: history.clone(), latest: Some(output.subscribe()),
+            initial: None, shutdown: shutdown.subscribe(), _viewer: permits.clone().try_acquire_owned().unwrap(),
+            session: None, offset: 0, opened: None, status: String::new(), ended: false };
+        let mut fast = make();
+        let mut slow = make();
+        for feed in [&mut fast, &mut slow] {
+            assert_frame(next(feed).await, 1, id.as_bytes());
+            assert_frame(next(feed).await, 5, b"Live \xc2\xb7 read-only");
+        }
+        assert_frame(next(&mut fast).await, 2, &bytes_at(0, &prefix));
+        assert_frame(next(&mut fast).await, 2, &bytes_at(3, &[0x9a, 0x80, 0x1b]));
+        assert_frame(next(&mut fast).await, 2, &bytes_at(6, b"[31"));
+        // The slow viewer sees the retained prefix, then an explicit gap,
+        // never the missing bytes silently spliced onto the prefix.
+        assert_frame(next(&mut slow).await, 2, &bytes_at(0, &prefix));
+        capture.fixture_push(b"mXY");
+        output.send_modify(|_| {});
+        assert_frame(next(&mut slow).await, 3, &6u64.to_be_bytes());
+        assert_frame(next(&mut slow).await, 2, &bytes_at(6, b"[31"));
+        assert_frame(next(&mut slow).await, 2, &bytes_at(9, b"mXY"));
+        assert_frame(next(&mut fast).await, 2, &bytes_at(9, b"mXY"));
+        drop(file);
+        history.finish(&id, 3, Some(3), Recording::Incomplete).unwrap();
+        history.deactivate(&id);
+        capture.fixture_finish();
+        output.send_modify(|s| { s.ended = true; s.finalized = true;
+            s.recording_error = Some("fixture gap".into()); });
+        for feed in [&mut fast, &mut slow] {
+            assert_frame(next(feed).await, 5, b"Ended \xc2\xb7 partial recording");
+            assert_frame(next(feed).await, 4, &[]);
+        }
+        let new_id = "b".repeat(64);
+        let new_capture = Capture::fixture(6);
+        new_capture.fixture_push(b"new");
+        output.send_modify(|s| {
+            *s = crate::terminal::OutputState::default();
+            s.session_id = Some(new_id.clone()); s.capture = Some(new_capture);
+        });
+        assert_frame(next(&mut fast).await, 1, new_id.as_bytes());
+        assert_frame(next(&mut fast).await, 5, b"Live \xc2\xb7 read-only");
+        assert_frame(next(&mut fast).await, 2, &bytes_at(0, b"new"));
+        shutdown.send_replace(true);
+        assert!(tokio::time::timeout(Duration::from_secs(2), fast.next()).await.unwrap().unwrap().is_none());
+        drop(fast); drop(slow);
+        assert_eq!(permits.available_permits(), 8);
+        drop(history);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
