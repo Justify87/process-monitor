@@ -1,5 +1,8 @@
 """Real Chromium UI test against the release EXE's no-argument startup."""
 import os
+import json
+import ctypes
+from ctypes import wintypes
 import uuid
 from pathlib import Path
 import socket
@@ -15,6 +18,131 @@ from smoke_test import wait, desktop_root, protected_object, command, service_st
 from native_surfaces import choose_picker, service_consent, startup_choice, service_portal_activation
 
 exe=Path(sys.argv[1]).resolve()
+
+def seed_replay_profiles(root):
+    # Deterministic raw VT fixtures, only in the disposable CI data root
+    # while the monitor is stopped. Native burst coverage stays in the
+    # preceding real BAT workload; this isolates retained replay performance.
+    profiles=[]
+    for mib,budget in ((1,3),(16,15)):
+        size=mib*1024*1024
+        sid=uuid.uuid4().hex+uuid.uuid4().hex
+        name=f"Replay {mib} MiB"
+        marker=f"REPLAY_{mib}_DONE"
+        # Deliberately split a UTF-8 scalar across the 32755-byte data payload
+        # boundary. The final visible marker also exercises split VT parsing.
+        prefix=b" "*(32755-1)+"🚀".encode("utf-8")+b"\r\n"
+        line=b"\x1b[32m"+b"replay workload "*6+b"\x1b[0m\r\n"
+        suffix=b"\r\n\x1b[31m"+marker.encode()+b"\x1b[0m\r\n"
+        remaining=size-len(prefix)-len(suffix)
+        data=prefix+line*(remaining//len(line))+b" "*(remaining%len(line))+suffix
+        assert len(data)==size
+        folder=root/"logs"/"terminal-history"/("session-"+sid)
+        folder.mkdir(parents=True)
+        (folder/"output.vt").write_bytes(data)
+        (folder/"meta.toml").write_text(
+            f'version = 1\nid = "{sid}"\napp_id = "replay-{mib}"\napp_name = "{name}"\n'
+            f'started_ms = {int(time.time()*1000)}\ncommitted = {size}\nrecording = "complete"\n',
+            encoding="utf-8")
+        profiles.append((sid,size,budget,marker))
+    # A recovered, incomplete snapshot must visibly disclose missing output.
+    sid=uuid.uuid4().hex+uuid.uuid4().hex
+    folder=root/"logs"/"terminal-history"/("session-"+sid)
+    folder.mkdir()
+    raw=b"\x1b]52;c;dGVzdA==\x07\x1b]8;;https://example.invalid\x07PARTIAL_FIXTURE\x1b]8;;\x07\r\n"
+    (folder/"output.vt").write_bytes(raw)
+    (folder/"meta.toml").write_text(
+        f'version = 1\nid = "{sid}"\napp_id = "partial-fixture"\napp_name = "Partial fixture"\n'
+        f'started_ms = {int(time.time()*1000)}\ncommitted = {len(raw)}\nrecording = "incomplete"\n',
+        encoding="utf-8")
+    return profiles,sid
+
+def measure_replay(page,browser,profiles,partial_id):
+    # Sample actual Chromium JS heap and native renderer working sets.
+    # Record sampled peaks, not a claim about an unsampled absolute peak.
+    cdp=page.context.new_cdp_session(page)
+    browser_cdp=browser.new_browser_cdp_session()
+    cdp.send("Performance.enable")
+    class Counters(ctypes.Structure):
+        _fields_=[("cb",wintypes.DWORD),("PageFaultCount",wintypes.DWORD)]+[
+            (field,ctypes.c_size_t) for field in ("PeakWorkingSetSize","WorkingSetSize",
+            "QuotaPeakPagedPoolUsage","QuotaPagedPoolUsage","QuotaPeakNonPagedPoolUsage",
+            "QuotaNonPagedPoolUsage","PagefileUsage","PeakPagefileUsage","PrivateUsage")]
+    kernel=ctypes.WinDLL("kernel32",use_last_error=True)
+    kernel.OpenProcess.argtypes=[wintypes.DWORD,wintypes.BOOL,wintypes.DWORD]
+    kernel.OpenProcess.restype=wintypes.HANDLE
+    kernel.CloseHandle.argtypes=[wintypes.HANDLE]
+    kernel.K32GetProcessMemoryInfo.argtypes=[wintypes.HANDLE,ctypes.POINTER(Counters),wintypes.DWORD]
+    def sample():
+        metrics={m["name"]:m["value"] for m in cdp.send("Performance.getMetrics")["metrics"]}
+        working=0;count=0
+        for info in browser_cdp.send("SystemInfo.getProcessInfo")["processInfo"]:
+            if info["type"]!="renderer":continue
+            handle=kernel.OpenProcess(0x1000|0x0010,False,info["id"])
+            if not handle:continue
+            try:
+                counters=Counters();counters.cb=ctypes.sizeof(counters)
+                if kernel.K32GetProcessMemoryInfo(handle,ctypes.byref(counters),counters.cb):
+                    working+=counters.WorkingSetSize;count+=1
+            finally:kernel.CloseHandle(handle)
+        assert count>0,"native renderer memory measurement unavailable"
+        return dict(heap_bytes=int(metrics["JSHeapUsedSize"]),working_set_bytes=working,renderer_count=count)
+    page.get_by_role("button",name="Diagnostics",exact=True).click()
+    select=page.locator("#terminal-history")
+    rows=page.locator("#console-terminal .xterm-rows")
+    results=[];closed=[]
+    try:
+        # Warm the embedded parser and measure repeated close/reopen with GC.
+        for cycle,(sid,size,budget,marker) in enumerate(profiles+profiles+profiles):
+            cdp.send("HeapProfiler.collectGarbage")
+            before=sample()
+            start=time.monotonic()
+            select.select_option(sid)
+            peak=dict(before)
+            while True:
+                ready=rows.count() and marker in (rows.text_content(timeout=1000) or "")
+                current=sample()
+                for key in ("heap_bytes","working_set_bytes"):
+                    peak[key]=max(peak[key],current[key])
+                elapsed=time.monotonic()-start
+                if ready:break
+                assert elapsed<budget,f"replay did not finish in {budget}s ({size} bytes)"
+                page.wait_for_timeout(25)
+            assert elapsed<=budget,f"replay {size} bytes took {elapsed:.3f}s (budget {budget}s)"
+            expect(page.locator("#console-status")).to_contain_text("Ended")
+            assert page.locator("#console-terminal .xterm").count()==1
+            results.append(dict(cycle=cycle,bytes=size,seconds=elapsed,budget_seconds=budget,baseline=before,sampled_peak=peak))
+            select.select_option("")
+            expect(page.locator("#console-terminal .xterm")).to_have_count(0)
+            cdp.send("HeapProfiler.collectGarbage")
+            closed.append(sample())
+        # Compare the same 16 MiB workload after each pair of cycles. A
+        # sustained increase beyond allocator noise is a failed regression.
+        same=[closed[i] for i in (1,3,5)]
+        for key,tolerance in (("heap_bytes",1024*1024),("working_set_bytes",16*1024*1024)):
+            values=[m[key] for m in same]
+            assert not (values[0]<values[1]<values[2] and values[2]-values[0]>tolerance),f"monotonic retained {key}: {values}"
+        select.select_option(partial_id)
+        expect(page.locator("#console-status")).to_contain_text("partial")
+        expect(rows).to_contain_text("PARTIAL_FIXTURE")
+        # OSC8 must not create active links; the raw OSC52 is never forwarded.
+        assert not page.locator("#console-terminal a[href]").count()
+        page.emulate_media(color_scheme="dark",forced_colors="active",reduced_motion="reduce")
+        page.set_viewport_size({"width":320,"height":844})
+        assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+        page.screenshot(path="desktop-console-forced-colors.png",full_page=True)
+        page.emulate_media(color_scheme="dark",forced_colors="none",reduced_motion="no-preference")
+        page.set_viewport_size({"width":1100,"height":800})
+        page.screenshot(path="desktop-console-dark.png",full_page=True)
+        page.emulate_media(color_scheme="light")
+        select.select_option("")
+        expect(page.locator("#console-terminal .xterm")).to_have_count(0)
+    finally:
+        data=dict(method="CDP Performance.getMetrics and native renderer working set; sampled during visible restore; GC between cycles",profiles=results,closed=closed)
+        Path("terminal-replay-metrics.json").write_text(json.dumps(data,indent=2),encoding="utf-8")
+        print("Terminal replay measurements:",json.dumps(data),flush=True)
+        cdp.detach();browser_cdp.detach()
+
 def main():
     sys.stdout.reconfigure(encoding="utf-8",errors="backslashreplace")
     sys.stderr.reconfigure(encoding="utf-8",errors="backslashreplace")
@@ -392,6 +520,7 @@ def main():
             assert proc.wait(timeout=15)==0
             # A previously configured preferred port must not strand the desktop
             # when it is occupied, nor be silently rewritten during recovery.
+            profiles,partial_id=seed_replay_profiles(root)
             previous=path.read_text(encoding="utf-8").replace("port = 0", "port = 8787", 1)
             assert tomllib.loads(previous)["port"]==8787
             path.write_text(previous,encoding="utf-8")
@@ -405,6 +534,8 @@ def main():
             page.get_by_role("button",name="Settings",exact=True).click()
             expect(page.locator("#port")).to_have_value("8787")
             expect(page.locator("#port-status")).to_contain_text("unavailable at startup")
+            measure_replay(page,browser,profiles,partial_id)
+            assert not errors,errors
             page.once("dialog",lambda dialog:dialog.accept())
             page.get_by_role("button",name="Exit monitor").click()
             assert proc.wait(timeout=15)==0

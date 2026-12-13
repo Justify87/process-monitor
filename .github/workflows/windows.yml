@@ -122,6 +122,9 @@ jobs:
             desktop-diagnostics.png
             desktop-console.png
             desktop-console-vt.png
+            desktop-console-dark.png
+            desktop-console-forced-colors.png
+            terminal-replay-metrics.json
             desktop-service-untrusted.png
             desktop-service-trusted.png
             desktop-service-installed.png
