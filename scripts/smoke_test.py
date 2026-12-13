@@ -184,7 +184,7 @@ print('INPUT_READY',flush=True)
 if mode=='python':
     try:
         value=input()
-        print('UNEXPECTED_INPUT' if value else 'INPUT_EMPTY_RETURN',flush=True)
+        print('UNEXPECTED_INPUT',flush=True)
     except EOFError:
         print('INPUT_EOF',flush=True)
 else:
@@ -358,7 +358,7 @@ time.sleep(180)
                 with urllib.request.urlopen(urllib.request.Request(base+f"/api/console/sessions/{record['id']}/stream",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
                     output=finite_terminal(response,record["id"])
                 check(marker in output and b"UNEXPECTED_INPUT" not in output,"unattended input contract failed")
-                outcome=next((x.decode() for x in (b"CMD_PAUSE_RETURNED",b"INPUT_EOF",b"INPUT_EMPTY_RETURN",b"CONSOLE_EMPTY_RETURN") if x in output),"blocked until explicit stop")
+                outcome=next((x.decode() for x in (b"CMD_PAUSE_RETURNED",b"INPUT_EOF",b"CONSOLE_EMPTY_RETURN") if x in output),"blocked until explicit stop")
                 print(f"Native unattended {app_id}: {outcome}; explicit stop completed")
             # Keep the expiry measurement concurrent with other smoke work.
             update={k:settings[k] for k in ("instance","revision","port","process")}

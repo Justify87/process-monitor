@@ -31,11 +31,16 @@ def seed_replay_profiles(root):
         marker=f"REPLAY_{mib}_DONE"
         # Deliberately split a UTF-8 scalar across the 32755-byte data payload
         # boundary. The final visible marker also exercises split VT parsing.
-        prefix=b" "*(32755-1)+"🚀".encode("utf-8")+b"\r\n"
+        boundary=(size//32755)*32755
         line=b"\x1b[32m"+b"replay workload "*6+b"\x1b[0m\r\n"
-        suffix=b"\r\n\x1b[31m"+marker.encode()+b"\x1b[0m\r\n"
-        remaining=size-len(prefix)-len(suffix)
-        data=prefix+line*(remaining//len(line))+b" "*(remaining%len(line))+suffix
+        # Put the split scalar near the last frame boundary so its rendering
+        # can be checked in the visible viewport, not only in the raw bytes.
+        lead=b"\r\n\x1b[31m"
+        remaining=boundary-1-len(lead)
+        prefix=line*(remaining//len(line))+b" "*(remaining%len(line))+lead
+        suffix="🚀".encode("utf-8")+marker.encode()+b"\x1b[0m"
+        padding=size-len(prefix)-len(suffix)
+        data=prefix+suffix+b"\r"*padding
         assert len(data)==size
         folder=root/"logs"/"terminal-history"/("session-"+sid)
         folder.mkdir(parents=True)
@@ -100,7 +105,7 @@ def measure_replay(page,browser,profiles,partial_id):
             select.select_option(sid)
             peak=dict(before)
             while True:
-                ready=rows.count() and marker in (rows.text_content(timeout=1000) or "")
+                ready=rows.count() and ("🚀"+marker) in (rows.text_content(timeout=1000) or "")
                 current=sample()
                 for key in ("heap_bytes","working_set_bytes"):
                     peak[key]=max(peak[key],current[key])
@@ -110,6 +115,8 @@ def measure_replay(page,browser,profiles,partial_id):
                 page.wait_for_timeout(25)
             assert elapsed<=budget,f"replay {size} bytes took {elapsed:.3f}s (budget {budget}s)"
             expect(page.locator("#console-status")).to_contain_text("Ended")
+            # Red VT span includes the split scalar and exact terminal marker.
+            expect(page.locator("#console-terminal .xterm-rows .xterm-fg-1").filter(has_text=marker)).to_be_visible()
             assert page.locator("#console-terminal .xterm").count()==1
             results.append(dict(cycle=cycle,bytes=size,seconds=elapsed,budget_seconds=budget,baseline=before,sampled_peak=peak))
             select.select_option("")
@@ -122,11 +129,30 @@ def measure_replay(page,browser,profiles,partial_id):
         for key,tolerance in (("heap_bytes",1024*1024),("working_set_bytes",16*1024*1024)):
             values=[m[key] for m in same]
             assert not (values[0]<values[1]<values[2] and values[2]-values[0]>tolerance),f"monotonic retained {key}: {values}"
+        # Intercept actual browser-side clipboard/window calls while replaying
+        # untrusted OSC sequences. No external URL or clipboard operation may occur.
+        page.evaluate("""() => {
+          window.pmTerminalEffects=[];
+          if(navigator.clipboard){
+            Object.defineProperty(navigator.clipboard,'writeText',{configurable:true,value:(...args)=>{window.pmTerminalEffects.push('clipboard');return Promise.resolve();}});
+            Object.defineProperty(navigator.clipboard,'write',{configurable:true,value:(...args)=>{window.pmTerminalEffects.push('clipboard');return Promise.resolve();}});
+          }
+          window.open=(...args)=>{window.pmTerminalEffects.push('window');return null;};
+        }""")
+        external=[]
+        def external_request(req):
+            if urllib.parse.urlsplit(req.url).hostname=="example.invalid": external.append(req.url)
+        page.on("request",external_request)
         select.select_option(partial_id)
         expect(page.locator("#console-status")).to_contain_text("partial")
         expect(rows).to_contain_text("PARTIAL_FIXTURE")
-        # OSC8 must not create active links; the raw OSC52 is never forwarded.
         assert not page.locator("#console-terminal a[href]").count()
+        assert page.evaluate("window.pmTerminalEffects.length")==0 and not external
+        page.remove_listener("request",external_request)
+        page.evaluate("""() => {
+          if(navigator.clipboard){delete navigator.clipboard.writeText;delete navigator.clipboard.write;}
+          delete window.open;delete window.pmTerminalEffects;
+        }""")
         page.emulate_media(color_scheme="dark",forced_colors="active",reduced_motion="reduce")
         page.set_viewport_size({"width":320,"height":844})
         assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
@@ -311,7 +337,16 @@ def main():
             expect(page.locator("#console-status")).to_contain_text("Live",timeout=10000)
             expect(rows).to_contain_text("127.0.0.1",timeout=10000)
             assert len(terminal_requests)==2,"reopened view did not reconnect"
-            with page.expect_event("requestfailed",predicate=lambda req:req.url.endswith("/console"),timeout=10000):
+            # Headless Chromium may keep all tabs visible; exercise the real
+            # application visibility handler with a controlled document property.
+            with page.expect_event("requestfailed",predicate=lambda req:req.url.endswith("/console"),timeout=2000):
+                page.evaluate("""() => {Object.defineProperty(document,'hidden',{configurable:true,value:true});
+                    document.dispatchEvent(new Event('visibilitychange'));}""")
+            expect(page.locator("#console-terminal .xterm")).to_have_count(0,timeout=2000)
+            page.evaluate("""() => {delete document.hidden;
+                document.dispatchEvent(new Event('visibilitychange'));}""")
+            expect(rows).to_contain_text("127.0.0.1",timeout=10000)
+            with page.expect_event("requestfailed",predicate=lambda req:req.url.endswith("/console"),timeout=2000):
                 page.get_by_role("button",name="Applications",exact=True).click()
             page.once("dialog",lambda dialog:dialog.accept())
             page.get_by_role("button",name="Stop",exact=True).click()

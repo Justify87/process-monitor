@@ -488,6 +488,32 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
+    fn legacy_and_managed_reads_reject_reparse_targets() {
+        let root = std::env::temp_dir().join(format!("pm-reparse-{}", crate::config::random_token().unwrap()));
+        std::fs::create_dir_all(&root).unwrap();
+        let outside = root.join("outside.txt");
+        std::fs::write(&outside, b"outside fixture").unwrap();
+        let logs = root.join("logs");
+        let history = History::open_limits(logs.join("terminal-history"), 32, 2);
+        let legacy = logs.join("process-link.log");
+        std::os::windows::fs::symlink_file(&outside, &legacy).expect("native symlink fixture");
+        assert!(history.legacy_file("process-link.log").is_err());
+        assert!(history.legacy_files().unwrap().is_empty());
+        let meta = Session::new("e".repeat(64), "app", "Reparse fixture");
+        let (file, _) = history.begin(meta.clone()).unwrap();
+        drop(file);
+        history.finish(&meta.id, 0, Some(0), Recording::Complete).unwrap();
+        history.deactivate(&meta.id);
+        let path = history.path(&meta.id);
+        fs::remove_file(&path).unwrap();
+        std::os::windows::fs::symlink_file(&outside, &path).expect("native transcript symlink fixture");
+        assert!(history.pin(&meta.id).is_err());
+        assert_eq!(fs::read(&outside).unwrap(), b"outside fixture");
+        drop(history);
+        fs::remove_file(path).unwrap(); fs::remove_file(legacy).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
     fn failed_metadata_publication_preserves_last_confirmed_prefix() {
         let root = std::env::temp_dir().join(format!("pm-meta-{}", crate::config::random_token().unwrap()));
         let history = History::open_limits(root.clone(), 32, 2);
