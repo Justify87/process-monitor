@@ -150,6 +150,14 @@ impl Entry {
         }
     }
     fn complete_generation(&mut self, now: Instant) {
+        // This method is reached only after the generation owner has returned
+        // or been joined. Publish the terminal boundary before an idle phase.
+        self.output.send_modify(|s| {
+            if s.session_id.is_some() {
+                s.ended = true;
+                s.finalized = true;
+            }
+        });
         self.started = None;
         self.pid = None;
         self.active = Some(0);
@@ -400,6 +408,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(e.phase, Phase::RestartWait);
+        assert!(e.output.borrow().finalized, "completed generation did not publish its terminal boundary");
         assert!(e.pending.is_some() && e.job.is_none());
         e.action("stop").unwrap();
         e.tick();
@@ -422,14 +431,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pm-stall-{}", crate::config::random_token().unwrap()));
         std::fs::create_dir_all(&dir).unwrap();
         let history = crate::history::History::open(dir.join("terminal-history"), 256);
-        let batch = dir.join("wait.cmd");
-        std::fs::write(&batch, "@echo off\r\necho NATIVE_PAUSE_READY\r\npause >nul\r\necho UNEXPECTED_INPUT\r\n").unwrap();
         let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
         let make = |id: &str, program: PathBuf, cwd: PathBuf, args: Vec<String>| {
             Entry::new(ProcessConfig { id: id.into(), name: id.into(), program, cwd,
                 args, autostart: false, autorestart: false, env: Default::default() }, history.clone())
         };
-        let mut stalled = make("stall", batch, dir.clone(), vec![]);
+        let mut stalled = make("stall", system.join("PING.EXE"), system.clone(),
+            vec!["-n".into(), "60".into(), "127.0.0.1".into()]);
         let mut other = make("other", system.join("PING.EXE"), system,
             vec!["-n".into(), "60".into(), "127.0.0.1".into()]);
         let entered = history.stall_recording_for_test("stall");
@@ -437,13 +445,16 @@ mod tests {
         entered.recv_timeout(Duration::from_secs(5)).unwrap();
         let start = Instant::now();
         other.action("start").unwrap();
-        while Instant::now() - start < Duration::from_secs(2) {
+        while start.elapsed() < Duration::from_secs(2) {
             stalled.observe(); other.observe();
-            if other.phase == Phase::Running && stalled.phase == Phase::Running { break; }
+            if other.phase == Phase::Running { break; }
             thread::sleep(Duration::from_millis(10));
         }
-        let ready = other.phase == Phase::Running && stalled.phase == Phase::Running;
+        let ready = other.phase == Phase::Running;
         let elapsed = start.elapsed();
+        let other_phase = other.phase;
+        let stalled_phase = stalled.phase;
+        let other_error = other.error.clone();
         // Inspect real live capture while the recorder has not written yet.
         let state = stalled.output.borrow().clone();
         let mut captured = Vec::new();
@@ -455,10 +466,10 @@ mod tests {
                     crate::terminal::ReadWindow::Pending => thread::sleep(Duration::from_millis(10)),
                     _ => break,
                 }
-                if captured.windows(b"NATIVE_PAUSE_READY".len()).any(|x| x == b"NATIVE_PAUSE_READY") { break; }
+                if captured.windows(b"127.0.0.1".len()).any(|x| x == b"127.0.0.1") { break; }
             }
         }
-        let had_live = captured.windows(b"NATIVE_PAUSE_READY".len()).any(|x| x == b"NATIVE_PAUSE_READY");
+        let had_live = captured.windows(b"127.0.0.1".len()).any(|x| x == b"127.0.0.1");
         let not_recorded = stalled.output.borrow().committed == 0;
         let stop = Instant::now();
         other.action("stop").unwrap(); stalled.action("stop").unwrap();
@@ -467,8 +478,9 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(!stalled.has_job() && !other.has_job(), "owned cleanup deadline exceeded");
-        assert!(ready && elapsed < Duration::from_secs(2), "unrelated native readiness: {elapsed:?}");
-        assert!(had_live && not_recorded, "native CMD pause did not retain live output independently of recorder");
+        assert!(ready && elapsed < Duration::from_secs(2), "unrelated native readiness: {elapsed:?}, other={other_phase:?}, stalled={stalled_phase:?}, error={other_error:?}");
+        assert!(had_live && not_recorded, "native ping did not retain live output independently of recorder");
+        assert_eq!(stalled_phase, Phase::Running, "stalled fixture must remain alive during independent readiness");
         println!("stalled recorder: unrelated readiness={elapsed:?}, both generations finalized={:?}", stop.elapsed());
         drop(stalled); drop(other); drop(history);
         std::fs::remove_dir_all(dir).unwrap();

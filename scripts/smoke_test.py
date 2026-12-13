@@ -59,6 +59,22 @@ def terminal_data(response, marker, limit=65536):
         check(len(received)<limit,"missing terminal marker")
     return bytes(received)
 
+def latest_terminal_status(response, expected_id):
+    def exact(n):
+        result=bytearray()
+        while len(result)<n:
+            chunk=response.read(n-len(result))
+            check(bool(chunk),"latest stream ended before status")
+            result.extend(chunk)
+        return bytes(result)
+    header=exact(5)
+    check(header[0]==1 and int.from_bytes(header[1:],"big")==64,"missing latest session identity")
+    check(exact(64).decode()==expected_id,"latest session identity mismatch")
+    header=exact(5)
+    size=int.from_bytes(header[1:],"big")
+    check(header[0]==5 and size<=32763,"missing latest session status")
+    return exact(size).decode("utf-8")
+
 def finite_terminal(response, session_id):
     raw=response.read(17*1024*1024)
     check(len(raw)<17*1024*1024,"finite terminal replay exceeds limit")
@@ -258,6 +274,9 @@ def smoke(exe):
             history=next(r for r in api("/api/console/sessions") if r["app_id"]=="ping")
             session_id=history["id"]
             check(history["recording"]=="complete","normal stop failed to finalize transcript")
+            with urllib.request.urlopen(urllib.request.Request(base+"/api/processes/ping/console",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
+                status=latest_terminal_status(response,session_id)
+                check(status.startswith("Ended"),"finalized latest terminal status: "+status)
             with urllib.request.urlopen(urllib.request.Request(base+f"/api/console/sessions/{session_id}/stream",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
                 replay=finite_terminal(response,session_id)
             grant=api(f"/api/console/sessions/{session_id}/grant","POST")["url"]

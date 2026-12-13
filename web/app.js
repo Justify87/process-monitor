@@ -493,7 +493,7 @@ async function openConsole(){
     session.term=term;term.open($('console-terminal'));updateTerminalZoom();
     term.parser.registerOscHandler(52,()=>true);
     term.parser.registerOscHandler(8,()=>true);
-    term.onScroll(()=>{if(session.follow&&term.buffer.active.viewportY<term.buffer.active.baseY){session.follow=false;$('console-follow').setAttribute('aria-pressed','false');}});
+    term.onScroll(()=>{if(!session.writing&&session.follow&&term.buffer.active.viewportY<term.buffer.active.baseY){session.follow=false;$('console-follow').setAttribute('aria-pressed','false');}});
     const endpoint=session.history?'/api/console/sessions/'+encodeURIComponent(session.history)+'/stream':'/api/processes/'+encodeURIComponent(session.id)+'/console';
     const res=await fetch(endpoint,{
       headers:{Authorization:'Bearer '+token},cache:'no-store',credentials:'omit',signal});
@@ -524,7 +524,9 @@ async function openConsole(){
             term.reset();session.sessionId=id;session.lastSearch=null;$('console-search-status').textContent='';offset=0n;partial=false;ended=false;
           }else if(kind===2){
             if(!session.sessionId||size<8||data.getBigUint64(0)!==offset)throw new Error('Terminal byte discontinuity');
-            await write(payload.subarray(8));offset+=BigInt(size-8);
+            session.writing=true;
+            try{await write(payload.subarray(8));offset+=BigInt(size-8);}
+            finally{session.writing=false;}
           }else if(kind===3){
             if(size!==8||data.getBigUint64(0)<=offset)throw new Error('Invalid terminal gap');
             offset=data.getBigUint64(0);term.reset();session.lastSearch=null;$('console-search-status').textContent='';partial=true;

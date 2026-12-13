@@ -11,7 +11,7 @@ import tomllib
 import urllib.request
 import urllib.parse
 from playwright.sync_api import sync_playwright, expect
-from smoke_test import wait, desktop_root, protected_object, command, service_state
+from smoke_test import wait, desktop_root, protected_object, command, service_state, latest_terminal_status
 from native_surfaces import choose_picker, service_consent, startup_choice, service_portal_activation
 
 exe=Path(sys.argv[1]).resolve()
@@ -303,6 +303,16 @@ def main():
               return rows.some(p=>p.name==='Terminal fixture'&&p.phase==='exited'&&p.last_exit===0);
             }""",arg=url.split("#")[1],timeout=30000)
             assert len(terminal_requests)==before_streams,"closed console opened a stream"
+            # Inspect the exact same latest stream before opening the real UI.
+            # A finalized native state must never be published as Live.
+            headers={"Authorization":"Bearer "+url.split("#")[1]}
+            records=page.request.get(urllib.parse.urljoin(page.url,"/api/console/sessions"),headers=headers).json()
+            session=next(r for r in records if r["app_name"]=="Terminal fixture")
+            endpoint=urllib.parse.urljoin(page.url,"/api/processes/"+session["app_id"]+"/console")
+            with urllib.request.urlopen(urllib.request.Request(endpoint,headers=headers),timeout=4) as response:
+                status=latest_terminal_status(response,session["id"])
+                print("Finalized fixture wire status:",status,flush=True)
+                assert status.startswith("Ended"),status
             page.get_by_role("button",name="Console",exact=True).click()
             expect(page.locator("#console-status")).to_contain_text("Ended",timeout=10000)
             expect(page.locator("#console-terminal .xterm-rows")).to_contain_text("TERMINAL_DONE",timeout=20000)
