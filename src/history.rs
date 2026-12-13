@@ -86,7 +86,7 @@ fn regular(path: &Path, directory: bool) -> Result<fs::Metadata> {
     Ok(m)
 }
 fn publish(dir: &Path, meta: &Session) -> Result<()> {
-    regular(dir, true)?;
+    let _directory = directory_handle(dir)?;
     let temp = dir.join("meta.tmp");
     let target = dir.join("meta.toml");
     if target.exists() { regular(&target, false)?; }
@@ -104,11 +104,10 @@ fn publish(dir: &Path, meta: &Session) -> Result<()> {
     result
 }
 fn read_meta(dir: &Path) -> Result<Record> {
-    regular(dir, true)?;
+    let _directory = directory_handle(dir)?;
     let path = dir.join("meta.toml");
-    regular(&path, false)?;
     let mut text = String::new();
-    File::open(path)?.take(MAX_META + 1).read_to_string(&mut text)?;
+    open_original(&path, false)?.take(MAX_META + 1).read_to_string(&mut text)?;
     ensure!(text.len() as u64 <= MAX_META, "terminal metadata too large");
     let mut meta: Session = toml::from_str(&text)?;
     ensure!(meta.version == 1 && valid_session(&meta.id) && valid_app(&meta.app_id)
@@ -150,6 +149,8 @@ impl History {
             regular(parent, true)?;
             fs::create_dir_all(&root)?;
             regular(&root, true)?;
+            let _parent = directory_handle(parent)?;
+            let _root = directory_handle(&root)?;
             for entry in fs::read_dir(&root)? {
                 let entry = entry?;
                 match read_meta(&entry.path()) {
@@ -217,13 +218,21 @@ impl History {
             };
             let dir = self.dir(&id);
             let result = (|| -> Result<()> {
-                regular(&dir, true)?;
-                // Never recursively delete an unknown file or follow a reparse point.
+                let _logs = directory_handle(self.root.parent().context("missing log directory")?)?;
+                let _root = directory_handle(&self.root)?;
+                let session = directory_handle(&dir)?;
+                // Inspect before deleting anything. Preserve foreign entries and
+                // keep the full conservative charge if a deletion is denied.
+                for entry in fs::read_dir(&dir)? {
+                    ensure!(matches!(entry?.file_name().to_str(), Some("meta.toml" | "output.vt")),
+                        "unexpected file in terminal session");
+                }
                 let data = dir.join("output.vt");
                 if data.exists() { regular(&data, false)?; fs::remove_file(data)?; }
                 let meta = dir.join("meta.toml");
                 regular(&meta, false)?;
                 fs::remove_file(meta)?;
+                drop(session);
                 fs::remove_dir(dir)?;
                 Ok(())
             })();
@@ -252,11 +261,15 @@ impl History {
                 pins: Arc::new(AtomicUsize::new(0)), blocked: false, active: true, ready: false, pruning: false });
         }
         let created = (|| -> Result<File> {
-            regular(&self.root, true)?;
+            let _logs = directory_handle(self.root.parent().context("missing log directory")?)?;
+            let _root = directory_handle(&self.root)?;
             let dir = self.dir(&meta.id);
             fs::create_dir(&dir)?;
+            let _session = directory_handle(&dir)?;
             publish(&dir, &meta)?;
-            Ok(OpenOptions::new().create_new(true).write(true).open(self.path(&meta.id))?)
+            use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_FLAG_OPEN_REPARSE_POINT};
+            Ok(OpenOptions::new().create_new(true).write(true).share_mode(FILE_SHARE_READ)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(self.path(&meta.id))?)
         })();
         let mut c = self.catalog.lock().unwrap();
         let r = c.records.get_mut(&meta.id).context("reserved terminal record missing")?;
@@ -279,6 +292,8 @@ impl History {
             r.meta.clone()
         };
         meta.committed = committed;
+        let _logs = directory_handle(self.root.parent().context("missing log directory")?)?;
+        let _root = directory_handle(&self.root)?;
         publish(&self.dir(id), &meta)?;
         let mut c = self.catalog.lock().unwrap();
         let r = c.records.get_mut(id).context("terminal record missing")?;
@@ -293,7 +308,11 @@ impl History {
         };
         meta.committed = committed;
         meta.recording = state;
-        let result = publish(&self.dir(id), &meta);
+        let result = (|| -> Result<()> {
+            let _logs = directory_handle(self.root.parent().context("missing log directory")?)?;
+            let _root = directory_handle(&self.root)?;
+            publish(&self.dir(id), &meta)
+        })();
         let mut c = self.catalog.lock().unwrap();
         let r = c.records.get_mut(id).context("terminal record missing")?;
         if result.is_ok() { r.meta = meta; }
@@ -430,5 +449,63 @@ mod tests {
         assert_eq!(records[0].recording, Recording::Incomplete);
         drop(reopened);
         fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn count_limit_and_denied_deletion_preserve_data_and_accounting() {
+        let root = std::env::temp_dir().join(format!("pm-count-{}", crate::config::random_token().unwrap()));
+        let history = History::open_limits(root.clone(), 64 * MIB, 2);
+        let create = |id: &str, started_ms| {
+            let mut meta = Session::new(id.repeat(64), "app", "Count fixture");
+            meta.started_ms = started_ms;
+            let (mut file, _) = history.begin(meta.clone()).unwrap();
+            file.write_all(id.as_bytes()).unwrap();
+            file.sync_all().unwrap(); drop(file);
+            history.finish(&meta.id, 1, Some(1), Recording::Complete).unwrap();
+            history.deactivate(&meta.id);
+            meta
+        };
+        let a = create("a", 1);
+        let b = create("b", 2);
+        // Real Windows share denial, independent of the catalog pin.
+        let lock = open_original(&history.path(&a.id), false).unwrap();
+        let pin = history.pin(&b.id).unwrap();
+        assert!(history.begin(Session::new("c".repeat(64), "app", "Third")).is_err());
+        let status = history.status();
+        assert_eq!(status.records, 2);
+        assert_eq!(status.blocked_records, 1);
+        assert_eq!(status.charged_bytes, 2);
+        assert_eq!(fs::read(history.path(&a.id)).unwrap(), b"a");
+        drop(pin); drop(lock);
+        let c = create("c", 3);
+        assert!(!history.dir(&b.id).exists());
+        assert_eq!(history.status().records, 2);
+        assert_eq!(fs::read(history.path(&c.id)).unwrap(), b"c");
+        drop(history);
+        let reopened = History::open_limits(root.clone(), 64 * MIB, 2);
+        assert_eq!(reopened.status().records, 2);
+        assert_eq!(reopened.status().charged_bytes, 2);
+        drop(reopened);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn failed_metadata_publication_preserves_last_confirmed_prefix() {
+        let root = std::env::temp_dir().join(format!("pm-meta-{}", crate::config::random_token().unwrap()));
+        let history = History::open_limits(root.clone(), 32, 2);
+        let session = Session::new("d".repeat(64), "app", "Metadata fixture");
+        let (mut file, _) = history.begin(session.clone()).unwrap();
+        file.write_all(b"prefix").unwrap(); file.sync_all().unwrap();
+        history.checkpoint(&session.id, 6).unwrap();
+        file.write_all(b"tail").unwrap(); file.sync_all().unwrap(); drop(file);
+        let lock = open_original(&history.dir(&session.id).join("meta.toml"), false).unwrap();
+        assert!(history.finish(&session.id, 10, Some(10), Recording::Complete).is_err());
+        assert_eq!(history.sessions()[0].committed, 6);
+        assert_eq!(history.sessions()[0].recording, Recording::Incomplete);
+        assert_eq!(history.status().charged_bytes, 10);
+        drop(lock); history.deactivate(&session.id); drop(history);
+        let reopened = History::open_limits(root.clone(), 32, 2);
+        assert_eq!(reopened.sessions()[0].committed, 6);
+        assert_eq!(reopened.sessions()[0].recording, Recording::Incomplete);
+        assert_eq!(fs::read(reopened.path(&session.id)).unwrap(), b"prefixtail");
+        drop(reopened); fs::remove_dir_all(root).unwrap();
     }
 }
