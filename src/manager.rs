@@ -479,9 +479,11 @@ mod tests {
         }
         assert!(!stalled.has_job() && !other.has_job(), "owned cleanup deadline exceeded");
         assert!(ready && elapsed < Duration::from_secs(2), "unrelated native readiness: {elapsed:?}, other={other_phase:?}, stalled={stalled_phase:?}, error={other_error:?}");
-        assert!(had_live && not_recorded, "native ping did not retain live output independently of recorder");
+        assert!(had_live && not_recorded,
+            "native ping capture while recorder stalled: marker={had_live}, uncommitted={not_recorded}, captured_bytes={}, capture_error={:?}, recording_error={:?}",
+            captured.len(), stalled.output.borrow().error, stalled.output.borrow().recording_error);
         assert_eq!(stalled_phase, Phase::Running, "stalled fixture must remain alive during independent readiness");
-        println!("stalled recorder: unrelated readiness={elapsed:?}, both generations finalized={:?}", stop.elapsed());
+        println!("stalled recorder: unrelated readiness={elapsed:?}, live_bytes={}, both generations finalized={:?}", captured.len(), stop.elapsed());
         drop(stalled); drop(other); drop(history);
         std::fs::remove_dir_all(dir).unwrap();
     }

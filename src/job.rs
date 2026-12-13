@@ -133,6 +133,12 @@ impl Job {
         attrs.set_terminal(terminal.handle).context("attach native pseudoconsole")?;
         let mut startup: STARTUPINFOEXW = unsafe { zeroed() };
         startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        // Windows may implicitly duplicate redirected parent stdio even with
+        // bInheritHandles=FALSE when STARTF_USESTDHANDLES is absent.
+        // Explicit NULL standard handles let ConPTY establish all three console
+        // handles, including when the monitor itself runs with redirected I/O.
+        // Microsoft Terminal #11276 / #15814 documents this native behavior.
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
         startup.lpAttributeList = attrs.ptr;
         let mut info: PROCESS_INFORMATION = unsafe { zeroed() };
         // Native ConPTY supplies console handles without a visible host or

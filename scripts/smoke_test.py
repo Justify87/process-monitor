@@ -169,7 +169,7 @@ def smoke(exe):
         token = secrets.token_hex(32)
         system = Path(os.environ["SystemRoot"]) / "System32"
         script = root / "listener.py"
-        script.write_text("import socket,time,sys,ctypes,os\nassert os.environ['PM_TEST_ENV']=='test-雪', 'child environment override missing'\nassert sys.stdout.isatty(), 'not a native console'\nctypes.windll.kernel32.GetConsoleWindow.restype=ctypes.c_void_p\nctypes.windll.user32.IsWindowVisible.argtypes=[ctypes.c_void_p]\nassert not ctypes.windll.user32.IsWindowVisible(ctypes.windll.kernel32.GetConsoleWindow()), 'visible console'\nprint('CONPTY Unicode: \\u00fc \\u96ea \\U0001f680', flush=True)\ns=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1);s.bind(('127.0.0.1',int(sys.argv[1])));s.listen();time.sleep(180)\n", encoding="utf-8")
+        script.write_text("import socket,time,sys,ctypes,os\nassert os.environ['PM_TEST_ENV']=='test-雪', 'child environment override missing'\nassert all(stream.isatty() for stream in (sys.stdin,sys.stdout,sys.stderr)), 'not all three standard handles belong to a console'\nctypes.windll.kernel32.GetConsoleWindow.restype=ctypes.c_void_p\nctypes.windll.user32.IsWindowVisible.argtypes=[ctypes.c_void_p]\nassert not ctypes.windll.user32.IsWindowVisible(ctypes.windll.kernel32.GetConsoleWindow()), 'visible console'\nprint('CONPTY Unicode: \\u00fc \\u96ea \\U0001f680', flush=True)\nprint('CONPTY_STDERR_ONLY_MARKER', file=sys.stderr, flush=True)\ns=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1);s.bind(('127.0.0.1',int(sys.argv[1])));s.listen();time.sleep(180)\n", encoding="utf-8")
         def app(id, program, cwd, args, retry):
             return dict(id=id, name=id, program=str(program), cwd=str(cwd), args=args, autostart=True, autorestart=retry)
         entries = [app("ping", system/"PING.EXE", system, ["-n","120","127.0.0.1"], True),
@@ -207,9 +207,16 @@ def smoke(exe):
         def listener_ready():
             with socket.create_connection(("127.0.0.1",listener_port),timeout=.5): return True
         def act(action,id="ping"): return api(f"/api/processes/{id}/{action}","POST")
+        # Exercise the documented Windows implicit standard-handle duplication
+        # edge case explicitly. Never depend on the CI shell's redirection.
+        parent_output=root/"monitor-stdio.txt"
+        def launch_monitor():
+            with parent_output.open("ab",buffering=0) as redirected:
+                return subprocess.Popen([str(exe),"run",str(config)],stdin=subprocess.DEVNULL,
+                    stdout=redirected,stderr=redirected)
         proc=None
         try:
-            proc=subprocess.Popen([str(exe),"run",str(config)])
+            proc=launch_monitor()
             first=running("ping"); listener=running("listener"); wait(listener_ready)
             denied("/api/settings","GET",401,auth=False)
             denied("/api/settings","GET",403,origin="http://example.org")
@@ -234,12 +241,16 @@ def smoke(exe):
             while time.monotonic()<end:
                 with urllib.request.urlopen(urllib.request.Request(base+"/api/processes/listener/console/download",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
                     transcript=response.read().decode("utf-8",errors="replace")
-                if "CONPTY Unicode:" in transcript and "\U0001f680" in transcript: break
+                if "CONPTY Unicode:" in transcript and "\U0001f680" in transcript and "CONPTY_STDERR_ONLY_MARKER" in transcript: break
                 time.sleep(.1)
             check("CONPTY Unicode:" in transcript and "\U0001f680" in transcript,"native Unicode console output missing")
             with urllib.request.urlopen(urllib.request.Request(base+"/api/processes/listener/console/download",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
                 data=response.read()
                 check("CONPTY Unicode: \u00fc \u96ea \U0001f680".encode("utf-8") in data,"download lost native Unicode bytes")
+                check(b"CONPTY_STDERR_ONLY_MARKER" in data,"native stderr did not reach ConPTY")
+            leaked=parent_output.read_bytes()
+            check(b"CONPTY Unicode:" not in leaked and b"CONPTY_STDERR_ONLY_MARKER" not in leaked,
+                "managed application stdout/stderr escaped into redirected monitor output")
             endpoint=base+"/api/processes/listener/console"
             def viewer():
                 return urllib.request.urlopen(urllib.request.Request(endpoint,headers={"Authorization":"Bearer "+token}),timeout=4)
@@ -256,7 +267,7 @@ def smoke(exe):
             denied(grant,"GET",404,auth=False)
             denied(f"/api/console/sessions/{session_id}/grant","POST",401,auth=False)
             denied("/api/console/sessions/invalid/stream","GET",404)
-            print("Native ConPTY, invisible console, UTF-8 download, running history, one-use grants and original legacy bytes verified")
+            print("Native ConPTY, redirected parent stdio isolation, all three native console handles, invisible console, UTF-8 download, running history, one-use grants and original legacy bytes verified")
             bad={k:settings[k] for k in ("instance","revision","port","debug","process")}
             denied("/api/settings","PUT",400,body={**bad,"terminal_retention_mib":15})
             denied("/api/settings","PUT",400,body={**bad,"terminal_retention_mib":1025})
@@ -299,7 +310,7 @@ def smoke(exe):
             act("start"); fourth=running("ping")
             proc.kill(); proc.wait(timeout=10)
             wait(lambda:not alive(fourth["root_pid"]) and not alive(listener["root_pid"]))
-            proc=subprocess.Popen([str(exe),"run",str(config)])
+            proc=launch_monitor()
             fourth=running("ping"); listener=running("listener"); wait(listener_ready)
             check(find("ping")["name"]=="Ping edited","saved settings not restored")
             # Exercise repeated complete generation ownership on a real stable
