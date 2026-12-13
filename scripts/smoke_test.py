@@ -263,6 +263,8 @@ time.sleep(180)
             denied("/api/processes/ping/console","GET",401,auth=False)
             denied("/api/processes/unknown/console","GET",404)
             denied("/api/processes/ping/console/download","GET",401,auth=False)
+            denied("/api/processes/ping/console/input","POST",404,body={"text":"fixture"})
+            denied("/api/console/legacy/%2e%2e%2foutside.log/grant","POST",404)
             end=time.monotonic()+10
             while time.monotonic()<end:
                 with urllib.request.urlopen(urllib.request.Request(base+"/api/processes/listener/console/download",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
@@ -341,7 +343,10 @@ time.sleep(180)
                 replay=finite_terminal(response,session_id)
             grant=api(f"/api/console/sessions/{session_id}/grant","POST")["url"]
             with urllib.request.urlopen(base+grant,timeout=4) as response:
-                check(response.read()==replay,"finite historical replay differs from exact download")
+                downloaded=response.read()
+                check(downloaded==replay,"finite historical replay differs from exact download")
+                import hashlib
+                print("Historical snapshot bytes and SHA-256:",len(replay),hashlib.sha256(downloaded).hexdigest())
             # Test actual unattended stdin behavior without manufacturing input.
             # Both EOF/empty return and an unsupported blocked prompt are valid;
             # arbitrary input and inability to stop are not.
@@ -423,8 +428,17 @@ time.sleep(180)
                 check(after<=before,"monitor handles grew across finalized generations")
             finally:kernel.CloseHandle(monitor_handle)
             act("start","listener");listener=running("listener");wait(listener_ready)
-            try: api("/api/quit","POST")
-            except OSError: pass
+            # An idle live HTTP stream must not retain its connection through
+            # shutdown, even before native owned-process teardown completes.
+            import http.client
+            with urllib.request.urlopen(urllib.request.Request(endpoint,headers={"Authorization":"Bearer "+token}),timeout=2) as response:
+                terminal_data(response,b"CONPTY_STDERR_ONLY_MARKER")
+                started=time.monotonic()
+                try: api("/api/quit","POST")
+                except OSError: pass
+                try: response.read(65536)
+                except (http.client.IncompleteRead,ConnectionResetError,ConnectionAbortedError): pass
+                check(time.monotonic()-started<=2,"live stream did not cancel within two seconds of shutdown")
             check(proc.wait(timeout=15)==0,"UI exit failed")
             check(not alive(fourth["root_pid"]) and not alive(listener["root_pid"]),"child survived UI exit")
             check(legacy.read_bytes()==original,"legacy original changed during lifecycle or restart")

@@ -325,6 +325,19 @@ def main():
             expect(page.locator("#running")).to_have_text("1",timeout=10000)
             page.get_by_role("button",name="Console",exact=True).click()
             expect(page.locator("#console-status")).to_contain_text("Live",timeout=10000)
+            # The real xterm textarea is read-only and a keyboard action must
+            # not send any input request or create another transport.
+            input_requests=[]
+            def collect_input(req):
+                if req.method!="GET" and "/console" in req.url:input_requests.append(req.url)
+            page.on("request",collect_input)
+            textarea=page.locator("#console-terminal .xterm-helper-textarea")
+            expect(textarea).to_have_js_property("readOnly",True,timeout=10000)
+            textarea.focus()
+            page.keyboard.type("PM_INPUT_MUST_NOT_BE_SENT")
+            page.keyboard.press("Enter")
+            assert not input_requests
+            page.remove_listener("request",collect_input)
             rows=page.locator("#console-terminal .xterm-rows")
             expect(rows).to_contain_text("127.0.0.1",timeout=10000)
             prior=rows.text_content()
