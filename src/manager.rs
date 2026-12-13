@@ -150,14 +150,6 @@ impl Entry {
         }
     }
     fn complete_generation(&mut self, now: Instant) {
-        // This method is reached only after the generation owner has returned
-        // or been joined. Publish the terminal boundary before an idle phase.
-        self.output.send_modify(|s| {
-            if s.session_id.is_some() {
-                s.ended = true;
-                s.finalized = true;
-            }
-        });
         self.started = None;
         self.pid = None;
         self.active = Some(0);

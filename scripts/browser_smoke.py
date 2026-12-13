@@ -295,20 +295,30 @@ def main():
             expect(page.get_by_role("heading",name="Terminal fixture")).to_be_visible()
             before_streams=len(terminal_requests)
             page.get_by_role("button",name="Start",exact=True).click()
-            # The root can finish before the next status refresh; require an
-            # observed successful exit and the full output end marker.
-            page.wait_for_function("""async token => {
-              const res=await fetch('/api/processes',{headers:{Authorization:'Bearer '+token}});
-              const rows=await res.json();
-              return rows.some(p=>p.name==='Terminal fixture'&&p.phase==='exited'&&p.last_exit===0);
-            }""",arg=url.split("#")[1],timeout=30000)
+            # page.wait_for_function requires a synchronous predicate: a
+            # Promise resolving to false is still truthy at its first poll
+            # (Playwright #29132). Wait on the real HTTP result instead.
+            headers={"Authorization":"Bearer "+url.split("#")[1]}
+            processes=tomllib.loads(path.read_text(encoding="utf-8"))["process"]
+            fixture=next(p for p in processes if p["name"]=="Terminal fixture")
+            def exited_fixture():
+                response=page.request.get(urllib.parse.urljoin(page.url,"/api/processes"),
+                    headers=headers,timeout=4000)
+                assert response.ok, f"process status HTTP {response.status}"
+                row=next(p for p in response.json() if p["id"]==fixture["id"])
+                assert row["phase"]!="failed", f"terminal fixture failed: {row}"
+                return row if row["phase"]=="exited" and row["last_exit"]==0 else None
+            completed=wait(exited_fixture,timeout=30)
+            assert completed["active_processes"]==0 and completed["root_pid"] is None
+            print("Observed fixture exit and finalized process tree",flush=True)
             assert len(terminal_requests)==before_streams,"closed console opened a stream"
             # Inspect the exact same latest stream before opening the real UI.
             # A finalized native state must never be published as Live.
-            headers={"Authorization":"Bearer "+url.split("#")[1]}
-            records=page.request.get(urllib.parse.urljoin(page.url,"/api/console/sessions"),headers=headers).json()
-            session=next(r for r in records if r["app_name"]=="Terminal fixture")
-            endpoint=urllib.parse.urljoin(page.url,"/api/processes/"+session["app_id"]+"/console")
+            response=page.request.get(urllib.parse.urljoin(page.url,"/api/console/sessions"),headers=headers)
+            assert response.ok
+            session=next(r for r in response.json() if r["app_id"]==fixture["id"])
+            assert session["recording"]=="complete",session["recording"]
+            endpoint=urllib.parse.urljoin(page.url,"/api/processes/"+fixture["id"]+"/console")
             with urllib.request.urlopen(urllib.request.Request(endpoint,headers=headers),timeout=4) as response:
                 status=latest_terminal_status(response,session["id"])
                 print("Finalized fixture wire status:",status,flush=True)
@@ -331,9 +341,7 @@ def main():
             assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"), "terminal page overflows at 320px"
             page.set_viewport_size({"width":1100,"height":800})
             page.screenshot(path="desktop-console-vt.png",full_page=True)
-            processes=tomllib.loads(path.read_text(encoding="utf-8"))["process"]
-            fixture=next(p for p in processes if p["name"]=="Terminal fixture")
-            response=page.request.get(urllib.parse.urljoin(page.url,"/api/processes/"+fixture["id"]+"/console/download"),headers={"Authorization":"Bearer "+url.split("#")[1]})
+            response=page.request.get(urllib.parse.urljoin(page.url,"/api/processes/"+fixture["id"]+"/console/download"),headers=headers)
             assert response.ok
             transcript=response.body()
             assert len(transcript)>32768 and "TERMINAL_DONE \u00fc \u96ea \U0001f680".encode("utf-8") in transcript, "high-volume terminal transcript was truncated"
