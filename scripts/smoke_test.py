@@ -314,14 +314,6 @@ time.sleep(180)
                         return None
                 with wait(available_view,timeout=2) as replacement:
                     terminal_data(replacement,"CONPTY Unicode: \u00fc \u96ea \U0001f680".encode("utf-8"))
-            # A grant holds a real file and permit and expires without redemption.
-            def available_grant():
-                try: return api(f"/api/console/sessions/{session_id}/grant","POST")["url"]
-                except urllib.error.HTTPError as e:
-                    check(e.code==429,"unexpected grant admission status")
-                    return None
-            expiring=wait(available_grant,timeout=2)
-            deadline=time.monotonic()+31
             print("Native ConPTY, redirected parent stdio isolation, all three native console handles, invisible console, UTF-8 download, running history, three-viewer and independent export admission, one-use grants and original legacy bytes verified")
             bad={k:settings[k] for k in ("instance","revision","port","debug","process")}
             denied("/api/settings","PUT",400,body={**bad,"terminal_retention_mib":15})
@@ -351,6 +343,17 @@ time.sleep(180)
                 check(downloaded==replay,"finite historical replay differs from exact download")
                 import hashlib
                 print("Historical snapshot bytes and SHA-256:",len(replay),hashlib.sha256(downloaded).hexdigest())
+            # A grant holds a real file and permit and expires without redemption.
+            def available_grant():
+                try: return api(f"/api/console/sessions/{session_id}/grant","POST")["url"]
+                except urllib.error.HTTPError as e:
+                    check(e.code==429,"unexpected grant admission status")
+                    return None
+            expiring=wait(available_grant,timeout=2)
+            deadline=time.monotonic()+31
+            # The only export slot must remain occupied until the unredeemed
+            # grant expires; viewers remain independent of it.
+            denied(f"/api/console/sessions/{session_id}/grant","POST",429)
             # Test actual unattended stdin behavior without manufacturing input.
             # Both EOF/empty return and an unsupported blocked prompt are valid;
             # arbitrary input and inability to stop are not.
@@ -386,13 +389,15 @@ time.sleep(180)
             check("settings saved" in api("/api/diagnostics"),"diagnostic event missing")
             act("start"); fourth=running("ping")
             while (remaining:=deadline-time.monotonic())>0: time.sleep(remaining)
-            denied(expiring,"GET",404,auth=False)
             with contextlib.ExitStack() as stack:
                 for _ in range(3): stack.enter_context(viewer())
                 denied("/api/processes/listener/console","GET",429)
-                replacement=api(f"/api/console/sessions/{session_id}/grant","POST")["url"]
+                # Prove expiry releases capacity without first redeeming or
+                # otherwise removing the expired grant through its URL.
+                replacement=wait(available_grant,timeout=2)
                 with urllib.request.urlopen(base+replacement,timeout=4) as response:
                     check(bool(response.read()),"expired grant did not release export capacity")
+            denied(expiring,"GET",404,auth=False)
             print("Expired grant released its export permit independently of viewers")
             proc.kill(); proc.wait(timeout=10)
             wait(lambda:not alive(fourth["root_pid"]) and not alive(listener["root_pid"]))
