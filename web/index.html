@@ -52,7 +52,8 @@
     <label for="port">Preferred dashboard port</label><input id="port" type="number" min="0" max="65535" required>
     <p id="port-status" class="muted" role="status"></p>
     <label class="check"><input id="debug" type="checkbox">Verbose diagnostics</label>
-    <p class="muted note">Port and diagnostic level changes apply on the next monitor start.</p>
+    <label for="terminal-retention">Terminal history budget (MiB)</label><input id="terminal-retention" type="number" min="16" max="1024" step="1" required>
+    <p class="muted note">The oldest inactive, unpinned sessions are reclaimed when space is needed. Each session retains at most 16 MiB. Port, diagnostic level and retention changes apply on the next monitor start.</p>
     <div class="form-actions"><span id="general-draft" class="muted" role="status"></span><button type="button" id="reload-settings">Discard / reload</button><button type="submit" class="primary">Save settings</button></div>
   </form>
   <section class="surface"><h3>Data location</h3><p id="config-location" class="path"></p></section>
@@ -83,8 +84,21 @@
 </section>
 <section id="diagnostics-panel" hidden aria-labelledby="log-title">
   <div class="section-title"><div><h2 id="log-title">Diagnostics</h2><p id="log-location" class="muted path"></p></div><div class="controls"><button id="monitor-log">Monitor log</button><button id="refresh-log">Refresh log</button><button id="copy-log">Copy log</button><button id="open-data" hidden>Open data folder</button></div></div>
-  <p class="muted note">Monitor log: 2 MiB current + 2 MiB previous. Application stdout/stderr is append-only; archive it while the application is stopped.</p>
+  <p class="muted note">Monitor log: 2 MiB current + 2 MiB previous. Managed terminal history is separately bounded; older unpinned sessions may be removed.</p>
+  <div class="surface"><label for="terminal-history">Terminal session history</label><select id="terminal-history"></select><p id="history-status" class="muted note" role="status"></p><p class="muted note">Select a retained session, including history of removed applications. Original legacy log files are not changed.</p></div>
+  <section id="legacy-section" class="surface" hidden><label for="legacy-history">Legacy original log files</label><select id="legacy-history"></select><p class="muted note">Original files are not included in terminal retention, changed or rendered as terminal history.</p><button id="legacy-download" type="button">Download original</button></section>
   <pre id="diagnostic-log" tabindex="0" aria-label="Recent log entries"></pre>
+  <div id="console-view" class="surface console-view" hidden>
+    <div class="section-title"><p id="console-status" class="muted" role="status">Not connected</p><div class="controls"><button id="console-follow" type="button" aria-pressed="true">Follow output</button><button id="console-download" type="button">Download transcript</button><button id="console-fullscreen" type="button">Full screen</button></div></div>
+    <div class="terminal-tools">
+      <form id="console-search-form" class="input-row"><input id="console-search" type="search" aria-label="Find in displayed terminal rows" placeholder="Find in displayed rows" maxlength="160"><button type="submit">Find next</button></form>
+      <div class="controls"><button id="console-zoom-out" type="button" aria-label="Decrease terminal text size">A−</button><button id="console-zoom-reset" type="button" aria-label="Reset terminal text size">100%</button><button id="console-zoom-in" type="button" aria-label="Increase terminal text size">A+</button></div>
+    </div>
+    <p id="console-search-status" class="muted note" role="status"></p>
+    <p id="console-process-state" class="muted note"></p>
+    <div id="console-terminal" role="region" aria-label="Read-only application terminal" tabindex="0"></div>
+    <p class="muted note">Read-only · 120 × 30 terminal · current or selected session · raw retained transcript download.</p>
+  </div>
 </section>
 <section id="about-panel" hidden aria-labelledby="about-heading">
   <h2 id="about-heading">About Process Monitor</h2>

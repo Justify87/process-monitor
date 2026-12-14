@@ -7,6 +7,12 @@ mod desktop;
 #[cfg(windows)]
 mod job;
 #[cfg(windows)]
+mod terminal;
+#[cfg(windows)]
+mod history;
+#[cfg(windows)]
+mod environment;
+#[cfg(windows)]
 mod manager;
 #[cfg(windows)]
 mod web;

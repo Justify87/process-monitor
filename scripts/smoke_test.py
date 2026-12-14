@@ -26,6 +26,78 @@ kernel.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
 def check(condition, message):
     if not condition: raise AssertionError(message)
 
+
+def terminal_data(response, marker, limit=65536):
+    received=bytearray()
+    expected=0
+    session=None
+    def exact(n):
+        result=bytearray()
+        while len(result)<n:
+            chunk=response.read(n-len(result))
+            check(bool(chunk),"stream ended before complete terminal frame")
+            result.extend(chunk)
+        return bytes(result)
+    while marker not in received:
+        header=exact(5)
+        kind=header[0];size=int.from_bytes(header[1:],"big")
+        check(size<=32768,"oversized terminal frame")
+        data=exact(size)
+        if kind==1:
+            check(len(data)==64,"invalid terminal session ID")
+            session=data;expected=0;received.clear()
+        elif kind==2:
+            check(session is not None and len(data)>=8,"data before session")
+            check(int.from_bytes(data[:8],"big")==expected,"terminal offset discontinuity")
+            received.extend(data[8:]);expected+=len(data)-8
+        elif kind==3:
+            raise AssertionError("unexpected terminal gap")
+        elif kind==4:
+            raise AssertionError("terminal ended before expected bytes")
+        elif kind!=5:
+            raise AssertionError("unknown terminal frame")
+        check(len(received)<limit,"missing terminal marker")
+    return bytes(received)
+
+def latest_terminal_status(response, expected_id):
+    def exact(n):
+        result=bytearray()
+        while len(result)<n:
+            chunk=response.read(n-len(result))
+            check(bool(chunk),"latest stream ended before status")
+            result.extend(chunk)
+        return bytes(result)
+    header=exact(5)
+    check(header[0]==1 and int.from_bytes(header[1:],"big")==64,"missing latest session identity")
+    check(exact(64).decode()==expected_id,"latest session identity mismatch")
+    header=exact(5)
+    size=int.from_bytes(header[1:],"big")
+    check(header[0]==5 and size<=32763,"missing latest session status")
+    return exact(size).decode("utf-8")
+
+def finite_terminal(response, session_id):
+    raw=response.read(17*1024*1024)
+    check(len(raw)<17*1024*1024,"finite terminal replay exceeds limit")
+    offset=0;pos=0;out=bytearray();started=False;ended=False
+    while pos<len(raw):
+        check(len(raw)-pos>=5,"truncated frame header")
+        kind=raw[pos];size=int.from_bytes(raw[pos+1:pos+5],"big");pos+=5
+        check(size<=32763 and len(raw)-pos>=size,"invalid frame length")
+        payload=raw[pos:pos+size];pos+=size
+        check(not ended,"frame after terminal end")
+        if kind==1:
+            check(not started and payload.decode()==session_id,"historical session switched")
+            started=True
+        elif kind==2:
+            check(started and len(payload)>=8 and int.from_bytes(payload[:8],"big")==offset,"invalid replay offset")
+            out.extend(payload[8:]);offset+=len(payload)-8
+        elif kind==4:
+            check(size==0 and started,"invalid end");ended=True
+        elif kind==5:pass
+        else:raise AssertionError("unexpected historical gap or frame")
+    check(started and ended,"historical replay did not finalize")
+    return bytes(out)
+
 def wait(fn, timeout=30):
     deadline = time.monotonic() + timeout
     last = None
@@ -97,16 +169,47 @@ def smoke(exe):
         token = secrets.token_hex(32)
         system = Path(os.environ["SystemRoot"]) / "System32"
         script = root / "listener.py"
-        script.write_text("import socket,time,sys\ns=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1);s.bind(('127.0.0.1',int(sys.argv[1])));s.listen();time.sleep(180)\n")
+        script.write_text("import socket,time,sys,ctypes,os\nassert os.environ['PM_TEST_ENV']=='test-雪', 'child environment override missing'\nassert all(stream.isatty() for stream in (sys.stdin,sys.stdout,sys.stderr)), 'not all three standard handles belong to a console'\nctypes.windll.kernel32.GetConsoleWindow.restype=ctypes.c_void_p\nctypes.windll.user32.IsWindowVisible.argtypes=[ctypes.c_void_p]\nassert not ctypes.windll.user32.IsWindowVisible(ctypes.windll.kernel32.GetConsoleWindow()), 'visible console'\nprint('CONPTY Unicode: \\u00fc \\u96ea \\U0001f680', flush=True)\nprint('CONPTY_STDERR_ONLY_MARKER', file=sys.stderr, flush=True)\ns=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1);s.bind(('127.0.0.1',int(sys.argv[1])));s.listen();time.sleep(180)\n", encoding="utf-8")
         def app(id, program, cwd, args, retry):
             return dict(id=id, name=id, program=str(program), cwd=str(cwd), args=args, autostart=True, autorestart=retry)
         entries = [app("ping", system/"PING.EXE", system, ["-n","120","127.0.0.1"], True),
                    app("listener", sys.executable, root, [str(script), str(listener_port)], False)]
+        pause_script=root/"pause.cmd"
+        pause_script.write_text("@echo off\necho CMD_PAUSE_READY\npause >nul\necho CMD_PAUSE_RETURNED\nping -n 120 127.0.0.1 >nul\n",encoding="ascii")
+        input_script=root/"input.py"
+        input_script.write_text("""import ctypes,sys,time
+from ctypes import wintypes
+mode=sys.argv[1]
+print('INPUT_READY',flush=True)
+if mode=='python':
+    try:
+        value=input()
+        print('UNEXPECTED_INPUT',flush=True)
+    except EOFError:
+        print('INPUT_EOF',flush=True)
+else:
+    k=ctypes.WinDLL('kernel32',use_last_error=True)
+    k.GetStdHandle.restype=wintypes.HANDLE
+    k.ReadConsoleW.argtypes=[wintypes.HANDLE,wintypes.LPVOID,wintypes.DWORD,ctypes.POINTER(wintypes.DWORD),wintypes.LPVOID]
+    k.ReadConsoleW.restype=wintypes.BOOL
+    buf=ctypes.create_unicode_buffer(32);count=wintypes.DWORD()
+    ok=k.ReadConsoleW(k.GetStdHandle(-10),buf,len(buf),ctypes.byref(count),None)
+    print('UNEXPECTED_INPUT' if count.value else 'CONSOLE_EMPTY_RETURN',flush=True)
+time.sleep(180)
+""",encoding="utf-8")
+        entries.extend([{**app("pause",pause_script,root,[],False),"autostart":False},
+                        {**app("python-input",sys.executable,root,[str(input_script),"python"],False),"autostart":False},
+                        {**app("console-input",sys.executable,root,[str(input_script),"console"],False),"autostart":False}])
         rows = [f"port={p}", f'token="{token}"']
         for entry in entries:
             rows.append("[[process]]")
             for k,v in entry.items(): rows.append(f"{k}={json.dumps(v,ensure_ascii=False)}")
+            if entry["id"]=="listener": rows.append('env = { PM_TEST_ENV = "test-雪" }')
         config.write_text("\n".join(rows)+"\n", encoding="utf-8")
+        legacy=root/"logs"/"process-old.log"
+        legacy.parent.mkdir()
+        original=b"legacy\x00\xff\r\n\x1b[31m"
+        legacy.write_bytes(original)
         base=f"http://127.0.0.1:{p}"
         def api(path, method="GET", body=None, auth=True, origin=None):
             headers={"Authorization":"Bearer "+token} if auth else {}
@@ -130,9 +233,16 @@ def smoke(exe):
         def listener_ready():
             with socket.create_connection(("127.0.0.1",listener_port),timeout=.5): return True
         def act(action,id="ping"): return api(f"/api/processes/{id}/{action}","POST")
+        # Exercise the documented Windows implicit standard-handle duplication
+        # edge case explicitly. Never depend on the CI shell's redirection.
+        parent_output=root/"monitor-stdio.txt"
+        def launch_monitor():
+            with parent_output.open("ab",buffering=0) as redirected:
+                return subprocess.Popen([str(exe),"run",str(config)],stdin=subprocess.DEVNULL,
+                    stdout=redirected,stderr=redirected)
         proc=None
         try:
-            proc=subprocess.Popen([str(exe),"run",str(config)])
+            proc=launch_monitor()
             first=running("ping"); listener=running("listener"); wait(listener_ready)
             denied("/api/settings","GET",401,auth=False)
             denied("/api/settings","GET",403,origin="http://example.org")
@@ -140,10 +250,78 @@ def smoke(exe):
             with urllib.request.urlopen(base+"/",timeout=3) as response: check(b"Process Monitor" in response.read(),"dashboard missing")
             settings=api("/api/settings")
             check("token" not in settings,"token leaked")
-            denied("/api/processes/unknown/log","GET",404)
-            denied("/api/processes/ping/log","GET",401,auth=False)
-            check(isinstance(api("/api/processes/ping/log"),str),"process log not readable")
+            check(settings["terminal_retention_mib"]==256,"legacy configuration default retention missing")
+            denied("/api/console/legacy","GET",401,auth=False)
+            denied("/api/console/sessions","GET",403,origin="http://example.org")
+            check(api("/api/console/legacy")==[{"name":"process-old.log","bytes":len(original)}],"legacy inventory incorrect")
+            grant=api("/api/console/legacy/process-old.log/grant","POST")["url"]
+            with urllib.request.urlopen(base+grant,timeout=4) as response:
+                check(response.read()==original,"legacy download changed original bytes")
+            denied(grant,"GET",404,auth=False)
+            denied("/api/console/legacy/not-a-log/grant","POST",404)
+            check(legacy.read_bytes()==original,"legacy bytes changed")
+            denied("/api/processes/ping/console","GET",401,auth=False)
+            denied("/api/processes/unknown/console","GET",404)
+            denied("/api/processes/ping/console/download","GET",401,auth=False)
+            denied("/api/processes/ping/console/input","POST",404,body={"text":"fixture"})
+            denied("/api/console/legacy/%2e%2e%2foutside.log/grant","POST",404)
+            end=time.monotonic()+10
+            while time.monotonic()<end:
+                with urllib.request.urlopen(urllib.request.Request(base+"/api/processes/listener/console/download",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
+                    transcript=response.read().decode("utf-8",errors="replace")
+                if "CONPTY Unicode:" in transcript and "\U0001f680" in transcript and "CONPTY_STDERR_ONLY_MARKER" in transcript: break
+                time.sleep(.1)
+            check("CONPTY Unicode:" in transcript and "\U0001f680" in transcript,"native Unicode console output missing")
+            with urllib.request.urlopen(urllib.request.Request(base+"/api/processes/listener/console/download",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
+                data=response.read()
+                check("CONPTY Unicode: \u00fc \u96ea \U0001f680".encode("utf-8") in data,"download lost native Unicode bytes")
+                check(b"CONPTY_STDERR_ONLY_MARKER" in data,"native stderr did not reach ConPTY")
+            leaked=parent_output.read_bytes()
+            check(b"CONPTY Unicode:" not in leaked and b"CONPTY_STDERR_ONLY_MARKER" not in leaked,
+                "managed application stdout/stderr escaped into redirected monitor output")
+            endpoint=base+"/api/processes/listener/console"
+            def viewer():
+                return urllib.request.urlopen(urllib.request.Request(endpoint,headers={"Authorization":"Bearer "+token}),timeout=4)
+            # One viewer initially does not consume output; the other observes
+            # the same ordered bytes independently.
+            with viewer() as slow, viewer() as response:
+                terminal_data(response,"CONPTY Unicode: \u00fc \u96ea \U0001f680".encode("utf-8"))
+                terminal_data(slow,"CONPTY Unicode: \u00fc \u96ea \U0001f680".encode("utf-8"))
+            session=wait(lambda:next((r for r in api("/api/console/sessions") if r["app_id"]=="listener"),None))
+            session_id=session["id"]
+            grant=api(f"/api/console/sessions/{session_id}/grant","POST")["url"]
+            with urllib.request.urlopen(base+grant,timeout=4) as response:
+                check(response.read().startswith(data),"native download grant altered earlier retained prefix")
+            denied(grant,"GET",404,auth=False)
+            denied(f"/api/console/sessions/{session_id}/grant","POST",401,auth=False)
+            denied("/api/console/sessions/invalid/stream","GET",404)
+            # Exhaust the shared viewer budget with real open live streams.
+            # Close one and prove a new viewer can be admitted within 2 s.
+            import contextlib
+            with contextlib.ExitStack() as stack:
+                views=[stack.enter_context(viewer()) for _ in range(8)]
+                denied("/api/processes/listener/console","GET",429)
+                denied(f"/api/console/sessions/{session_id}/grant","POST",429)
+                views[0].close()
+                def available_view():
+                    try: return viewer()
+                    except urllib.error.HTTPError as e:
+                        check(e.code==429,"unexpected viewer admission status")
+                        return None
+                with wait(available_view,timeout=2) as replacement:
+                    terminal_data(replacement,"CONPTY Unicode: \u00fc \u96ea \U0001f680".encode("utf-8"))
+            # A grant holds a real file and permit and expires without redemption.
+            def available_grant():
+                try: return api(f"/api/console/sessions/{session_id}/grant","POST")["url"]
+                except urllib.error.HTTPError as e:
+                    check(e.code==429,"unexpected grant admission status")
+                    return None
+            expiring=wait(available_grant,timeout=2)
+            deadline=time.monotonic()+31
+            print("Native ConPTY, redirected parent stdio isolation, all three native console handles, invisible console, UTF-8 download, running history, eight-viewer admission, one-use grants and original legacy bytes verified")
             bad={k:settings[k] for k in ("instance","revision","port","debug","process")}
+            denied("/api/settings","PUT",400,body={**bad,"terminal_retention_mib":15})
+            denied("/api/settings","PUT",400,body={**bad,"terminal_retention_mib":1025})
             bad["process"]=json.loads(json.dumps(bad["process"]))
             bad["process"][0]["name"]="changed while running"
             denied("/api/settings","PUT",400,body=bad)
@@ -155,6 +333,39 @@ def smoke(exe):
             third=running("ping",second["root_pid"]); check(not alive(second["root_pid"]),"old root survived restart")
             act("stop"); wait(lambda:find("ping").get("phase")=="stopped")
             time.sleep(6); check(find("ping")["phase"]=="stopped","stop triggered retry")
+            history=next(r for r in api("/api/console/sessions") if r["app_id"]=="ping")
+            session_id=history["id"]
+            check(history["recording"]=="complete","normal stop failed to finalize transcript")
+            with urllib.request.urlopen(urllib.request.Request(base+"/api/processes/ping/console",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
+                status=latest_terminal_status(response,session_id)
+                check(status.startswith("Ended"),"finalized latest terminal status: "+status)
+            with urllib.request.urlopen(urllib.request.Request(base+f"/api/console/sessions/{session_id}/stream",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
+                replay=finite_terminal(response,session_id)
+            grant=api(f"/api/console/sessions/{session_id}/grant","POST")["url"]
+            with urllib.request.urlopen(base+grant,timeout=4) as response:
+                downloaded=response.read()
+                check(downloaded==replay,"finite historical replay differs from exact download")
+                import hashlib
+                print("Historical snapshot bytes and SHA-256:",len(replay),hashlib.sha256(downloaded).hexdigest())
+            # Test actual unattended stdin behavior without manufacturing input.
+            # Both EOF/empty return and an unsupported blocked prompt are valid;
+            # arbitrary input and inability to stop are not.
+            for app_id,marker in (("pause",b"CMD_PAUSE_READY"),("python-input",b"INPUT_READY"),("console-input",b"INPUT_READY")):
+                act("start",app_id); row=running(app_id)
+                with urllib.request.urlopen(urllib.request.Request(base+f"/api/processes/{app_id}/console",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
+                    terminal_data(response,marker)
+                time.sleep(.3)
+                check(find(app_id)["phase"]=="running",f"{app_id} unexpectedly exited")
+                start=time.monotonic();act("stop",app_id)
+                wait(lambda:find(app_id)["phase"]=="stopped",timeout=10)
+                check(time.monotonic()-start<=10 and not alive(row["root_pid"]),f"{app_id} could not be stopped")
+                record=next(r for r in api("/api/console/sessions") if r["app_id"]==app_id)
+                with urllib.request.urlopen(urllib.request.Request(base+f"/api/console/sessions/{record['id']}/stream",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
+                    output=finite_terminal(response,record["id"])
+                check(marker in output and b"UNEXPECTED_INPUT" not in output,"unattended input contract failed")
+                outcome=next((x.decode() for x in (b"CMD_PAUSE_RETURNED",b"INPUT_EOF",b"CONSOLE_EMPTY_RETURN") if x in output),"blocked until explicit stop")
+                print(f"Native unattended {app_id}: {outcome}; explicit stop completed")
+            # Keep the expiry measurement concurrent with other smoke work.
             update={k:settings[k] for k in ("instance","revision","port","process")}
             update["process"]=json.loads(json.dumps(update["process"]))
             update["process"][0]["name"]="Ping edited"
@@ -165,19 +376,72 @@ def smoke(exe):
             denied("/api/settings","PUT",409,body=wrong_instance)
             check(find("listener")["root_pid"]==listener["root_pid"],"unchanged process replaced")
             check(find("ping")["phase"]=="stopped","edit unexpectedly started process")
+            check(any(r["id"]==session_id and r["app_id"]=="ping" for r in api("/api/console/sessions")),"edit lost immutable session identity")
             denied("/api/settings","PUT",409,body=update)
             check("Ping edited" in config.read_text(encoding="utf-8"),"edit not persisted")
             check("settings saved" in api("/api/diagnostics"),"diagnostic event missing")
             act("start"); fourth=running("ping")
+            while (remaining:=deadline-time.monotonic())>0: time.sleep(remaining)
+            denied(expiring,"GET",404,auth=False)
+            with contextlib.ExitStack() as stack:
+                for _ in range(8): stack.enter_context(viewer())
+                denied("/api/processes/listener/console","GET",429)
+            print("Expired grant released its shared viewer permit")
             proc.kill(); proc.wait(timeout=10)
             wait(lambda:not alive(fourth["root_pid"]) and not alive(listener["root_pid"]))
-            proc=subprocess.Popen([str(exe),"run",str(config)])
+            proc=launch_monitor()
             fourth=running("ping"); listener=running("listener"); wait(listener_ready)
             check(find("ping")["name"]=="Ping edited","saved settings not restored")
-            try: api("/api/quit","POST")
-            except OSError: pass
+            # Exercise repeated complete generation ownership on a real stable
+            # executable. Keep actual process handles until each exit is observed.
+            def listener_stop(row):
+                handle=kernel.OpenProcess(0x100000,False,row["root_pid"])
+                check(bool(handle),"cannot retain listener process handle")
+                try:
+                    act("stop","listener")
+                    wait(lambda:find("listener").get("editable"))
+                    check(kernel.WaitForSingleObject(handle,0)==0,"previous generation survived finalization")
+                finally:kernel.CloseHandle(handle)
+            listener_stop(listener)
+            count_handles=kernel.GetProcessHandleCount
+            count_handles.argtypes=[wintypes.HANDLE,ctypes.POINTER(wintypes.DWORD)]
+            count_handles.restype=wintypes.BOOL
+            monitor_handle=kernel.OpenProcess(0x1000,False,proc.pid)
+            check(bool(monitor_handle),"cannot query monitor handles")
+            def handle_count():
+                samples=[]
+                for _ in range(3):
+                    time.sleep(.2)
+                    count=wintypes.DWORD()
+                    check(count_handles(monitor_handle,ctypes.byref(count)),"handle count failed")
+                    samples.append(count.value)
+                return min(samples)
+            try:
+                # Warm existing supervisor and HTTP thread pool before baseline.
+                for _ in range(2):
+                    act("start","listener");listener=running("listener");wait(listener_ready);listener_stop(listener)
+                before=handle_count()
+                for _ in range(20):
+                    act("start","listener");listener=running("listener");wait(listener_ready);listener_stop(listener)
+                after=handle_count()
+                print(f"20 finalized native generations: monitor handles before={before} after={after}")
+                check(after<=before,"monitor handles grew across finalized generations")
+            finally:kernel.CloseHandle(monitor_handle)
+            act("start","listener");listener=running("listener");wait(listener_ready)
+            # An idle live HTTP stream must not retain its connection through
+            # shutdown, even before native owned-process teardown completes.
+            import http.client
+            with urllib.request.urlopen(urllib.request.Request(endpoint,headers={"Authorization":"Bearer "+token}),timeout=2) as response:
+                terminal_data(response,b"CONPTY_STDERR_ONLY_MARKER")
+                started=time.monotonic()
+                try: api("/api/quit","POST")
+                except OSError: pass
+                try: response.read(65536)
+                except (http.client.IncompleteRead,ConnectionResetError,ConnectionAbortedError): pass
+                check(time.monotonic()-started<=2,"live stream did not cancel within two seconds of shutdown")
             check(proc.wait(timeout=15)==0,"UI exit failed")
             check(not alive(fourth["root_pid"]) and not alive(listener["root_pid"]),"child survived UI exit")
+            check(legacy.read_bytes()==original,"legacy original changed during lifecycle or restart")
             print("Foreground smoke passed")
         finally:
             if proc and proc.poll() is None: proc.kill(); proc.wait(timeout=10)
@@ -246,7 +510,7 @@ def protected_service_smoke(exe):
     protected_object(staged)
     try:
         protected_object(staged/child_name,(system/"PING.EXE").read_bytes())
-        protected_object(script,('@echo off\r\nstart "" /b "'+str(staged/child_name)+'" -n 120 127.0.0.1\r\n').encode("ascii"))
+        protected_object(script,('@echo off\r\necho SERVICE_CONPTY_READY\r\nstart "" /b "'+str(staged/child_name)+'" -n 120 127.0.0.1\r\n').encode("ascii"))
         protected_object(image,exe.read_bytes())
         writable_parent=staged/"sibling-creation"
         protected_object(writable_parent,allow_sibling_creation=True)
@@ -351,6 +615,8 @@ def protected_service_smoke(exe):
         wait(lambda:service_state()==4)
         wait(child)
         initial_child=wait(owned_child)
+        with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{fixed_port}/api/processes/child/console",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
+            terminal_data(response,b"SERVICE_CONPTY_READY")
         try:api("/api/settings",credential=tomllib.loads(source.read_text(encoding="utf-8"))["token"])
         except urllib.error.HTTPError as e:check(e.code==401,"import token was not rejected")
         else:raise AssertionError("import token authenticated to service")
@@ -359,6 +625,8 @@ def protected_service_smoke(exe):
         api("/api/processes/child/stop","POST")
         wait(lambda:api("/api/processes")[0]["active_processes"]==0)
         ended(initial_child)
+        # Tree exit does not imply the native console has finished draining.
+        wait(lambda:api("/api/processes")[0]["editable"])
         settings=api("/api/settings")
         update={k:settings[k] for k in ("instance","revision","port","debug","process")}
         update["process"][0]["program"]=str(exe)
@@ -368,6 +636,12 @@ def protected_service_smoke(exe):
         else:raise AssertionError("unprotected service workload accepted")
         check(actual_config.read_bytes()==before,"rejected service change altered config")
         update["process"][0]["program"]=str(script)
+        update["process"][0]["env"]={"PATH":str(staged)}
+        try:api("/api/settings","PUT",update)
+        except urllib.error.HTTPError as e:check(e.code==400,"service override not rejected")
+        else:raise AssertionError("unsafe service environment override accepted")
+        check(actual_config.read_bytes()==before,"rejected service override altered config")
+        del update["process"][0]["env"]
         update["process"][0]["name"]="Persisted child"
         api("/api/settings","PUT",update)
         api("/api/processes/child/start","POST")
@@ -419,13 +693,17 @@ def measure_idle(proc, exe):
     try:
         time.sleep(5)
         start=time.monotonic();before=sample()
-        time.sleep(60)
+        # Meet the actual measured 60-second interval even if Windows wakes
+        # a relative sleep just before its deadline. Do not relax the gate.
+        deadline=start+60
+        while (remaining:=deadline-time.monotonic())>0:
+            time.sleep(remaining)
         after=sample();elapsed=time.monotonic()-start
         result=dict(mode="silent native tray, zero configured applications, no launched browser",
             warmup_seconds=5,elapsed_seconds=elapsed,logical_processors=os.cpu_count(),
             cpu_one_core_percent=100*(after["cpu_seconds"]-before["cpu_seconds"])/elapsed,
             before=before,after=after,sha256=hashlib.sha256(exe.read_bytes()).hexdigest())
-        check(elapsed>=60 and result["cpu_one_core_percent"]>=0,"invalid idle measurement")
+        check(elapsed>=60 and result["cpu_one_core_percent"]>=0,f"invalid idle measurement: {result}")
         (Path("target")/"idle-footprint.json").write_text(json.dumps(result,indent=2),encoding="utf-8")
         print("Native idle footprint:",json.dumps(result))
     finally:kernel.CloseHandle(handle)

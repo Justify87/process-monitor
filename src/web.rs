@@ -19,7 +19,9 @@ struct App {
     localhost: String,
     state: Mutex<Option<SettingsState>>,
     config_path: PathBuf,
-    logs: PathBuf,
+    history: Arc<crate::history::History>,
+    viewers: Arc<tokio::sync::Semaphore>,
+    grants: Mutex<std::collections::HashMap<String, DownloadGrant>>,
     shutdown: tokio::sync::watch::Sender<bool>,
     mode: Mode,
     picker: Option<crate::picker::Client>,
@@ -39,6 +41,7 @@ struct Settings {
     log_path: PathBuf,
     active_port: u16,
     debug: bool,
+    terminal_retention_mib: u64,
     process: Vec<ProcessConfig>,
     can_quit: bool,
     desktop: bool,
@@ -52,6 +55,8 @@ struct SettingsUpdate {
     port: u16,
     #[serde(default)]
     debug: bool,
+    #[serde(default)]
+    terminal_retention_mib: Option<u64>,
     process: Vec<ProcessConfig>,
 }
 type Shared = Arc<App>;
@@ -76,7 +81,7 @@ async fn guard(State(app): State<Shared>, req: Request, next: Next) -> Response 
     });
     let mut response = if !host_ok || !origin_ok {
         (StatusCode::FORBIDDEN, "local origin required").into_response()
-    } else if req.uri().path().starts_with("/api/") &&
+    } else if req.uri().path().starts_with("/api/") && !is_download_grant(&req) &&
         !req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "))
             .is_some_and(|v| same_token(v.as_bytes(), app.token.as_bytes()) || same_token(v.as_bytes(), app.session_token.as_bytes()))
     {
@@ -86,7 +91,7 @@ async fn guard(State(app): State<Shared>, req: Request, next: Next) -> Response 
     };
     let h = response.headers_mut();
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"));
+    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'none'; script-src 'self'; style-src 'self'; style-src-elem 'self' 'unsafe-inline'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"));
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
@@ -102,6 +107,8 @@ async fn about() -> Json<About> {
 async fn index() -> Html<&'static str> { Html(include_str!("../web/index.html")) }
 async fn js() -> impl IntoResponse { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../web/app.js")) }
 async fn css() -> impl IntoResponse { ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], include_str!("../web/style.css")) }
+async fn xterm_js() -> impl IntoResponse { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../web/vendor/xterm.js")) }
+async fn xterm_css() -> impl IntoResponse { ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], include_str!("../web/vendor/xterm.css")) }
 async fn logo() -> impl IntoResponse { ([(header::CONTENT_TYPE, "image/svg+xml")], include_str!("../assets/process-monitor.svg")) }
 
 async fn list(State(app): State<Shared>) -> Response {
@@ -128,7 +135,7 @@ async fn action(State(app): State<Shared>, RoutePath((id, action)): RoutePath<(S
 
 fn settings_view(app: &App, state: &SettingsState) -> Settings {
     Settings { instance: state.instance.clone(), revision: state.revision, port: state.config.port, config_path: app.config_path.clone(),
-        log_path: app.config_path.with_file_name("monitor.log"), active_port: app.active_port, debug: state.config.debug, process: state.config.process.clone(),
+        log_path: app.config_path.with_file_name("monitor.log"), active_port: app.active_port, debug: state.config.debug, terminal_retention_mib: state.config.terminal_retention_mib, process: state.config.process.clone(),
         can_quit: app.mode.can_quit(), desktop: app.mode.desktop(), separate_desktop: app.mode.separate() }
 }
 
@@ -138,10 +145,13 @@ async fn get_settings(State(app): State<Shared>) -> Response {
     Json(settings_view(&app, state)).into_response()
 }
 
-fn apply_settings(state: &mut SettingsState, update: SettingsUpdate, path: &Path, logs: &Path, service: bool) -> Result<()> {
-    let candidate = Config { port: update.port, token: state.config.token.clone(), debug: update.debug, process: update.process };
+fn apply_settings(state: &mut SettingsState, update: SettingsUpdate, path: &Path, history: &Arc<crate::history::History>, service: bool) -> Result<()> {
+    let candidate = Config { port: update.port, token: state.config.token.clone(), debug: update.debug, terminal_retention_mib: update.terminal_retention_mib.unwrap_or(state.config.terminal_retention_mib), process: update.process };
     candidate.validate()?;
     for p in &candidate.process {
+        if !state.config.process.iter().any(|old| old.id == p.id) {
+            anyhow::ensure!(!history.contains_app(&p.id), "A removed application identity cannot be reused while terminal history exists; create a new application.");
+        }
         if service { crate::service_security::workload(p)?; }
         if !state.config.process.iter().any(|old| old == p) {
             anyhow::ensure!(p.program.is_file(), "{}: application file not found.", p.name);
@@ -160,7 +170,7 @@ fn apply_settings(state: &mut SettingsState, update: SettingsUpdate, path: &Path
     state.entries = candidate.process.iter().map(|p| {
         if let Some(i) = previous.iter().position(|e| e.config() == p) {
             previous.swap_remove(i)
-        } else { Entry::new_idle(p.clone(), logs).for_service(service) }
+        } else { Entry::new_idle(p.clone(), history.clone()).for_service(service) }
     }).collect();
     state.config = candidate;
     state.revision += 1;
@@ -182,7 +192,7 @@ async fn save_settings(State(app): State<Shared>, Json(update): Json<SettingsUpd
         && std::net::TcpListener::bind(("127.0.0.1", update.port)).is_err() {
         return (StatusCode::BAD_REQUEST, "The selected port is already in use. Choose another.").into_response();
     }
-    if let Err(e) = apply_settings(state, update, &app.config_path, &app.logs, app.mode == Mode::Service) {
+    if let Err(e) = apply_settings(state, update, &app.config_path, &app.history, app.mode == Mode::Service) {
         return (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response();
     }
     Json(settings_view(&app, state)).into_response()
@@ -206,9 +216,292 @@ fn tail_log(path: &Path) -> Response {
     }
 }
 
+// Wire format: type (u8), payload length (u32 big-endian), payload.
+// 1 session identity, 2 data (u64 byte offset + VT), 3 gap (u64 next offset),
+// 4 end, 5 status. Control messages never enter the raw transcript or parser.
+const FRAME_LIMIT: usize = 32768 - 5;
+fn frame(kind: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5 + payload.len());
+    out.push(kind);
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+fn data_frame(offset: u64, bytes: &[u8]) -> Vec<u8> {
+    let mut data = Vec::with_capacity(8 + bytes.len());
+    data.extend_from_slice(&offset.to_be_bytes());
+    data.extend_from_slice(bytes);
+    frame(2, &data)
+}
+fn current_output(app: &App, id: &str) -> Option<tokio::sync::watch::Receiver<crate::terminal::OutputState>> {
+    let guard = app.state.lock().ok()?;
+    let state = guard.as_ref()?;
+    Some(state.entries.iter().find(|e| e.id() == id)?.terminal())
+}
+async fn pinned_file(history: Arc<crate::history::History>, id: String) -> std::io::Result<(crate::history::Pin, tokio::fs::File)> {
+    let (pin, file) = tokio::task::spawn_blocking(move || {
+        history.pin(&id).map_err(std::io::Error::other)
+    }).await.map_err(std::io::Error::other)??;
+    Ok((pin, tokio::fs::File::from_std(file)))
+}
+struct ConsoleFeed {
+    history: Arc<crate::history::History>,
+    latest: Option<tokio::sync::watch::Receiver<crate::terminal::OutputState>>,
+    initial: Option<crate::history::Session>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+    _viewer: tokio::sync::OwnedSemaphorePermit,
+    session: Option<String>,
+    offset: u64,
+    opened: Option<(crate::history::Pin, tokio::fs::File)>,
+    status: String,
+    ended: bool,
+}
+impl ConsoleFeed {
+    async fn next(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+        use crate::terminal::ReadWindow;
+        use std::io::{Error, SeekFrom};
+        loop {
+            if *self.shutdown.borrow() { return Ok(None); }
+            let state = self.latest.as_mut().map(|r| r.borrow_and_update().clone());
+            let live = state.as_ref().filter(|s| s.session_id.is_some());
+            let id = live.and_then(|s| s.session_id.clone()).or_else(|| self.initial.as_ref().map(|s| s.id.clone()));
+            if self.session != id {
+                self.session = id;
+                self.offset = 0;
+                self.opened = None;
+                self.status.clear();
+                self.ended = false;
+                if let Some(id) = &self.session { return Ok(Some(frame(1, id.as_bytes()))); }
+            }
+            let (committed, ended, status) = if let Some(s) = live {
+                let lifecycle = if s.finalized { "Ended" } else if s.ended { "Finishing recording" } else { "Live" };
+                let detail = if s.error.is_some() { " · capture failed" } else if s.recording_error.is_some() { " · partial recording" } else { " · read-only" };
+                (s.committed, s.finalized, format!("{lifecycle}{detail}"))
+            } else if let Some(s) = &self.initial {
+                (s.committed, true, if s.recording == crate::history::Recording::Complete {
+                    "Ended · retained history".into()
+                } else { "Historical snapshot · partial or unfinished recording".into() })
+            } else { (0, false, "No terminal session yet".into()) };
+            if self.status != status {
+                self.status = status;
+                return Ok(Some(frame(5, self.status.as_bytes())));
+            }
+            // Prefer bytes still in the shared native window: live viewers
+            // never need to wait for the filesystem when those bytes are present.
+            let mut gap = None;
+            if let Some(capture) = live.and_then(|s| s.capture.as_ref()) {
+                match capture.read(self.offset) {
+                    ReadWindow::Data(bytes, skip) => {
+                        self.opened = None;
+                        let output = data_frame(self.offset, &bytes[skip..]);
+                        self.offset += (bytes.len() - skip) as u64;
+                        return Ok(Some(output));
+                    }
+                    ReadWindow::Gap(next) => { gap = Some(next); }
+                    ReadWindow::Pending | ReadWindow::End => {}
+                }
+            }
+            if self.offset < committed {
+                if self.opened.is_none() {
+                    let id = self.session.clone().ok_or_else(|| Error::other("missing session"))?;
+                    let (pin, mut file) = pinned_file(self.history.clone(), id).await?;
+                    file.seek(SeekFrom::Start(self.offset)).await?;
+                    self.opened = Some((pin, file));
+                }
+                let (_, file) = self.opened.as_mut().unwrap();
+                let mut bytes = vec![0u8; (committed - self.offset).min((FRAME_LIMIT - 8) as u64) as usize];
+                file.read_exact(&mut bytes).await?;
+                let output = data_frame(self.offset, &bytes);
+                self.offset += bytes.len() as u64;
+                return Ok(Some(output));
+            }
+            self.opened = None;
+            if let Some(next) = gap {
+                if self.latest.as_ref().is_some_and(|r| r.borrow().committed > self.offset) { continue; }
+                self.offset = next;
+                return Ok(Some(frame(3, &next.to_be_bytes())));
+            }
+            if ended && !self.ended {
+                self.ended = true;
+                return Ok(Some(frame(4, &[])));
+            }
+            if let Some(latest) = self.latest.as_mut() {
+                tokio::select! {
+                    changed = latest.changed() => if changed.is_err() { return Ok(None); },
+                    _ = self.shutdown.changed() => return Ok(None),
+                }
+            } else { return Ok(None); }
+        }
+    }
+}
+async fn history_status(State(app): State<Shared>) -> Response {
+    let history = app.history.clone();
+    match tokio::task::spawn_blocking(move || history.status()).await {
+        Ok(status) => Json(status).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+async fn inventory(State(app): State<Shared>) -> Response {
+    let history = app.history.clone();
+    match tokio::task::spawn_blocking(move || history.sessions()).await {
+        Ok(sessions) => Json(sessions).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+fn feed_response(feed: ConsoleFeed) -> Response {
+    let stream = futures_util::stream::unfold(Some(feed), |feed| async move {
+        let mut feed = feed?;
+        match feed.next().await {
+            Ok(Some(bytes)) => Some((Ok(bytes), Some(feed))),
+            Ok(None) => None,
+            Err(e) => Some((Err(e), None)),
+        }
+    });
+    ([(header::CONTENT_TYPE, "application/octet-stream")], axum::body::Body::from_stream(stream)).into_response()
+}
+async fn console_stream(State(app): State<Shared>, RoutePath(id): RoutePath<String>) -> Response {
+    let Some(latest) = current_output(&app, &id) else { return StatusCode::NOT_FOUND.into_response(); };
+    let Ok(viewer) = app.viewers.clone().try_acquire_owned() else { return StatusCode::TOO_MANY_REQUESTS.into_response(); };
+    let history = app.history.clone();
+    let has_current = latest.borrow().session_id.is_some();
+    let initial = if !has_current {
+        let history = history.clone();
+        tokio::task::spawn_blocking(move || history.sessions().into_iter().find(|s| s.app_id == id)).await.ok().flatten()
+    } else { None };
+    feed_response(ConsoleFeed { history, latest: Some(latest), initial, shutdown: app.shutdown.subscribe(),
+        _viewer: viewer, session: None, offset: 0, opened: None, status: String::new(), ended: false })
+}
+async fn history_stream(State(app): State<Shared>, RoutePath(id): RoutePath<String>) -> Response {
+    let Ok(viewer) = app.viewers.clone().try_acquire_owned() else { return StatusCode::TOO_MANY_REQUESTS.into_response(); };
+    let Ok((pin, file)) = pinned_file(app.history.clone(), id.clone()).await else { return StatusCode::NOT_FOUND.into_response(); };
+    let initial = pin.meta.clone();
+    // Pin the exact historical file before sending a response. The first
+    // session frame is emitted separately; replay never switches generations.
+    let feed = ConsoleFeed { history: app.history.clone(), latest: None, initial: Some(initial), shutdown: app.shutdown.subscribe(),
+        _viewer: viewer, session: Some(id.clone()), offset: 0, opened: Some((pin, file)), status: String::new(), ended: false };
+    let first = futures_util::stream::once(async move { Ok::<_, std::io::Error>(frame(1, id.as_bytes())) });
+    let rest = futures_util::stream::unfold(Some(feed), |feed| async move {
+        let mut feed = feed?;
+        match feed.next().await {
+            Ok(Some(bytes)) => Some((Ok(bytes), Some(feed))),
+            Ok(None) => None,
+            Err(e) => Some((Err(e), None)),
+        }
+    });
+    use futures_util::StreamExt;
+    ([(header::CONTENT_TYPE, "application/octet-stream")], axum::body::Body::from_stream(first.chain(rest))).into_response()
+}
+
+fn live_committed(app: &App, id: &str) -> Option<u64> {
+    let guard = app.state.lock().ok()?;
+    let state = guard.as_ref()?;
+    state.entries.iter().find_map(|e| {
+        let receiver = e.terminal();
+        let s = receiver.borrow();
+        (s.session_id.as_deref() == Some(id)).then_some(s.committed)
+    })
+}
+struct DownloadFile {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    _pin: Option<crate::history::Pin>,
+    file: tokio::fs::File,
+    len: u64,
+    name: String,
+}
+async fn prepare_download(app: &App, id: String, requested: Option<u64>) -> Result<DownloadFile, StatusCode> {
+    let permit = app.viewers.clone().try_acquire_owned().map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    let live = live_committed(app, &id);
+    let (pin, file) = pinned_file(app.history.clone(), id.clone()).await.map_err(|_| StatusCode::NOT_FOUND)?;
+    let available = live.unwrap_or(pin.meta.committed);
+    let len = requested.unwrap_or(available);
+    if len == 0 { return Err(StatusCode::NO_CONTENT); }
+    if len > available || file.metadata().await.map(|m| m.len() < len).unwrap_or(true) {
+        return Err(StatusCode::CONFLICT);
+    }
+    Ok(DownloadFile { _permit: permit, _pin: Some(pin), file, len, name: format!("terminal-{id}.vt") })
+}
+fn download_response(app: &App, download: DownloadFile) -> Response {
+    use tokio::io::AsyncReadExt;
+    let DownloadFile { _permit, _pin, file, len, name } = download;
+    let shutdown = app.shutdown.subscribe();
+    let stream = futures_util::stream::unfold(Some((_permit, _pin, file.take(len), shutdown)), |state| async move {
+        let (permit, pin, mut file, shutdown) = state?;
+        if *shutdown.borrow() { return None; }
+        let mut bytes = vec![0u8; 32768];
+        match file.read(&mut bytes).await {
+            Ok(0) => None,
+            Ok(n) => { bytes.truncate(n); Some((Ok(bytes), Some((permit, pin, file, shutdown)))) },
+            Err(e) => Some((Err(e), None)),
+        }
+    });
+    let disposition = format!("attachment; filename=\"{name}\"");
+    ([(header::CONTENT_TYPE, "application/octet-stream".to_owned()), (header::CONTENT_DISPOSITION, disposition), (header::CONTENT_LENGTH, len.to_string())], axum::body::Body::from_stream(stream)).into_response()
+}
+async fn console_download(State(app): State<Shared>, RoutePath(id): RoutePath<String>) -> Response {
+    let Some(receiver) = current_output(&app, &id) else { return StatusCode::NOT_FOUND.into_response(); };
+    let state = receiver.borrow().clone();
+    let Some(id) = state.session_id else { return StatusCode::NO_CONTENT.into_response(); };
+    if state.committed == 0 { return StatusCode::NO_CONTENT.into_response(); }
+    match prepare_download(&app, id, Some(state.committed)).await {
+        Ok(download) => download_response(&app, download),
+        Err(status) => status.into_response(),
+    }
+}
+struct DownloadGrant { download: DownloadFile, expires: std::time::Instant }
+fn is_download_grant(req: &Request) -> bool {
+    req.method() == axum::http::Method::GET &&
+        req.uri().path().strip_prefix("/api/console/grant/").is_some_and(|s|
+            s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+}
+#[derive(Serialize)]
+struct GrantView { url: String }
+fn grant(app: &App, download: DownloadFile) -> Response {
+    let Ok(token) = crate::config::random_token() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
+    let now = std::time::Instant::now();
+    let Ok(mut grants) = app.grants.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
+    grants.retain(|_, g| g.expires > now);
+    if grants.len() >= 8 { return StatusCode::TOO_MANY_REQUESTS.into_response(); }
+    // A one-use grant owns the exact already-open snapshot; expiry releases
+    // both the pin and shared viewer permit.
+    grants.insert(token.clone(), DownloadGrant { download, expires: now + Duration::from_secs(30) });
+    Json(GrantView { url: format!("/api/console/grant/{token}") }).into_response()
+}
+async fn issue_grant(State(app): State<Shared>, RoutePath(id): RoutePath<String>) -> Response {
+    if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
+    match prepare_download(&app, id, None).await {
+        Ok(download) => grant(&app, download),
+        Err(status) => status.into_response(),
+    }
+}
+async fn legacy_inventory(State(app): State<Shared>) -> Response {
+    let history = app.history.clone();
+    match tokio::task::spawn_blocking(move || history.legacy_files()).await {
+        Ok(Ok(files)) => Json(files).into_response(),
+        _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+async fn legacy_grant(State(app): State<Shared>, RoutePath(name): RoutePath<String>) -> Response {
+    if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
+    let Ok(permit) = app.viewers.clone().try_acquire_owned() else { return StatusCode::TOO_MANY_REQUESTS.into_response(); };
+    let history = app.history.clone();
+    let filename = name.clone();
+    let Ok(Ok(file)) = tokio::task::spawn_blocking(move || history.legacy_file(&filename)).await else { return StatusCode::NOT_FOUND.into_response(); };
+    let Ok(meta) = file.metadata() else { return StatusCode::CONFLICT.into_response(); };
+    grant(&app, DownloadFile { _permit: permit, _pin: None, file: tokio::fs::File::from_std(file), len: meta.len(), name })
+}
+async fn redeem_grant(State(app): State<Shared>, RoutePath(token): RoutePath<String>) -> Response {
+    if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
+    let grant = {
+        let Ok(mut grants) = app.grants.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
+        grants.remove(&token)
+    };
+    let Some(grant) = grant.filter(|g| g.expires > std::time::Instant::now()) else { return StatusCode::NOT_FOUND.into_response(); };
+    download_response(&app, grant.download)
+}
+
 #[derive(Serialize)]
 struct DiagnosticStatus { lost_writes: u64 }
-
 async fn diagnostic_status() -> Json<DiagnosticStatus> {
     Json(DiagnosticStatus { lost_writes: crate::diagnostics::lost_writes() })
 }
@@ -225,16 +518,6 @@ async fn open_data(State(app): State<Shared>) -> Response {
 }
 async fn diagnostic_log(State(app): State<Shared>) -> Response {
     tail_log(&app.config_path.with_file_name("monitor.log"))
-}
-
-async fn process_log(State(app): State<Shared>, RoutePath(id): RoutePath<String>) -> Response {
-    {
-        let Ok(guard) = app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
-        let Some(state) = guard.as_ref() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
-        // A log path is derived only from a validated, configured identifier.
-        if !state.entries.iter().any(|e| e.id() == id) { return StatusCode::NOT_FOUND.into_response(); }
-    }
-    tail_log(&app.logs.join(format!("process-{id}.log")))
 }
 
 #[derive(Serialize)]
@@ -322,7 +605,7 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         Err(e) => return Err(e).context("read configuration"),
     };
     let logs = config_path.parent().context("configuration directory")?.join("logs");
-    std::fs::create_dir_all(&logs).context("create logs directory")?;
+    let history = crate::history::History::open(logs.join("terminal-history"), config.terminal_retention_mib);
     if !interactive {
         config.validate_service_port()?;
         for entry in &config.process { crate::service_security::workload(entry)?; }
@@ -348,8 +631,8 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
     let session_token = crate::config::random_token()?;
     let url = format!("http://{host}/#{session_token}");
     let entries = config.process.iter().cloned().map(|p| {
-        if mode.separate() { Entry::new_idle(p, &logs) }
-        else { Entry::new(p, &logs).for_service(mode == Mode::Service) }
+        if mode.separate() { Entry::new_idle(p, history.clone()) }
+        else { Entry::new(p, history.clone()).for_service(mode == Mode::Service) }
     }).collect();
     if mode.separate() { tracing::info!("Separate desktop session: automatic workload startup suppressed"); }
     let app = Arc::new(App {
@@ -360,7 +643,9 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         localhost: format!("localhost:{active_port}"),
         state: Mutex::new(Some(SettingsState { config, revision: 0, instance: crate::config::random_token()?, entries })),
         config_path: config_path.to_owned(),
-        logs,
+        history,
+        viewers: Arc::new(tokio::sync::Semaphore::new(8)),
+        grants: Mutex::new(std::collections::HashMap::new()),
         shutdown: stop.clone(),
         mode,
         picker,
@@ -368,6 +653,8 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
     let router = Router::new()
         .route("/", get(index))
         .route("/app.js", get(js))
+        .route("/xterm.js", get(xterm_js))
+        .route("/xterm.css", get(xterm_css))
         .route("/style.css", get(css))
         .route("/process-monitor.svg", get(logo))
         .route("/api/about", get(about))
@@ -376,7 +663,15 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         .route("/api/diagnostics", get(diagnostic_log))
         .route("/api/diagnostics/open-data", post(open_data))
         .route("/api/diagnostics/status", get(diagnostic_status))
-        .route("/api/processes/{id}/log", get(process_log))
+        .route("/api/processes/{id}/console", get(console_stream))
+        .route("/api/processes/{id}/console/download", get(console_download))
+        .route("/api/console/sessions", get(inventory))
+        .route("/api/console/status", get(history_status))
+        .route("/api/console/sessions/{id}/stream", get(history_stream))
+        .route("/api/console/sessions/{id}/grant", post(issue_grant))
+        .route("/api/console/grant/{token}", get(redeem_grant))
+        .route("/api/console/legacy", get(legacy_inventory))
+        .route("/api/console/legacy/{name}/grant", post(legacy_grant))
         .route("/api/picker/{kind}", post(choose_path))
         .route("/api/service", get(service_view))
         .route("/api/service/{action}", post(service_action))
@@ -407,6 +702,7 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
             _ = async { if !*quit_rx.borrow() { let _ = quit_rx.changed().await; } } => break Ok(()),
             result = &mut server => break result.context("HTTP task").and_then(|r| r.context("HTTP server")),
             _ = interval.tick() => {
+                if let Ok(mut grants) = app.grants.lock() { grants.retain(|_, g| g.expires > std::time::Instant::now()); }
                 let mut guard = match app.state.lock() {
                     Ok(guard) => guard,
                     Err(_) => break Err(anyhow::anyhow!("manager lock poisoned")),
@@ -420,14 +716,22 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
     // Close the action gate before removing state or terminating owned jobs.
     stop.send_replace(true);
     server.abort();
+    if let Ok(mut grants) = app.grants.lock() { grants.clear(); }
     // Existing accepted connections may finish, but the action gate stays closed.
     let mut entries = app.state.lock().unwrap_or_else(|e| e.into_inner()).take().map(|s| s.entries).unwrap_or_default();
     tracing::info!("monitor stopping");
     let status_result = stopping();
     let cleanup = shutdown_entries(&mut entries).await;
-    // Kill-on-close remains the fallback if a job cannot be verified in time.
+    if let Err(error) = cleanup {
+        // A noncancelable native fault is a failed shutdown, not a successful
+        // detached worker. Keep the generation owners and directory lock
+        // alive until the process exits, which closes every owned job handle.
+        tracing::error!(error=%error, "shutdown deadline exceeded; terminating monitor with failure");
+        eprintln!("{error:#}");
+        std::process::exit(1);
+    }
     drop(entries);
-    result.and(status_result).and(cleanup)
+    result.and(status_result)
 }
 
 async fn confirm_ready(app: &App) -> Result<()> {
@@ -474,5 +778,99 @@ mod tests {
         assert!(same_token(b"abc", b"abc"));
         assert!(!same_token(b"abc", b"abd"));
         assert!(!same_token(b"abc", b"abcd"));
+    }
+}
+
+#[cfg(test)]
+mod terminal_feed_tests {
+    use super::*;
+    use std::{io::Write, time::Duration};
+
+    fn assert_frame(frame: Vec<u8>, kind: u8, payload: &[u8]) {
+        assert_eq!(frame[0], kind);
+        assert_eq!(u32::from_be_bytes(frame[1..5].try_into().unwrap()) as usize, payload.len());
+        assert_eq!(&frame[5..], payload);
+        assert!(frame.len() <= 32768);
+    }
+    async fn next(feed: &mut ConsoleFeed) -> Vec<u8> {
+        tokio::time::timeout(Duration::from_secs(2), feed.next()).await.unwrap().unwrap().unwrap()
+    }
+    fn bytes_at(offset: u64, bytes: &[u8]) -> Vec<u8> {
+        let mut result = offset.to_be_bytes().to_vec();
+        result.extend_from_slice(bytes);
+        result
+    }
+
+    #[tokio::test]
+    async fn retained_prefix_live_handoff_gap_generation_and_shutdown_are_ordered() {
+        use crate::{history::{History, Session, Recording}, terminal::{Capture, output}};
+        let root = std::env::temp_dir().join(format!("pm-feed-{}", crate::config::random_token().unwrap()));
+        let history = History::open_limits(root.clone(), 32, 2);
+        let id = "a".repeat(64);
+        let meta = Session::new(id.clone(), "fixture", "Replay fixture");
+        let (mut file, _) = history.begin(meta).unwrap();
+        // UTF-8 scalar deliberately split across durable prefix and live data.
+        let prefix = [b'A', 0xf0, 0x9f];
+        file.write_all(&prefix).unwrap(); file.sync_all().unwrap();
+        history.checkpoint(&id, 3).unwrap();
+        let capture = Capture::fixture(6);
+        capture.fixture_push(&prefix);
+        capture.fixture_push(&[0x9a, 0x80, 0x1b]);
+        capture.fixture_push(b"[31");
+        let output = output();
+        output.send_modify(|s| {
+            s.session_id = Some(id.clone());
+            s.capture = Some(capture.clone());
+            s.committed = 3;
+        });
+        let (shutdown, _) = tokio::sync::watch::channel(false);
+        let permits = Arc::new(tokio::sync::Semaphore::new(8));
+        let make = || ConsoleFeed { history: history.clone(), latest: Some(output.subscribe()),
+            initial: None, shutdown: shutdown.subscribe(), _viewer: permits.clone().try_acquire_owned().unwrap(),
+            session: None, offset: 0, opened: None, status: String::new(), ended: false };
+        let mut fast = make();
+        let mut slow = make();
+        for feed in [&mut fast, &mut slow] {
+            assert_frame(next(feed).await, 1, id.as_bytes());
+            assert_frame(next(feed).await, 5, b"Live \xc2\xb7 read-only");
+        }
+        assert_frame(next(&mut fast).await, 2, &bytes_at(0, &prefix));
+        assert_frame(next(&mut fast).await, 2, &bytes_at(3, &[0x9a, 0x80, 0x1b]));
+        assert_frame(next(&mut fast).await, 2, &bytes_at(6, b"[31"));
+        // The slow viewer sees the retained prefix, then an explicit gap,
+        // never the missing bytes silently spliced onto the prefix.
+        assert_frame(next(&mut slow).await, 2, &bytes_at(0, &prefix));
+        capture.fixture_push(b"mXY");
+        output.send_modify(|_| {});
+        assert_frame(next(&mut slow).await, 3, &6u64.to_be_bytes());
+        assert_frame(next(&mut slow).await, 2, &bytes_at(6, b"[31"));
+        assert_frame(next(&mut slow).await, 2, &bytes_at(9, b"mXY"));
+        assert_frame(next(&mut fast).await, 2, &bytes_at(9, b"mXY"));
+        drop(file);
+        history.finish(&id, 3, Some(3), Recording::Incomplete).unwrap();
+        history.deactivate(&id);
+        capture.fixture_finish();
+        output.send_modify(|s| { s.ended = true; s.finalized = true;
+            s.recording_error = Some("fixture gap".into()); });
+        for feed in [&mut fast, &mut slow] {
+            assert_frame(next(feed).await, 5, b"Ended \xc2\xb7 partial recording");
+            assert_frame(next(feed).await, 4, &[]);
+        }
+        let new_id = "b".repeat(64);
+        let new_capture = Capture::fixture(6);
+        new_capture.fixture_push(b"new");
+        output.send_modify(|s| {
+            *s = crate::terminal::OutputState::default();
+            s.session_id = Some(new_id.clone()); s.capture = Some(new_capture);
+        });
+        assert_frame(next(&mut fast).await, 1, new_id.as_bytes());
+        assert_frame(next(&mut fast).await, 5, b"Live \xc2\xb7 read-only");
+        assert_frame(next(&mut fast).await, 2, &bytes_at(0, b"new"));
+        shutdown.send_replace(true);
+        assert!(tokio::time::timeout(Duration::from_secs(2), fast.next()).await.unwrap().unwrap().is_none());
+        drop(fast); drop(slow);
+        assert_eq!(permits.available_permits(), 8);
+        drop(history);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

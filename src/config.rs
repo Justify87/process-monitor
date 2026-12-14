@@ -1,6 +1,6 @@
 use anyhow::{Result, ensure, Context};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, path::{Path, PathBuf}};
+use std::{collections::{BTreeMap, HashSet}, path::{Path, PathBuf}};
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -9,6 +9,8 @@ pub struct Config {
     pub token: String,
     #[serde(default)]
     pub debug: bool,
+    #[serde(default = "default_terminal_retention")]
+    pub terminal_retention_mib: u64,
     #[serde(default)]
     pub process: Vec<ProcessConfig>,
 }
@@ -26,6 +28,8 @@ pub struct ProcessConfig {
     pub autostart: bool,
     #[serde(default)]
     pub autorestart: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
 }
 
 pub fn random_token() -> Result<String> {
@@ -48,9 +52,11 @@ pub fn acquire(path: &Path) -> Result<std::fs::File> {
     Ok(file)
 }
 
+fn default_terminal_retention() -> u64 { 256 }
+
 impl Config {
     pub fn initial() -> Result<Self> {
-        Ok(Self { port: 0, token: random_token()?, debug: false, process: vec![] })
+        Ok(Self { port: 0, token: random_token()?, debug: false, terminal_retention_mib: default_terminal_retention(), process: vec![] })
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -90,6 +96,7 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
+        ensure!((16..=1024).contains(&self.terminal_retention_mib), "terminal history retention must be 16–1024 MiB");
         ensure!(self.token.len() == 64 && self.token.bytes().all(|b| b.is_ascii_hexdigit()) && self.token != "0".repeat(64), "token must be a randomly generated 64-character hexadecimal string");
         let mut ids = HashSet::new();
         for p in &self.process {
@@ -99,6 +106,7 @@ impl Config {
             ensure!(!p.name.trim().is_empty(), "empty process name");
             ensure!(p.program.is_absolute() && p.cwd.is_absolute(), "{}: absolute program and cwd required", p.id);
             ensure!(!p.program.to_string_lossy().contains('\0') && !p.cwd.to_string_lossy().contains('\0') && p.args.iter().all(|a| !a.contains('\0')), "{}: NUL in command", p.id);
+            crate::environment::validate(&p.env).with_context(|| format!("{}: invalid environment overrides", p.id))?;
             let extension = p.program.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
             ensure!(matches!(extension.as_str(), "exe" | "bat" | "cmd"), "{}: use EXE, BAT or CMD", p.id);
             if extension != "exe" {

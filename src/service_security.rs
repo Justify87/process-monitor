@@ -209,6 +209,9 @@ fn read_locked(path: &Path) -> Result<Vec<u8>> {
 }
 
 pub fn workload(p: &crate::config::ProcessConfig) -> Result<Vec<Guard>> {
+    // Arbitrary PATH, runtime or DLL environment overrides can bypass protected
+    // workload identity. Do not expose them through the service portal.
+    ensure!(p.env.is_empty(), "environment overrides are supported only in desktop/foreground mode");
     // Keep path identities pinned through native process creation at the
     // launch call site rather than releasing all handles before CreateProcessW.
     let mut guards = vec![protected(&p.program)?, protected(&p.cwd)?];

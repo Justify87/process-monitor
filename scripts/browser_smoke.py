@@ -1,5 +1,8 @@
 """Real Chromium UI test against the release EXE's no-argument startup."""
 import os
+import json
+import ctypes
+from ctypes import wintypes
 import uuid
 from pathlib import Path
 import socket
@@ -11,10 +14,176 @@ import tomllib
 import urllib.request
 import urllib.parse
 from playwright.sync_api import sync_playwright, expect
-from smoke_test import wait, desktop_root, protected_object, command, service_state
+from smoke_test import wait, desktop_root, protected_object, command, service_state, latest_terminal_status
 from native_surfaces import choose_picker, service_consent, startup_choice, service_portal_activation
 
 exe=Path(sys.argv[1]).resolve()
+
+def seed_replay_profiles(root):
+    # Deterministic raw VT fixtures, only in the disposable CI data root
+    # while the monitor is stopped. Native burst coverage stays in the
+    # preceding real BAT workload; this isolates retained replay performance.
+    profiles=[]
+    for mib,budget in ((1,3),(16,15)):
+        size=mib*1024*1024
+        sid=uuid.uuid4().hex+uuid.uuid4().hex
+        name=f"Replay {mib} MiB"
+        marker=f"REPLAY_{mib}_DONE"
+        # Deliberately split a UTF-8 scalar across the 32755-byte data payload
+        # boundary. The final visible marker also exercises split VT parsing.
+        boundary=(size//32755)*32755
+        line=b"\x1b[32m"+b"replay workload "*6+b"\x1b[0m\r\n"
+        # Put the split scalar near the last frame boundary so its rendering
+        # can be checked in the visible viewport, not only in the raw bytes.
+        lead=b"\r\n\x1b[31m"
+        remaining=boundary-1-len(lead)
+        prefix=line*(remaining//len(line))+b" "*(remaining%len(line))+lead
+        suffix="🚀".encode("utf-8")+marker.encode()+b"\x1b[0m"
+        padding=size-len(prefix)-len(suffix)
+        data=prefix+suffix+b"\r"*padding
+        assert len(data)==size
+        folder=root/"logs"/"terminal-history"/("session-"+sid)
+        folder.mkdir(parents=True)
+        (folder/"output.vt").write_bytes(data)
+        (folder/"meta.toml").write_text(
+            f'version = 1\nid = "{sid}"\napp_id = "replay-{mib}"\napp_name = "{name}"\n'
+            f'started_ms = {int(time.time()*1000)}\ncommitted = {size}\nrecording = "complete"\n',
+            encoding="utf-8")
+        profiles.append((sid,size,budget,marker))
+    # A recovered, incomplete snapshot must visibly disclose missing output.
+    sid=uuid.uuid4().hex+uuid.uuid4().hex
+    folder=root/"logs"/"terminal-history"/("session-"+sid)
+    folder.mkdir()
+    raw=b"\x1b]52;c;dGVzdA==\x07\x1b]8;;https://example.invalid\x07PARTIAL_FIXTURE\x1b]8;;\x07\r\n"
+    (folder/"output.vt").write_bytes(raw)
+    (folder/"meta.toml").write_text(
+        f'version = 1\nid = "{sid}"\napp_id = "partial-fixture"\napp_name = "Partial fixture"\n'
+        f'started_ms = {int(time.time()*1000)}\ncommitted = {len(raw)}\nrecording = "incomplete"\n',
+        encoding="utf-8")
+    return profiles,sid
+
+def measure_replay(page,browser,profiles,partial_id):
+    # Sample actual Chromium JS heap and native renderer working sets.
+    # Record sampled peaks, not a claim about an unsampled absolute peak.
+    cdp=page.context.new_cdp_session(page)
+    browser_cdp=browser.new_browser_cdp_session()
+    cdp.send("Performance.enable")
+    class Counters(ctypes.Structure):
+        _fields_=[("cb",wintypes.DWORD),("PageFaultCount",wintypes.DWORD)]+[
+            (field,ctypes.c_size_t) for field in ("PeakWorkingSetSize","WorkingSetSize",
+            "QuotaPeakPagedPoolUsage","QuotaPagedPoolUsage","QuotaPeakNonPagedPoolUsage",
+            "QuotaNonPagedPoolUsage","PagefileUsage","PeakPagefileUsage","PrivateUsage")]
+    kernel=ctypes.WinDLL("kernel32",use_last_error=True)
+    kernel.OpenProcess.argtypes=[wintypes.DWORD,wintypes.BOOL,wintypes.DWORD]
+    kernel.OpenProcess.restype=wintypes.HANDLE
+    kernel.CloseHandle.argtypes=[wintypes.HANDLE]
+    kernel.K32GetProcessMemoryInfo.argtypes=[wintypes.HANDLE,ctypes.POINTER(Counters),wintypes.DWORD]
+    def sample():
+        metrics={m["name"]:m["value"] for m in cdp.send("Performance.getMetrics")["metrics"]}
+        working=0;count=0
+        for info in browser_cdp.send("SystemInfo.getProcessInfo")["processInfo"]:
+            if info["type"]!="renderer":continue
+            handle=kernel.OpenProcess(0x1000|0x0010,False,info["id"])
+            if not handle:continue
+            try:
+                counters=Counters();counters.cb=ctypes.sizeof(counters)
+                if kernel.K32GetProcessMemoryInfo(handle,ctypes.byref(counters),counters.cb):
+                    working+=counters.WorkingSetSize;count+=1
+            finally:kernel.CloseHandle(handle)
+        assert count>0,"native renderer memory measurement unavailable"
+        return dict(heap_bytes=int(metrics["JSHeapUsedSize"]),working_set_bytes=working,renderer_count=count)
+    page.get_by_role("button",name="Diagnostics",exact=True).click()
+    select=page.locator("#terminal-history")
+    rows=page.locator("#console-terminal .xterm-rows")
+    results=[];closed=[]
+    try:
+        # Warm the embedded parser and measure repeated close/reopen with GC.
+        for cycle,(sid,size,budget,marker) in enumerate(profiles+profiles+profiles):
+            cdp.send("HeapProfiler.collectGarbage")
+            before=sample()
+            start=time.monotonic()
+            select.select_option(sid)
+            peak=dict(before)
+            status=page.locator("#console-status")
+            while True:
+                observed=status.evaluate("""(e, marker)=>({status:e.textContent,
+                    complete:e.dataset.replayComplete==='true',
+                    renderedBytes:Number(e.dataset.renderedBytes||0),
+                    markerVisible:!!document.querySelector('#console-terminal .xterm-rows')?.textContent.includes(marker)})""",
+                    arg="🚀"+marker)
+                ready=observed["complete"] and observed["markerVisible"]
+                current=sample()
+                for key in ("heap_bytes","working_set_bytes"):
+                    peak[key]=max(peak[key],current[key])
+                elapsed=time.monotonic()-start
+                if ready and elapsed<=budget:break
+                if elapsed>=budget or observed["status"].startswith(("Console unavailable","Disconnected")):
+                    evidence=dict(cycle=cycle,bytes=size,seconds=elapsed,budget_seconds=budget,
+                        baseline=before,sampled_peak=peak,observed=observed,
+                        passed=False)
+                    results.append(evidence)
+                    print("Replay failure diagnostics:",json.dumps(evidence),flush=True)
+                    page.screenshot(path="desktop-console-replay-failure.png",full_page=True)
+                    raise AssertionError(f"replay {size} bytes failed within {budget}s: {observed}")
+                page.wait_for_timeout(25)
+            assert observed["renderedBytes"]==size, f"replay end offset differs from fixture size: {observed}"
+            expect(page.locator("#console-status")).to_contain_text("Ended")
+            # Red VT span includes the split scalar and exact terminal marker.
+            expect(page.locator("#console-terminal .xterm-rows .xterm-fg-1").filter(has_text=marker)).to_be_visible()
+            assert page.locator("#console-terminal .xterm").count()==1
+            results.append(dict(cycle=cycle,bytes=size,seconds=elapsed,budget_seconds=budget,baseline=before,sampled_peak=peak,
+                                observed=observed,passed=True))
+            select.select_option("")
+            expect(page.locator("#console-terminal .xterm")).to_have_count(0)
+            cdp.send("HeapProfiler.collectGarbage")
+            closed.append(sample())
+        # Compare the same 16 MiB workload after each pair of cycles. A
+        # sustained increase beyond allocator noise is a failed regression.
+        same=[closed[i] for i in (1,3,5)]
+        for key,tolerance in (("heap_bytes",1024*1024),("working_set_bytes",16*1024*1024)):
+            values=[m[key] for m in same]
+            assert not (values[0]<values[1]<values[2] and values[2]-values[0]>tolerance),f"monotonic retained {key}: {values}"
+        # Intercept actual browser-side clipboard/window calls while replaying
+        # untrusted OSC sequences. No external URL or clipboard operation may occur.
+        page.evaluate("""() => {
+          window.pmTerminalEffects=[];
+          window.pmOriginalOpen=window.open;
+          if(navigator.clipboard){
+            Object.defineProperty(navigator.clipboard,'writeText',{configurable:true,value:(...args)=>{window.pmTerminalEffects.push('clipboard');return Promise.resolve();}});
+            Object.defineProperty(navigator.clipboard,'write',{configurable:true,value:(...args)=>{window.pmTerminalEffects.push('clipboard');return Promise.resolve();}});
+          }
+          window.open=(...args)=>{window.pmTerminalEffects.push('window');return null;};
+        }""")
+        external=[]
+        def external_request(req):
+            if urllib.parse.urlsplit(req.url).hostname=="example.invalid": external.append(req.url)
+        page.on("request",external_request)
+        select.select_option(partial_id)
+        expect(page.locator("#console-status")).to_contain_text("partial")
+        expect(rows).to_contain_text("PARTIAL_FIXTURE")
+        assert not page.locator("#console-terminal a[href]").count()
+        assert page.evaluate("window.pmTerminalEffects.length")==0 and not external
+        page.remove_listener("request",external_request)
+        page.evaluate("""() => {
+          if(navigator.clipboard){delete navigator.clipboard.writeText;delete navigator.clipboard.write;}
+          window.open=window.pmOriginalOpen;delete window.pmOriginalOpen;delete window.pmTerminalEffects;
+        }""")
+        page.emulate_media(color_scheme="dark",forced_colors="active",reduced_motion="reduce")
+        page.set_viewport_size({"width":320,"height":844})
+        assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+        page.screenshot(path="desktop-console-forced-colors.png",full_page=True)
+        page.emulate_media(color_scheme="dark",forced_colors="none",reduced_motion="no-preference")
+        page.set_viewport_size({"width":1100,"height":800})
+        page.screenshot(path="desktop-console-dark.png",full_page=True)
+        page.emulate_media(color_scheme="light")
+        select.select_option("")
+        expect(page.locator("#console-terminal .xterm")).to_have_count(0)
+    finally:
+        data=dict(method="CDP Performance.getMetrics and native renderer working set; sampled during visible restore; GC between cycles",profiles=results,closed=closed)
+        Path("terminal-replay-metrics.json").write_text(json.dumps(data,indent=2),encoding="utf-8")
+        print("Terminal replay measurements:",json.dumps(data),flush=True)
+        cdp.detach();browser_cdp.detach()
+
 def main():
     sys.stdout.reconfigure(encoding="utf-8",errors="backslashreplace")
     sys.stderr.reconfigure(encoding="utf-8",errors="backslashreplace")
@@ -70,6 +239,14 @@ def main():
                 locked_page.close()
             page=browser.new_page(viewport={"width":1100,"height":800})
             page.on("pageerror",lambda e: errors.append(str(e)))
+            terminal_requests=[];terminal_ended=[]
+            def terminal_request(req):
+                if req.url.endswith("/console"):terminal_requests.append(req)
+            def terminal_end(req):
+                if req.url.endswith("/console"):terminal_ended.append(req)
+            page.on("request",terminal_request)
+            page.on("requestfailed",terminal_end)
+            page.on("requestfinished",terminal_end)
             page.goto(url)
             expect(page.locator("#dashboard")).to_be_visible(timeout=15000)
             expect(page.locator("#total")).to_have_text("0")
@@ -144,22 +321,69 @@ def main():
             for argument in ["-n","120","127.0.0.1"]:
                 page.get_by_role("button",name="Add argument").click()
                 page.locator("[data-arg]").last.fill(argument)
+            page.get_by_role("button",name="Add variable").click()
+            page.locator("[data-env-name]").fill("PM_UI_TEST")
+            page.locator("[data-env-value]").fill("Unicode 雪")
             page.screenshot(path="desktop-settings.png",full_page=True)
             page.get_by_role("button",name="Save application").click()
             expect(page.get_by_role("heading",name="Ping from UI")).to_be_visible(timeout=10000)
             page.get_by_role("button",name="Start",exact=True).click()
             expect(page.locator("#running")).to_have_text("1",timeout=10000)
+            assert not terminal_requests and page.evaluate("typeof globalThis.Terminal")=="undefined", "terminal not lazy"
             page.screenshot(path="desktop-smoke.png",full_page=True)
             theme.select_option("dark")
             page.screenshot(path="desktop-dashboard-dark.png",full_page=True)
             theme.select_option("system")
             page.reload()
             expect(page.locator("#running")).to_have_text("1",timeout=10000)
+            page.get_by_role("button",name="Console",exact=True).click()
+            expect(page.locator("#console-status")).to_contain_text("Live",timeout=10000)
+            # The real xterm textarea is read-only and a keyboard action must
+            # not send any input request or create another transport.
+            input_requests=[]
+            def collect_input(req):
+                if req.method!="GET" and "/console" in req.url:input_requests.append(req.url)
+            page.on("request",collect_input)
+            textarea=page.locator("#console-terminal .xterm-helper-textarea")
+            expect(textarea).to_have_js_property("readOnly",True,timeout=10000)
+            textarea.focus()
+            page.keyboard.type("PM_INPUT_MUST_NOT_BE_SENT")
+            page.keyboard.press("Enter")
+            assert not input_requests
+            page.remove_listener("request",collect_input)
+            rows=page.locator("#console-terminal .xterm-rows")
+            expect(rows).to_contain_text("127.0.0.1",timeout=10000)
+            prior=rows.text_content()
+            page.wait_for_function("(prior) => document.querySelector(\'#console-terminal .xterm-rows\').textContent !== prior",arg=prior,timeout=10000)
+            assert len(terminal_requests)==1,"unexpected duplicate stream"
+            page.screenshot(path="desktop-console.png",full_page=True)
+            with page.expect_event("requestfailed",predicate=lambda req:req.url.endswith("/console"),timeout=10000):
+                page.get_by_role("button",name="Applications",exact=True).click()
+            assert not page.locator("#console-terminal .xterm").count(),"closed view retained terminal renderer"
+            assert len(terminal_requests)==len(terminal_ended)==1,"closed view retained active stream"
+            page.get_by_role("button",name="Console",exact=True).click()
+            expect(page.locator("#console-status")).to_contain_text("Live",timeout=10000)
+            expect(rows).to_contain_text("127.0.0.1",timeout=10000)
+            assert len(terminal_requests)==2,"reopened view did not reconnect"
+            # Headless Chromium may keep all tabs visible; exercise the real
+            # application visibility handler with a controlled document property.
+            with page.expect_event("requestfailed",predicate=lambda req:req.url.endswith("/console"),timeout=2000):
+                page.evaluate("""() => {Object.defineProperty(document,'hidden',{configurable:true,value:true});
+                    document.dispatchEvent(new Event('visibilitychange'));}""")
+            expect(page.locator("#console-terminal .xterm")).to_have_count(0,timeout=2000)
+            page.evaluate("""() => {delete document.hidden;
+                document.dispatchEvent(new Event('visibilitychange'));}""")
+            expect(rows).to_contain_text("127.0.0.1",timeout=10000)
+            with page.expect_event("requestfailed",predicate=lambda req:req.url.endswith("/console"),timeout=2000):
+                page.get_by_role("button",name="Applications",exact=True).click()
             page.once("dialog",lambda dialog:dialog.accept())
             page.get_by_role("button",name="Stop",exact=True).click()
             expect(page.locator("#running")).to_have_text("0",timeout=10000)
-            page.get_by_role("button",name="Logs",exact=True).click()
+            page.get_by_role("button",name="Console",exact=True).click()
             expect(page.locator("#log-title")).to_contain_text("Ping from UI")
+            expect(page.locator("#console-status")).to_contain_text("Ended",timeout=10000)
+            expect(page.locator("#console-terminal .xterm")).to_be_visible()
+            expect(page.locator("#console-terminal .xterm-rows")).to_contain_text("127.0.0.1",timeout=10000)
             page.get_by_role("button",name="Monitor log",exact=True).click()
             expect(page.locator("#diagnostic-log")).to_contain_text("settings saved")
             page.locator("#show-about").click()
@@ -175,6 +399,8 @@ def main():
             page.get_by_role("button",name="Applications",exact=True).click()
             page.get_by_role("button",name="Edit",exact=True).click()
             expect(page.locator('[data-key="name"]')).to_have_value("Ping from UI")
+            expect(page.locator("[data-env-name]")).to_have_value("PM_UI_TEST")
+            expect(page.locator("[data-env-value]")).to_have_value("Unicode 雪")
             # Delayed failed navigation must preserve the editor and its draft.
             page.locator('[data-key="name"]').fill("Unsaved draft")
             def fail_navigation(route):
@@ -231,8 +457,105 @@ def main():
             page.once("dialog",lambda dialog:dialog.accept())
             page.get_by_role("button",name="Remove",exact=True).click()
             expect(page.locator("#total")).to_have_text("0",timeout=10000)
+            # Real BAT/ConPTY workload: write well beyond a pipe buffer with
+            # no browser consumer, then replay native colors and cursor updates.
+            terminal_script=root/"terminal-fixture.py"
+            terminal_script.write_text(
+                "import ctypes,sys,time\n"
+                "k=ctypes.windll.kernel32\n"
+                "k.GetStdHandle.restype=ctypes.c_void_p\n"
+                "k.GetConsoleWindow.restype=ctypes.c_void_p\n"
+                "ctypes.windll.user32.IsWindowVisible.argtypes=[ctypes.c_void_p]\n"
+                "assert sys.stdout.isatty() and not ctypes.windll.user32.IsWindowVisible(k.GetConsoleWindow())\n"
+                "k.GetConsoleMode.argtypes=[ctypes.c_void_p,ctypes.POINTER(ctypes.c_uint32)]\n"
+                "k.SetConsoleMode.argtypes=[ctypes.c_void_p,ctypes.c_uint32]\n"
+                "h=k.GetStdHandle(-11);mode=ctypes.c_uint32()\n"
+                "assert k.GetConsoleMode(h,ctypes.byref(mode)) and k.SetConsoleMode(h,mode.value|4)\n"
+                "for i in range(2500): print(f'{i:05d} '+('conpty output '*7))\n"
+                "print('\\x1b[31mRED_MARKER\\x1b[0m',flush=True)\n"
+                "print('PROGRESS 10%',end='',flush=True);time.sleep(.2)\n"
+                "print('\\rPROGRESS 100%',flush=True)\n"
+                "print('TERMINAL_DONE \\u00fc \\u96ea \\U0001f680',flush=True)\n",encoding="utf-8")
+            batch=root/"terminal-fixture.bat"
+            batch.write_text('@echo off\n"'+sys.executable+'" "'+str(terminal_script)+'"\nexit /b %errorlevel%\n',encoding="utf-8")
+            page.get_by_role("button",name="Add application").click()
+            page.locator('[data-key="name"]').fill("Terminal fixture")
+            page.locator('[data-key="program"]').fill(str(batch))
+            page.locator('[data-key="cwd"]').fill(str(root))
+            page.get_by_role("button",name="Save application").click()
+            expect(page.get_by_role("heading",name="Terminal fixture")).to_be_visible()
+            before_streams=len(terminal_requests)
+            page.get_by_role("button",name="Start",exact=True).click()
+            # page.wait_for_function requires a synchronous predicate: a
+            # Promise resolving to false is still truthy at its first poll
+            # (Playwright #29132). Wait on the real HTTP result instead.
+            headers={"Authorization":"Bearer "+url.split("#")[1]}
+            processes=tomllib.loads(path.read_text(encoding="utf-8"))["process"]
+            fixture=next(p for p in processes if p["name"]=="Terminal fixture")
+            def exited_fixture():
+                response=page.request.get(urllib.parse.urljoin(page.url,"/api/processes"),
+                    headers=headers,timeout=4000)
+                assert response.ok, f"process status HTTP {response.status}"
+                row=next(p for p in response.json() if p["id"]==fixture["id"])
+                assert row["phase"]!="failed", f"terminal fixture failed: {row}"
+                return row if row["phase"]=="exited" and row["last_exit"]==0 else None
+            completed=wait(exited_fixture,timeout=30)
+            assert completed["active_processes"]==0 and completed["root_pid"] is None
+            print("Observed fixture exit and finalized process tree",flush=True)
+            assert len(terminal_requests)==before_streams,"closed console opened a stream"
+            # Inspect the exact same latest stream before opening the real UI.
+            # A finalized native state must never be published as Live.
+            response=page.request.get(urllib.parse.urljoin(page.url,"/api/console/sessions"),headers=headers)
+            assert response.ok
+            session=next(r for r in response.json() if r["app_id"]==fixture["id"])
+            assert session["recording"]=="complete",session["recording"]
+            endpoint=urllib.parse.urljoin(page.url,"/api/processes/"+fixture["id"]+"/console")
+            with urllib.request.urlopen(urllib.request.Request(endpoint,headers=headers),timeout=4) as response:
+                status=latest_terminal_status(response,session["id"])
+                print("Finalized fixture wire status:",status,flush=True)
+                assert status.startswith("Ended"),status
+            page.get_by_role("button",name="Console",exact=True).click()
+            expect(page.locator("#console-status")).to_contain_text("Ended",timeout=10000)
+            expect(page.locator("#console-terminal .xterm-rows")).to_contain_text("TERMINAL_DONE",timeout=20000)
+            expect(page.locator("#console-terminal .xterm-rows")).to_contain_text("PROGRESS 100%")
+            expect(page.locator("#console-terminal .xterm-rows")).not_to_contain_text("PROGRESS 10%")
+            expect(page.locator("#console-terminal .xterm-rows .xterm-fg-1").filter(has_text="RED_MARKER")).to_be_visible()
+            page.locator("#console-search").fill("TERMINAL_DONE")
+            page.get_by_role("button",name="Find next").click()
+            expect(page.locator("#console-search-status")).to_contain_text("Match in displayed row")
+            expect(page.locator("#console-follow")).to_have_attribute("aria-pressed","false")
+            page.get_by_role("button",name="Increase terminal text size").click()
+            expect(page.locator("#console-zoom-reset")).not_to_have_text("100%")
+            page.get_by_role("button",name="Reset terminal text size").click()
+            expect(page.locator("#console-zoom-reset")).to_have_text("100%")
+            page.set_viewport_size({"width":320,"height":844})
+            assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"), "terminal page overflows at 320px"
+            page.set_viewport_size({"width":1100,"height":800})
+            page.screenshot(path="desktop-console-vt.png",full_page=True)
+            response=page.request.get(urllib.parse.urljoin(page.url,"/api/processes/"+fixture["id"]+"/console/download"),headers=headers)
+            assert response.ok
+            transcript=response.body()
+            assert len(transcript)>32768 and "TERMINAL_DONE \u00fc \u96ea \U0001f680".encode("utf-8") in transcript, "high-volume terminal transcript was truncated"
+            page.get_by_role("button",name="Applications",exact=True).click()
+            page.once("dialog",lambda dialog:dialog.accept())
+            page.get_by_role("button",name="Remove",exact=True).click()
+            expect(page.locator("#total")).to_have_text("0",timeout=10000)
             persisted=tomllib.loads(path.read_text(encoding="utf-8"))
             assert persisted.get("process",[])==[] and persisted["debug"] is True
+            page.get_by_role("button",name="Diagnostics",exact=True).click()
+            select=page.locator("#terminal-history")
+            historic=select.locator("option").filter(has_text="Terminal fixture")
+            expect(historic).to_have_count(1)
+            select.select_option(historic.get_attribute("value"))
+            expect(page.locator("#console-terminal .xterm-rows")).to_contain_text("TERMINAL_DONE",timeout=20000)
+            # A removed identity with retained data may not silently become a
+            # different application via the settings API.
+            headers={"Authorization":"Bearer "+url.split("#")[1]}
+            settings=page.request.get(urllib.parse.urljoin(page.url,"/api/settings"),headers=headers).json()
+            candidate={k:settings[k] for k in ("instance","revision","port","debug","terminal_retention_mib","process")}
+            candidate["process"]=[{**fixture,"name":"Unrelated application"}]
+            response=page.request.put(urllib.parse.urljoin(page.url,"/api/settings"),headers=headers,data=candidate)
+            assert response.status==400 and "identity" in response.text()
             assert not errors, errors
             # A narrow, dark dashboard/editor must stay within the viewport.
             page.get_by_role("button",name="Windows Service",exact=True).click()
@@ -260,6 +583,7 @@ def main():
             assert proc.wait(timeout=15)==0
             # A previously configured preferred port must not strand the desktop
             # when it is occupied, nor be silently rewritten during recovery.
+            profiles,partial_id=seed_replay_profiles(root)
             previous=path.read_text(encoding="utf-8").replace("port = 0", "port = 8787", 1)
             assert tomllib.loads(previous)["port"]==8787
             path.write_text(previous,encoding="utf-8")
@@ -273,6 +597,8 @@ def main():
             page.get_by_role("button",name="Settings",exact=True).click()
             expect(page.locator("#port")).to_have_value("8787")
             expect(page.locator("#port-status")).to_contain_text("unavailable at startup")
+            measure_replay(page,browser,profiles,partial_id)
+            assert not errors,errors
             page.once("dialog",lambda dialog:dialog.accept())
             page.get_by_role("button",name="Exit monitor").click()
             assert proc.wait(timeout=15)==0

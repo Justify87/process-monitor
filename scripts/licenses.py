@@ -42,6 +42,8 @@ def generate():
         "\n".join(rows),"\n\nLICENSE TEXTS\n"]
     for digest,value in sorted(texts.items()):
         result.extend(["\n"+"="*72+"\n",f"[{digest[:16]}]\n",value])
+    # Non-Cargo embedded assets are independently verified against upstream.
+    result.extend(["\n\n@xterm/xterm 6.0.0 (MIT)\n", (root/"web/vendor/XTERM-LICENSE").read_text(encoding="utf-8")])
     return "".join(result).encode("utf-8")
 
 if __name__=="__main__":

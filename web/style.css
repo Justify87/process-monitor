@@ -124,3 +124,21 @@ details{margin-top:12px}summary{cursor:pointer;font-weight:600;min-height:24px}
   .brand::before{content:"";width:44px;height:44px;flex:0 0 44px;background:CanvasText;forced-color-adjust:none;mask:url(/process-monitor.svg) center/contain no-repeat}
 }
 @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important}}
+
+/* Terminal cell geometry is fixed for lossless replay across viewers. */
+.console-view{min-width:0;}
+#console-terminal{overflow:auto;max-width:100%;padding:.5rem;background:#10131c;border-radius:var(--radius-control);color-scheme:dark;}
+#console-terminal .xterm{width:max-content;min-width:960px;}
+.console-view:fullscreen{padding:1rem;overflow:auto;background:var(--canvas);}
+#console-follow[aria-pressed=true]{color:var(--teal);background:var(--teal-bg);}
+
+.env-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.3fr) auto;gap:8px;margin:8px 0;align-items:center;}
+.env-row input{min-width:0;width:100%;}
+@media(max-width:600px){.env-row{grid-template-columns:1fr;}.env-row button{justify-self:start;}}
+
+.terminal-tools{display:flex;flex-wrap:wrap;align-items:center;gap:12px;margin-bottom:8px;min-width:0}
+.terminal-tools form{flex:1 1 240px;min-width:0}
+.terminal-tools form button{white-space:nowrap}
+#console-terminal .xterm{min-width:0;}
+#console-search-status:empty,#console-process-state:empty{display:none}
+#console-terminal:focus-visible{outline:2px solid var(--focus);outline-offset:3px}
