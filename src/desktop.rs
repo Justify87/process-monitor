@@ -195,7 +195,7 @@ pub fn attach_cli_console() {
 
 pub fn recover_config(path: &Path) -> Result<bool> {
     use std::io::Write;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_YESNOCANCEL, MB_ICONWARNING, MB_DEFBUTTON3, IDYES, IDNO};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_YESNOCANCEL, MB_ICONWARNING, MB_DEFBUTTON3, IDYES, IDNO, IDCANCEL};
     let original = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
@@ -216,7 +216,8 @@ pub fn recover_config(path: &Path) -> Result<bool> {
         ensure!(result as isize > 32, "open configuration folder failed; no data was changed");
         return Ok(false);
     }
-    if answer != IDYES { return Ok(false); }
+    if answer == IDCANCEL { return Ok(false); }
+    ensure!(answer == IDYES, "configuration recovery dialog failed: {}", std::io::Error::last_os_error());
     // Exclusive owner; do not overwrite if an external editor changed the
     // input after the user saw the recovery decision.
     ensure!(std::fs::read(path)? == original, "configuration changed during recovery; start again");
