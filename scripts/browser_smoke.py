@@ -188,10 +188,15 @@ def exit_monitor(page, proc):
     # The current preference is fetched asynchronously before the confirm
     # dialog. Keep Playwright's dispatcher running until the actual POST is
     # accepted instead of blocking Python immediately in process.wait().
-    page.once("dialog",lambda dialog:dialog.accept())
+    confirmations=[]
+    def confirm(dialog):
+        confirmations.append(dialog.type=="confirm" and dialog.message.startswith("Exit Process Monitor"))
+        dialog.accept()
+    page.once("dialog",confirm)
     with page.expect_response(lambda response: response.request.method=="POST"
             and urllib.parse.urlsplit(response.url).path=="/api/quit",timeout=10000) as accepted:
         page.get_by_role("button",name="Exit monitor").click()
+    assert confirmations==[True], "expected the actual desktop exit confirmation"
     assert accepted.value.status==202, f"desktop exit rejected (HTTP {accepted.value.status})"
     assert accepted.value.json() is True
     assert proc.wait(timeout=15)==0
