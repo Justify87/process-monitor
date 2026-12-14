@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import time
@@ -226,6 +228,70 @@ def product_tray_exit(process_pid, browser_window, close_control, still_running,
     print("Actual product tray menu and confirmed exit verified",flush=True)
 
 
+
+# Retain a real process handle so PID reuse cannot turn a vanished window into
+# a false success. Verify direct child relationship and same binary, not just
+# a globally matching native window title.
+class ProcessEntry(C.Structure):
+    _fields_ = [("dwSize",W.DWORD),("cntUsage",W.DWORD),("th32ProcessID",W.DWORD),
+                ("th32DefaultHeapID",C.c_size_t),("th32ModuleID",W.DWORD),
+                ("cntThreads",W.DWORD),("th32ParentProcessID",W.DWORD),
+                ("pcPriClassBase",W.LONG),("dwFlags",W.DWORD),("szExeFile",W.WCHAR*260)]
+
+def child_parent(pid):
+    snapshot=bind(K,"CreateToolhelp32Snapshot",W.HANDLE,W.DWORD,W.DWORD)(2,0)
+    require(snapshot and snapshot!=C.c_void_p(-1).value,"process snapshot unavailable")
+    try:
+        first=bind(K,"Process32FirstW",W.BOOL,W.HANDLE,C.POINTER(ProcessEntry))
+        next_entry=bind(K,"Process32NextW",W.BOOL,W.HANDLE,C.POINTER(ProcessEntry))
+        entry=ProcessEntry()
+        entry.dwSize=C.sizeof(entry)
+        more=first(snapshot,C.byref(entry))
+        while more:
+            if entry.th32ProcessID==pid:
+                return entry.th32ParentProcessID
+            more=next_entry(snapshot,C.byref(entry))
+        raise RuntimeError("picker PID missing from process snapshot")
+    finally:
+        close_handle(snapshot)
+
+def retained_picker(hwnd, supervisor_pid):
+    identity=window_identity(hwnd)
+    pid=identity["pid"]
+    require(pid!=supervisor_pid and child_parent(pid)==supervisor_pid,
+            "native picker is not a distinct direct supervisor child")
+    require(identity["session"]==session_id(supervisor_pid),"picker is not in supervisor session")
+    handle=open_process(0x00100000|0x1000|1|0x0010,False,pid)
+    require(handle,"cannot retain actual picker process handle")
+    try:
+        size=W.DWORD(32768)
+        path=C.create_unicode_buffer(size.value)
+        require(process_image(handle,0,path,C.byref(size)),"picker image unavailable")
+        require(Path(path.value)==image_path(supervisor_pid),"picker is not the same product executable")
+        require(wait_process(handle,0)==258,"picker process exited before observation")
+        return handle
+    except BaseException:
+        close_handle(handle)
+        raise
+
+wait_process=bind(K,"WaitForSingleObject",W.DWORD,W.HANDLE,W.DWORD)
+
+class MemoryCounters(C.Structure):
+    _fields_=[("cb",W.DWORD),("PageFaultCount",W.DWORD)]+[
+        (field,C.c_size_t) for field in ("PeakWorkingSetSize","WorkingSetSize",
+        "QuotaPeakPagedPoolUsage","QuotaPagedPoolUsage","QuotaPeakNonPagedPoolUsage",
+        "QuotaNonPagedPoolUsage","PagefileUsage","PeakPagefileUsage")]
+
+def process_resources(handle):
+    counts=MemoryCounters()
+    counts.cb=C.sizeof(counts)
+    query=bind(K,"K32GetProcessMemoryInfo",W.BOOL,W.HANDLE,C.POINTER(MemoryCounters),W.DWORD)
+    handles=W.DWORD()
+    count=bind(K,"GetProcessHandleCount",W.BOOL,W.HANDLE,C.POINTER(W.DWORD))
+    require(query(handle,C.byref(counts),counts.cb) and count(handle,C.byref(handles)),
+            "picker resource measurement unavailable")
+    return {"working_set_bytes":counts.WorkingSetSize,"handle_count":handles.value}
+
 def recovery_case(exe):
     root=desktop_root()
     require(not root.exists(),"refusing to alter existing desktop data")
@@ -324,18 +390,19 @@ def recovery_case(exe):
         require(process.wait(timeout=15)==0,"recovered monitor shutdown blocked by native modal")
         require(not visible(modal),"native confirmation survived owner exit")
         print("Actual native recovery and concurrent HTTP shutdown during native confirmation passed",flush=True)
-        # Reuse the recovered desktop: prove that the picker belongs to the
-        # detached supervisor, and that final workload cleanup closes its modal
-        # STA without waiting for user interaction or a tray process.
+        # Reuse the recovered desktop to prove isolated host lifetime without
+        # a tray and independence from workload/terminal identities.
         process=launch()
         endpoint=until(ready,"second recovered desktop unavailable")
         owner_pid,_=fixture_supervisor(root)
-        supervisor_handle=open_process(0x00100000 | 0x1000 | 1,False,owner_pid)
+        supervisor_handle=open_process(0x00100000 | 0x1000 | 1 | 0x0010,False,owner_pid)
         require(supervisor_handle,"cannot observe detached supervisor shutdown")
         wait_owner=bind(K,"WaitForSingleObject",W.DWORD,W.HANDLE,W.DWORD)
         owner_exit_code=bind(K,"GetExitCodeProcess",W.BOOL,W.HANDLE,C.POINTER(W.DWORD))
         terminate_owner=bind(K,"TerminateProcess",W.BOOL,W.HANDLE,W.UINT)
         picker_thread=None
+        picker_handle=None
+        suspended_thread=None
         try:
             def api(path,method="GET",body=None,timeout=4):
                 headers={"Authorization":"Bearer "+current["token"]}
@@ -358,41 +425,148 @@ def recovery_case(exe):
             require(api("/api/quit?stop_managed_on_exit=false","POST") is True,"detach rejected")
             require(process.wait(timeout=15)==0 and wait_owner(supervisor_handle,0)==258,"detached supervisor not running")
             require(running()["root_pid"]==workload["root_pid"],"detach replaced native workload")
-            outcome=[]
-            def picker_request():
-                try: outcome.append(("reply",api("/api/picker/file","POST",timeout=20)))
-                except urllib.error.HTTPError as error: outcome.append(("status",error.code))
-                except OSError as error: outcome.append(("transport",type(error).__name__))
-            picker_thread=threading.Thread(target=picker_request,daemon=True)
-            picker_thread.start()
+            baseline=process_resources(supervisor_handle)
+            saved=config.read_bytes()
+            def start_picker():
+                result=[]
+                def picker_request():
+                    try: result.append(("reply",api("/api/picker/file","POST",timeout=20)))
+                    except urllib.error.HTTPError as error: result.append(("status",error.code))
+                    except OSError as error: result.append(("transport",type(error).__name__))
+                worker=threading.Thread(target=picker_request,daemon=True)
+                worker.start()
+                return worker,result
             def picker_window():
                 hwnd=find_window("#32770","Process Monitor - select application")
-                if hwnd and visible(hwnd):
-                    require(window_identity(hwnd)["pid"]==owner_pid,"picker not owned by detached supervisor")
-                    return hwnd
-                return None
+                return hwnd if hwnd and visible(hwnd) else None
+
+            # A real host loss is not a user cancellation, and admission
+            # remains held until the child/pipe cleanup is complete.
+            picker_thread,outcome=start_picker()
             picker=until(picker_window,"detached supervisor did not show actual native picker")
+            picker_handle=retained_picker(picker,owner_pid)
+            active=process_resources(picker_handle)
+            for path in ("/api/picker/folder","/api/service/start"):
+                try:
+                    api(path,"POST")
+                    raise AssertionError("parallel native interaction was admitted")
+                except urllib.error.HTTPError as error:
+                    require(error.code==409,"parallel native operation did not report conflict")
+            require(terminate_owner(picker_handle,7),"inject picker host loss")
+            require(wait_owner(picker_handle,5000)==0,"crashed picker host did not exit")
+            picker_thread.join(5)
+            require(not picker_thread.is_alive() and outcome==[("status",502)],
+                    f"host loss was not distinguished from user cancellation: {outcome}")
+            close_handle(picker_handle)
+            picker_handle=None
+            require(running()["root_pid"]==workload["root_pid"] and config.read_bytes()==saved,
+                    "picker host loss changed workload or configuration")
+
+            # Abort a real HTTP/1 connection after native initialization.
+            # An RST is observable by the server; do not simulate cancellation
+            # by calling a private helper or clicking the dialog's Cancel.
+            port=urllib.parse.urlsplit(endpoint).port
+            with socket.create_connection(("127.0.0.1",port),timeout=4) as connection:
+                request=(f"POST /api/picker/file HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                         f"Authorization: Bearer {current['token']}\r\nContent-Length: 0\r\n\r\n")
+                connection.sendall(request.encode("ascii"))
+                picker=until(picker_window,"aborted HTTP fixture did not open picker")
+                picker_handle=retained_picker(picker,owner_pid)
+                connection.setsockopt(socket.SOL_SOCKET,socket.SO_LINGER,struct.pack("HH",1,0))
+            require(wait_owner(picker_handle,10000)==0,"observable HTTP disconnect left a picker process")
+            close_handle(picker_handle)
+            picker_handle=None
+            require(running()["root_pid"]==workload["root_pid"] and config.read_bytes()==saved,
+                    "picker request abort changed workload or configuration")
+
+            # A third actual picker cannot depend on a cooperative COM
+            # message loop: suspend the exact dialog-owning thread.
+            picker_thread,outcome=start_picker()
+            picker=until(picker_window,"replacement native picker unavailable")
+            picker_handle=retained_picker(picker,owner_pid)
             capture("detached-supervisor-picker",picker)
-            # Stop the last application while the actual picker is open.
+            get_thread=bind(U,"GetWindowThreadProcessId",W.DWORD,W.HWND,C.POINTER(W.DWORD))
+            dialog_pid=W.DWORD()
+            tid=get_thread(picker,C.byref(dialog_pid))
+            require(tid and dialog_pid.value==window_identity(picker)["pid"],"picker thread identity unavailable")
+            suspended_thread=bind(K,"OpenThread",W.HANDLE,W.DWORD,W.BOOL,W.DWORD)(2,False,tid)
+            require(suspended_thread,"cannot open picker dialog thread")
+            suspend=bind(K,"SuspendThread",W.DWORD,W.HANDLE)
+            require(suspend(suspended_thread)==0,"could not suspend actual picker dialog thread")
+            require(running()["root_pid"]==workload["root_pid"],"blocked picker affected process management")
+            after=process_resources(supervisor_handle)
+            (EVIDENCE/"picker-resources.json").write_text(json.dumps({
+                "supervisor_before":baseline,"picker_active":active,
+                "supervisor_during_blocked_picker":after},indent=2),encoding="utf-8")
+            # Stop the last application while the actual picker thread cannot
+            # pump messages. Keep the original supervisor timeout.
             api("/api/processes/native-detach/stop","POST")
             require(wait_owner(supervisor_handle,15000)==0,"detached supervisor shutdown blocked by picker")
             code=W.DWORD()
             require(owner_exit_code(supervisor_handle,C.byref(code)) and code.value==0,"detached supervisor failed to exit cleanly")
-            require(not visible(picker) and (root/"monitor.lock").read_bytes()==b"","native picker or endpoint survived shutdown")
+            require(wait_owner(picker_handle,0)==0 and not visible(picker)
+                    and (root/"monitor.lock").read_bytes()==b"","native picker process or endpoint survived shutdown")
             picker_thread.join(5)
-            require(not picker_thread.is_alive() and outcome in ([("status",503)],[("reply",{"path":None})]),
+            require(not picker_thread.is_alive() and outcome==[("status",503)],
                     f"picker request did not terminate with a defined shutdown response: {outcome}")
-            print("Actual detached picker and automatic shutdown after last workload verified",flush=True)
+            print("Actual isolated host loss, HTTP cancellation and detached blocked-picker shutdown verified",flush=True)
         finally:
             if wait_owner(supervisor_handle,0)==258:
                 require(terminate_owner(supervisor_handle,1),"cleanup of failed detached fixture failed")
                 require(wait_owner(supervisor_handle,10000)==0,"failed detached fixture still running")
             close_handle(supervisor_handle)
+            if suspended_thread: close_handle(suspended_thread)
+            if picker_handle:
+                require(wait_owner(picker_handle,5000)==0,"picker outlived supervisor cleanup")
+                close_handle(picker_handle)
+            if picker_thread is not None: picker_thread.join(5)
+        # A forced supervisor loss must close the private job even without
+        # Rust destructors or a shutdown request. Keep exact child handles.
+        process=launch()
+        endpoint=until(ready,"crash fixture endpoint unavailable")
+        owner_pid,_=fixture_supervisor(root)
+        supervisor_handle=open_process(0x00100000|0x1000|1,False,owner_pid)
+        require(supervisor_handle,"crash fixture supervisor handle unavailable")
+        picker_handle=None
+        picker_thread=None
+        try:
+            picker_thread,outcome=start_picker()
+            picker=until(picker_window,"crash fixture picker unavailable")
+            picker_handle=retained_picker(picker,owner_pid)
+            require(terminate_owner(supervisor_handle,9),"inject supervisor crash")
+            require(wait_owner(supervisor_handle,5000)==0,"crashed supervisor still running")
+            require(wait_owner(picker_handle,5000)==0,"supervisor crash orphaned picker host")
+            require(not visible(picker),"picker window survived supervisor crash")
+            picker_thread.join(5)
+            require(not picker_thread.is_alive() and outcome and outcome[0][0]=="transport",
+                    "crashed supervisor reported a successful native selection")
+            require(config.read_bytes()==saved,"supervisor crash changed saved configuration")
+            print("Actual supervisor crash closed isolated picker job",flush=True)
+        finally:
+            if wait_owner(supervisor_handle,0)==258:
+                require(terminate_owner(supervisor_handle,1),"cleanup crash fixture supervisor")
+                require(wait_owner(supervisor_handle,5000)==0,"crash fixture supervisor survived cleanup")
+            close_handle(supervisor_handle)
+            if picker_handle:
+                require(wait_owner(picker_handle,5000)==0,"crash fixture orphaned picker")
+                close_handle(picker_handle)
             if picker_thread is not None: picker_thread.join(5)
     finally:
         if process and process.poll() is None:
             process.kill();process.wait(timeout=10)
         cleanup_desktop_supervisor(root)
+        # Extract only stage markers from synthetic fixture logs; do not
+        # publish configuration, tokens, arbitrary paths or workload output.
+        if (root/"monitor.log").is_file():
+            lines=(root/"monitor.log").read_text(encoding="utf-8",errors="replace").splitlines()
+            markers=("native picker host started","native picker host exited",
+                     "native picker shutdown completed","workload shutdown completed",
+                     "HTTP shutdown drain completed","supervisor shutdown stages completed",
+                     "supervisor runtime exited","monitor stopping","native picker cleanup failed")
+            (EVIDENCE/"picker-shutdown-stages.txt").write_text(
+                "
+".join(line for line in lines if any(marker in line for marker in markers)),
+                encoding="utf-8")
         shutil.rmtree(root)
 
 
@@ -410,10 +584,19 @@ def choose_picker(pid, kind, selection=None):
     def locate():
         hwnd = find_window("#32770", title)
         if hwnd and visible(hwnd):
-            require(window_identity(hwnd)["pid"] == pid, "foreign native picker")
             return hwnd
         return None
     hwnd = until(locate, "actual native picker not visible")
+    handle=retained_picker(hwnd,pid)
+    try:
+        _choose_picker_window(hwnd,label,selection)
+        require(wait_process(handle,5000)==0,"native picker host did not exit after selection/cancel")
+    finally:
+        close_handle(handle)
+    print(label, "actual native interaction and host exit completed", flush=True)
+
+
+def _choose_picker_window(hwnd,label,selection):
     target = ("-w", str(hwnd))
     raw = cli(label + "-inspect", "ui", "inspect", *target, "--depth", "12", "--json")
     capture(label, hwnd)
@@ -429,7 +612,6 @@ def choose_picker(pid, kind, selection=None):
     else:
         cli(label + "-cancel", "ui", "click", "Cancel", *target, "--type", "Button", "--json")
     until(lambda: not visible(hwnd), "native picker did not close")
-    print(label, "actual native interaction completed", flush=True)
 
 
 class ShellExecuteInfo(C.Structure):

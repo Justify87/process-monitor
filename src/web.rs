@@ -557,6 +557,7 @@ async fn choose_path(State(app): State<Shared>, RoutePath(kind): RoutePath<Strin
         Ok(path) => Json(Selection { path }).into_response(),
         Err(crate::picker::Error::Busy) => (StatusCode::CONFLICT, "A native picker is already open.").into_response(),
         Err(crate::picker::Error::Unavailable) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Err(crate::picker::Error::HostLost(code)) => (StatusCode::BAD_GATEWAY, format!("Native picker host exited unexpectedly ({code}).")).into_response(),
         Err(crate::picker::Error::Native(e)) => (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(),
     }
 }
@@ -774,8 +775,15 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         anyhow::ensure!(!*stop.borrow(), "shutdown requested during startup");
         ready(&url, open_dashboard_on_launch)
     }) {
+        stop.send_replace(true);
         server.abort();
         let _ = server.await;
+        if let Some(picker) = &app.picker {
+            if !matches!(tokio::time::timeout(Duration::from_secs(8), picker.shutdown()).await, Ok(Ok(()))) {
+                tracing::error!("native picker cleanup failed during startup; terminating supervisor with failure");
+                std::process::exit(1);
+            }
+        }
         return Err(error);
     }
     tracing::info!(host = %app.host, "dashboard ready");
@@ -849,7 +857,22 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         }
         Ok::<_, anyhow::Error>(())
     };
-    let (cleanup, http_result, picker_result) = tokio::join!(shutdown_entries(&mut entries), drain, picker_cleanup);
+    let workloads = async {
+        let result = shutdown_entries(&mut entries).await;
+        tracing::info!(success = result.is_ok(), "workload shutdown completed");
+        result
+    };
+    let http = async {
+        let result = drain.await;
+        tracing::info!(success = result.is_ok(), "HTTP shutdown drain completed");
+        result
+    };
+    let picker = async {
+        let result = picker_cleanup.await;
+        tracing::info!(success = result.is_ok(), "native picker shutdown completed");
+        result
+    };
+    let (cleanup, http_result, picker_result) = tokio::join!(workloads, http, picker);
     tracing::info!(workloads = cleanup.is_ok(), http = http_result.is_ok(),
         picker = picker_result.is_ok(), "supervisor shutdown stages completed");
     if let Err(error) = picker_result {

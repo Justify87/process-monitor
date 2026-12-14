@@ -27,7 +27,7 @@ impl Kind {
     }
     fn argument(self) -> &'static str { match self { Self::File => "file", Self::Folder => "folder" } }
 }
-pub enum Error { Busy, Unavailable, Native(anyhow::Error) }
+pub enum Error { Busy, Unavailable, HostLost(u32), Native(anyhow::Error) }
 
 struct Event(OwnedHandle);
 impl Event {
@@ -78,12 +78,15 @@ impl Client {
         let shutdown = self.shutdown.clone();
         let result = tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            // A worker panic must not be mistaken for verified cleanup.
+            *lifecycle = Some("native picker lifecycle not verified".into());
             let (result, cleanup) = run_host(kind, &cancel, &shutdown);
             if let Err(error) = cleanup {
                 tracing::error!(%error, "native picker cleanup failed");
                 *lifecycle = Some(format!("{error:#}"));
                 return Err(Error::Native(error));
             }
+            *lifecycle = None;
             result
         }).await;
         result.map_err(|error| Error::Native(error.into()))?
@@ -114,8 +117,13 @@ fn run_host(kind: Kind, cancel: &Event, shutdown: &Event) -> (Outcome, Result<()
     // is bounded independently of the pipe's implementation-defined size.
     let reader = match std::thread::Builder::new().name("picker-result".into()).spawn(move || {
         let mut bytes = Vec::new();
-        pipe.take((MAX_PAYLOAD + 2) as u64).read_to_end(&mut bytes)?;
-        Ok::<_, std::io::Error>(bytes)
+        // Windows anonymous pipe closure can be reported as broken/disconnected
+        // rather than Ok(0). The complete frame is validated after host exit.
+        match pipe.take((MAX_PAYLOAD + 6) as u64).read_to_end(&mut bytes) {
+            Ok(_) => Ok(bytes),
+            Err(error) if matches!(error.raw_os_error(), Some(109 | 232 | 233)) => Ok(bytes),
+            Err(error) => Err(error),
+        }
     }) {
         Ok(reader) => reader,
         Err(error) => {
@@ -135,22 +143,31 @@ fn run_host(kind: Kind, cancel: &Event, shutdown: &Event) -> (Outcome, Result<()
     // Closing the dedicated job also terminates any remaining descendants.
     // The host clears inheritance of its result pipe before initializing COM.
     drop(job);
-    if cleanup.is_err() { return (Err(Error::Unavailable), cleanup); }
     // A malformed or leaked endpoint must not block supervisor completion.
-    if unsafe { WaitForSingleObject(reader.as_raw_handle(), 2000) } != WAIT_OBJECT_0 {
-        return (Err(Error::Unavailable), Err(anyhow::anyhow!("picker result reader did not terminate")));
+    // On the normal path the closed writer wakes the reader immediately.
+    if unsafe { WaitForSingleObject(reader.as_raw_handle(), 1000) } != WAIT_OBJECT_0 {
+        // Exceptional I/O cancellation only; do not keep an unverified
+        // worker in an otherwise usable supervisor or admit another picker.
+        unsafe { windows_sys::Win32::System::IO::CancelSynchronousIo(reader.as_raw_handle()); }
+        if unsafe { WaitForSingleObject(reader.as_raw_handle(), 1000) } != WAIT_OBJECT_0 {
+            return (Err(Error::Unavailable), Err(anyhow::anyhow!("picker result reader did not terminate")));
+        }
+        let _ = reader.join();
+        return (Err(Error::Unavailable), Err(anyhow::anyhow!("picker result reader required forced cancellation")));
     }
+    if cleanup.is_err() { let _ = reader.join(); return (Err(Error::Unavailable), cleanup); }
     let bytes = reader.join().map_err(|_| anyhow::anyhow!("picker result reader panicked"))
         .and_then(|r| r.context("read picker result"));
     tracing::info!("native picker host exited and result reader completed");
     let outcome = result.and_then(|code| {
-        if code != 0 { return Err(Error::Native(anyhow::anyhow!("native picker host exited unexpectedly ({code})"))); }
+        if code != 0 { return Err(Error::HostLost(code)); }
         decode(&bytes.map_err(Error::Native)?).map_err(Error::Native)
     });
     (outcome, Ok(()))
 }
 
-// One terminal frame followed by EOF. Status 0 = user cancel, 1 = selected
+// One terminal frame (tag + little-endian u32 payload length + UTF-8) followed by EOF.
+// Status 0 = user cancel, 1 = selected
 // Unicode path, 2 = native error. A nonzero process exit is host loss, not
 // user cancellation. Shutdown never trusts a partially delivered frame.
 fn encode(result: Result<Option<String>>) -> Vec<u8> {
@@ -159,14 +176,19 @@ fn encode(result: Result<Option<String>>) -> Vec<u8> {
         Ok(Some(path)) => (1, path),
         Err(error) => (2, format!("{error:#}")),
     };
-    if payload.len() > MAX_PAYLOAD { return [vec![2], b"picker result exceeds limit".to_vec()].concat(); }
+    let (tag, payload) = if payload.len() > MAX_PAYLOAD {
+        (2, "picker result exceeds limit".to_owned())
+    } else { (tag, payload) };
     let mut bytes = vec![tag];
+    bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     bytes.extend_from_slice(payload.as_bytes());
     bytes
 }
 fn decode(bytes: &[u8]) -> Result<Option<String>> {
-    ensure!(!bytes.is_empty() && bytes.len() <= MAX_PAYLOAD + 1, "invalid picker result size");
-    let value = std::str::from_utf8(&bytes[1..]).context("invalid picker result Unicode")?;
+    ensure!((5..=MAX_PAYLOAD + 5).contains(&bytes.len()), "invalid picker result size");
+    let length = u32::from_le_bytes(bytes[1..5].try_into()?) as usize;
+    ensure!(length == bytes.len() - 5, "incomplete or trailing picker result");
+    let value = std::str::from_utf8(&bytes[5..]).context("invalid picker result Unicode")?;
     match bytes[0] {
         0 if value.is_empty() => Ok(None),
         1 if !value.contains('\0') && PathBuf::from(value).is_absolute() => Ok(Some(value.to_owned())),
@@ -314,7 +336,12 @@ mod tests {
         assert_eq!(decode(&encode(Ok(Some(path.clone())))).unwrap(), Some(path));
         assert_eq!(decode(&encode(Ok(None))).unwrap(), None);
         assert!(decode(&encode(Err(anyhow::anyhow!("COM failed")))).is_err());
-        for malformed in [vec![], vec![0, 1], vec![1], vec![1, 0xff], vec![9], vec![1; MAX_PAYLOAD + 2]] {
+        let mut truncated = encode(Ok(Some("C:\\file.exe".into())));
+        truncated.pop();
+        let mut trailing = encode(Ok(None));
+        trailing.push(0);
+        for malformed in [vec![], vec![0, 1], vec![1, 1, 0, 0, 0, 0xff], vec![9, 0, 0, 0, 0],
+            vec![1; MAX_PAYLOAD + 6], truncated, trailing] {
             assert!(decode(&malformed).is_err());
         }
         assert!(decode(&encode(Ok(Some("relative.exe".into())))).is_err());
