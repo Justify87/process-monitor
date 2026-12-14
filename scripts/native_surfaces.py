@@ -179,7 +179,7 @@ def tray_action(process_pid, still_running, label, action):
     until(lambda: not visible(hwnd), "native tray menu did not dismiss")
 
 
-def product_tray_exit(process_pid, browser_window, close_control, still_running, wait_exit, observe_browser):
+def product_tray_exit(process_pid, browser_window, close_control, still_running, wait_exit, observe_browser, full=True):
     name = "Process Monitor"
     def menu(label, action):
         tray_action(process_pid, still_running, label, action)
@@ -195,34 +195,37 @@ def product_tray_exit(process_pid, browser_window, close_control, still_running,
             "-w", str(window["hwnd"]), "--type", "Button", "--json")
         until(lambda: not visible(window["hwnd"]), "actual browser window did not close")
         require(still_running(), "closing browser stopped the desktop owner")
-    menu("product-tray-menu","Exit Process Monitor")
-    dialog = until(confirm, "actual exit confirmation not shown")
-    capture("product-tray-confirm", dialog)
-    cli("product-tray-cancel", "ui", "click", "No", "-w", str(dialog), "--type", "Button", "--json")
-    until(lambda: not visible(dialog), "native exit cancellation did not dismiss confirmation")
-    require(still_running(), "cancelled native exit stopped monitor")
-    close_browser(browser_window,close_control)
-    target=current_tray("product-tray-keyboard",still_running)
-    # UIA focuses the actual button; SendInput delivers genuine Enter.
-    cli("product-tray-keyboard-enter","ui","send-keys","enter","--target",name,
-        "-w",str(target),"--via","send-input","--json")
-    opened,control=observe_browser("")
-    close_browser(opened,control)
-    print("Actual native keyboard activation verified",flush=True)
-    restart_explorer()
-    require(still_running(), "Explorer restart stopped monitor")
-    # Prove the replacement shell can interact with the real re-registered
-    # icon, not merely that the new Explorer process exists.
-    for view,action in (("settings","Settings"),("diagnostics","Diagnostics")):
-        menu("product-tray-"+view,action)
-        opened,control=observe_browser(view)
+    if full:
+        menu("product-tray-menu","Exit Process Monitor")
+        dialog = until(confirm, "actual exit confirmation not shown")
+        capture("product-tray-confirm", dialog)
+        cli("product-tray-cancel", "ui", "click", "No", "-w", str(dialog), "--type", "Button", "--json")
+        until(lambda: not visible(dialog), "native exit cancellation did not dismiss confirmation")
+        require(still_running(), "cancelled native exit stopped monitor")
+        close_browser(browser_window,close_control)
+        target=current_tray("product-tray-keyboard",still_running)
+        # UIA focuses the actual button; SendInput delivers genuine Enter.
+        cli("product-tray-keyboard-enter","ui","send-keys","enter","--target",name,
+            "-w",str(target),"--via","send-input","--json")
+        opened,control=observe_browser("")
         close_browser(opened,control)
-        print("Re-registered native tray opened",view,flush=True)
+        print("Actual native keyboard activation verified",flush=True)
+        restart_explorer()
+        require(still_running(), "Explorer restart stopped monitor")
+        # Prove the replacement shell can interact with the real re-registered
+        # icon, not merely that the new Explorer process exists.
+        for view,action in (("settings","Settings"),("diagnostics","Diagnostics")):
+            menu("product-tray-"+view,action)
+            opened,control=observe_browser(view)
+            close_browser(opened,control)
+            print("Re-registered native tray opened",view,flush=True)
+    else:
+        close_browser(browser_window,close_control)
     menu("product-tray-menu-confirm","Exit Process Monitor")
     dialog=until(confirm,"actual exit confirmation not shown")
     cli("product-tray-accept","ui","click","Yes","-w",str(dialog),"--type","Button","--json")
     require(wait_exit(),"actual product did not complete native exit")
-    print("Actual product tray menu, Explorer restart, keyboard and confirmed exit verified",flush=True)
+    print("Actual product tray menu and confirmed exit verified",flush=True)
 
 
 def recovery_case(exe):
@@ -558,8 +561,11 @@ class StartupWindows:
             cls = C.create_unicode_buffer(256)
             pid = W.DWORD()
             if get_class(hwnd, cls, len(cls)) and get_pid(hwnd, C.byref(pid)):
-                self.events.append({"hwnd": int(hwnd), "pid": pid.value,
-                                    "class": cls.value, "event_ms": stamp})
+                record = {"hwnd": int(hwnd), "pid": pid.value,
+                          "class": cls.value, "event_ms": stamp}
+                if cls.value.lower() in self.classes:
+                    record["image"] = image_name(pid.value)
+                self.events.append(record)
         hook = None
         try:
             hook = set_hook(0x8002, 0x8002, None, shown, 0, 0, 0)
@@ -594,12 +600,13 @@ def verify_startup_observer():
     try:
         # Positive control: an intentionally visible console on this test desktop.
         control = subprocess.Popen([str(Path(os.environ["SystemRoot"])/"System32"/"cmd.exe"),
-                                    "/d", "/k", "rem startup observer control"],
+                                    "/d", "/c", "ping -n 2 127.0.0.1 >nul"],
                                    creationflags=subprocess.CREATE_NEW_CONSOLE)
         until(lambda: probe.consoles() or None, "observer missed positive console-window control", 10)
     finally:
         if control is not None:
-            control.terminate()
+            if control.poll() is None:
+                control.terminate()
             control.wait(timeout=10)
         probe.close()
     require(not probe.error, "startup observer failed")
@@ -681,8 +688,18 @@ def shell_case(exe, saved_config=None):
         if not opted_in:
             require(not observe(), "browser opened during default tray-only startup")
             # Explicit second launch opens the existing owner without changing its state.
-            activation=subprocess.Popen([str(exe)])
-            require(activation.wait(timeout=15)==0, "repeat manual activation failed")
+            repeat_probe = StartupWindows()
+            try:
+                activation=subprocess.Popen([str(exe)])
+                require(activation.wait(timeout=15)==0, "repeat manual activation failed")
+                time.sleep(.25)
+            finally:
+                repeat_probe.close()
+                summary["repeat_window_events"] = repeat_probe.events
+            require(not repeat_probe.error and not repeat_probe.consoles(),
+                    "console window shown during repeat activation")
+            require(not any(e["pid"] == activation.pid for e in repeat_probe.events),
+                    "repeat activation showed an unexpected top-level window")
         owned_browser = until(observe, "default browser did not show actual product endpoint", 45)
         summary.update(navigation_verified=True, browser_pid=owned_browser["pid"],
                        browser_hwnd=owned_browser["hwnd"], fragment_absent=True)
@@ -699,7 +716,7 @@ def shell_case(exe, saved_config=None):
             window=until(lambda:observe(view),"default browser did not open expected tray view",45)
             return window,close_selector(window)
         product_tray_exit(pid,owned_browser,close_selector(owned_browser),
-                          lambda:wait(request.hProcess,0)==258,wait_exit,observe_browser)
+                          lambda:wait(request.hProcess,0)==258,wait_exit,observe_browser,full=not opted_in)
         summary["product_tray_exit_verified"] = True
         return config_text
     finally:

@@ -2,7 +2,7 @@
 let consoleAssets;
 function terminalAssets(){
   if(!consoleAssets){
-    const css=el('link');css.rel='stylesheet';css.href='/xterm.css';
+    const css=document.createElement('link');css.rel='stylesheet';css.href='/xterm.css';
     const ready=new Promise((resolve,reject)=>{css.onload=resolve;css.onerror=()=>reject(new Error('Terminal stylesheet unavailable'));});
     document.head.append(css);
     consoleAssets=Promise.all([import('/xterm.js'),ready]).catch(e=>{css.remove();consoleAssets=null;throw e;});
@@ -51,13 +51,13 @@ export function createConsole(root,selection,visible,{el,notice,exclusive,native
         term.onScroll(()=>{if(!session.writing&&session.follow&&term.buffer.active.viewportY<term.buffer.active.baseY){session.follow=false;node('follow').setAttribute('aria-pressed','false');}});
         return term;
       }
-      let term=newParser();
       const endpoint=session.history?'/api/console/sessions/'+encodeURIComponent(session.history)+'/stream':'/api/processes/'+encodeURIComponent(session.id)+'/console';
       const res=await fetch(endpoint,{
         headers:{Authorization:'Bearer '+getToken()},cache:'no-store',credentials:'omit',signal});
       if(!active())return;
       if(res.status===429)throw new Error('Console limit reached. Close another console or finish a download, then reconnect.');
       if(!res.ok||!res.body)throw new Error('Console unavailable (HTTP '+res.status+')');
+      let term=newParser();
       root.dataset.connection='streaming';
       // BYOB bounds individual reads even when Chromium has a large amount
       // of locally available response data. The staging buffer, one read and

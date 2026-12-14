@@ -43,7 +43,7 @@ fn main() {
         }
     }
     let desktop = args.len() == 1 || (args.len() == 2 && args[1].to_str().is_some_and(|s| matches!(s, "--login" | "--login-dashboard")));
-    if !desktop && args.get(1).and_then(|s| s.to_str()).is_some_and(|s| matches!(s, "--version" | "--licenses" | "run" | "open" | "install-service" | "uninstall-service")) {
+    if !desktop && args.get(1).is_none_or(|arg| arg != "service") {
         // Preserve redirected streams (including CI). Attach only when the
         // GUI-subsystem process has no stdout/stderr supplied by its caller.
         desktop::attach_cli_console();

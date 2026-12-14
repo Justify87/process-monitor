@@ -63,6 +63,9 @@ struct SettingsUpdate {
     process: Vec<ProcessConfig>,
 }
 type Shared = Arc<App>;
+// Reserve HTTP/1.1 connections for status and control requests. Streams and
+// pending download grants share one server-wide resource budget.
+const CONSOLE_VIEWER_LIMIT: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode { Desktop { separate: bool }, Foreground, Service }
@@ -649,7 +652,7 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         state: Mutex::new(Some(SettingsState { config, revision: 0, instance: crate::config::random_token()?, entries })),
         config_path: config_path.to_owned(),
         history,
-        viewers: Arc::new(tokio::sync::Semaphore::new(4)),
+        viewers: Arc::new(tokio::sync::Semaphore::new(CONSOLE_VIEWER_LIMIT)),
         grants: Mutex::new(std::collections::HashMap::new()),
         shutdown: stop.clone(),
         mode,
@@ -830,7 +833,7 @@ mod terminal_feed_tests {
             s.committed = 3;
         });
         let (shutdown, _) = tokio::sync::watch::channel(false);
-        let permits = Arc::new(tokio::sync::Semaphore::new(4));
+        let permits = Arc::new(tokio::sync::Semaphore::new(CONSOLE_VIEWER_LIMIT));
         let make = || ConsoleFeed { history: history.clone(), latest: Some(output.subscribe()),
             initial: None, shutdown: shutdown.subscribe(), _viewer: permits.clone().try_acquire_owned().unwrap(),
             session: None, offset: 0, opened: None, status: String::new(), ended: false };
