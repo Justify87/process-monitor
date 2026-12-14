@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 import threading
+import urllib.error
 import urllib.parse
 import urllib.request
 import tomllib
@@ -239,14 +240,20 @@ def recovery_case(exe):
         def find():
             code=process.poll()
             require(code is None, f"recovery process exited before {prompt!r}: code={code}, original_preserved={config.read_bytes()==original}, backups={len(list(root.glob('config.invalid-*.toml')))}")
-            hwnd=find_window("#32770",prompt)
-            if hwnd and visible(hwnd) and window_identity(hwnd)["pid"]==process.pid:
-                return hwnd
-            return None
+            # Match the actual fixture PID and dialog class/title, not the
+            # first globally matching window from a previous shell case.
+            dialogs=[item["hwnd"] for item in windows(process.pid) if item["class"]=="#32770" and item["title"]==prompt]
+            require(len(dialogs)<=1,"ambiguous native recovery dialog")
+            return dialogs[0] if dialogs else None
         hwnd=until(find,"native recovery dialog missing")
         capture(label,hwnd)
         return hwnd
     def choose(label,hwnd,button):
+        get_item=bind(U,"GetDlgItem",W.HWND,W.HWND,C.c_int)
+        expected={"OK":1,"Cancel":2,"Yes":6,"No":7}[button]
+        native_button=get_item(hwnd,expected)
+        require(native_button and window_identity(native_button)["pid"]==process.pid,
+                f"missing actual native {button} button for {label}")
         cli(label,"ui","click",button,"-w",str(hwnd),"--type","Button","--json")
         until(lambda:not visible(hwnd),"recovery dialog did not dismiss")
     def launch():
