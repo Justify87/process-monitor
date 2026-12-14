@@ -749,7 +749,8 @@ def shell_case(exe, saved_config=None, manual_open=False, mode=None):
             req = urllib.request.Request(f"http://127.0.0.1:{port}/api/quit", method="POST",
                                          headers={"Authorization":"Bearer "+config["token"]})
             with urllib.request.urlopen(req,timeout=4) as response:
-                require(response.status == 200, "startup matrix shutdown refused")
+                require(response.status == 202 and json.load(response) is True,
+                        "startup matrix shutdown not accepted")
             require(wait_exit(), "startup matrix monitor did not exit")
             summary["shutdown_verified"] = True
             return config_text
