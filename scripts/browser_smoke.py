@@ -184,6 +184,19 @@ def measure_replay(page,browser,profiles,partial_id):
         print("Terminal replay measurements:",json.dumps(data),flush=True)
         cdp.detach();browser_cdp.detach()
 
+def exit_monitor(page, proc):
+    # The current preference is fetched asynchronously before the confirm
+    # dialog. Keep Playwright's dispatcher running until the actual POST is
+    # accepted instead of blocking Python immediately in process.wait().
+    page.once("dialog",lambda dialog:dialog.accept())
+    with page.expect_response(lambda response: response.request.method=="POST"
+            and urllib.parse.urlsplit(response.url).path=="/api/quit",timeout=10000) as accepted:
+        page.get_by_role("button",name="Exit monitor").click()
+    assert accepted.value.status==202, f"desktop exit rejected (HTTP {accepted.value.status})"
+    assert accepted.value.json() is True
+    assert proc.wait(timeout=15)==0
+
+
 def main():
     sys.stdout.reconfigure(encoding="utf-8",errors="backslashreplace")
     sys.stderr.reconfigure(encoding="utf-8",errors="backslashreplace")
@@ -664,9 +677,7 @@ def main():
             page.set_viewport_size({"width":1100,"height":800})
             page.emulate_media(color_scheme="light")
             # Don't record the secret URL in screenshots or console output.
-            page.once("dialog",lambda dialog:dialog.accept())
-            page.get_by_role("button",name="Exit monitor").click()
-            assert proc.wait(timeout=15)==0
+            exit_monitor(page,proc)
             # A previously configured preferred port must not strand the desktop
             # when it is occupied, nor be silently rewritten during recovery.
             profiles,partial_id=seed_replay_profiles(root)
@@ -687,9 +698,7 @@ def main():
             expect(page.locator("#port-status")).to_contain_text("unavailable at startup")
             measure_replay(page,browser,profiles,partial_id)
             assert not errors,errors
-            page.once("dialog",lambda dialog:dialog.accept())
-            page.get_by_role("button",name="Exit monitor").click()
-            assert proc.wait(timeout=15)==0
+            exit_monitor(page,proc)
             # Keep the occupied-port fixture until the staging desktop has
             # bound a different port, leaving 8787 free for the actual service.
             # Actual service consent wiring needs a trusted operator-staged
@@ -815,9 +824,7 @@ def main():
                     assert seeded["process"][0]["autostart"] and seeded["process"][0]["autorestart"]
                     # Exit only the old desktop. Exercise clean activation while
                     # the service stays live and continues owning its port.
-                    page.once("dialog",lambda dialog:dialog.accept())
-                    page.get_by_role("button",name="Exit monitor").click()
-                    assert proc.wait(timeout=15)==0
+                    exit_monitor(page,proc)
                     page.close()
                     saved=path.read_bytes()
                     activation=subprocess.Popen([str(image)],env=env)
@@ -862,9 +869,7 @@ def main():
                     wait(lambda:service_state()==1)
                 act(page.get_by_role("button",name="Remove service"),"service-remove","Yes")
                 expect(page.locator("#service-state")).to_have_text("Not installed")
-                page.once("dialog",lambda dialog:dialog.accept())
-                page.get_by_role("button",name="Exit monitor").click()
-                assert proc.wait(timeout=15)==0
+                exit_monitor(page,proc)
                 print("Browser-triggered native service consent, credential cancellation, installation and removal verified",flush=True)
             finally:
                 if activation is not None and activation.poll() is None:
