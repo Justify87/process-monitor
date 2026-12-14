@@ -362,7 +362,7 @@ function readEditor(){
   if(/\.(bat|cmd)$/i.test(value.program)&&value.args.length)throw new Error('Batch files require an empty argument list.');
   return value;
 }
-const payload=(s,process=s.process,port=s.port,debug=s.debug,terminal_retention_mib=s.terminal_retention_mib,open_dashboard_on_launch=s.open_dashboard_on_launch)=>({instance:s.instance,revision:s.revision,port,debug,terminal_retention_mib,open_dashboard_on_launch,process});
+const payload=(s,process=s.process,port=s.port,debug=s.debug,terminal_retention_mib=s.terminal_retention_mib,open_dashboard_on_launch=s.open_dashboard_on_launch,stop_managed_on_exit=s.stop_managed_on_exit)=>({instance:s.instance,revision:s.revision,port,debug,terminal_retention_mib,open_dashboard_on_launch,stop_managed_on_exit,process});
 async function openEditor(id=null){
   if(busy||!mayLeave())return;
   await exclusive('Loading application…',async()=>{
@@ -415,6 +415,9 @@ function renderGeneral(s,startup,error){
   clearDraft();base=s;canQuit(s);
   $('port').value=s.port;$('port').min=s.can_quit?'0':'1';$('debug').checked=s.debug;$('terminal-retention').value=s.terminal_retention_mib;
   $('manual-launch-setting').hidden=!s.desktop;
+  $('exit-policy-setting').hidden=!s.desktop;
+  $('exit-policy-help').hidden=!s.desktop;
+  $('stop-managed-on-exit').checked=!!s.stop_managed_on_exit;
   $('open-dashboard-on-launch').checked=!!s.open_dashboard_on_launch;
   $('config-location').textContent=s.config_path;
   portStatus(s);
@@ -432,7 +435,7 @@ $('settings-form').oninput=()=>{generalDirty=true;reportDraft();};
 $('settings-form').onsubmit=e=>{
   e.preventDefault();
   exclusive('Saving preferences…',async()=>{
-    const s=await request('/api/settings','PUT',payload(base,base.process,Number($('port').value),$('debug').checked,Number($('terminal-retention').value),$('open-dashboard-on-launch').checked));
+    const s=await request('/api/settings','PUT',payload(base,base.process,Number($('port').value),$('debug').checked,Number($('terminal-retention').value),$('open-dashboard-on-launch').checked,base.desktop?$('stop-managed-on-exit').checked:undefined));
     base=s;generalDirty=false;portStatus(s);notice('Settings saved. Port, diagnostic level, terminal retention and launch preference apply after restart.','success');
   });
 };
@@ -594,10 +597,13 @@ $('show-diagnostics').onclick=()=>diagnostics();$('monitor-log').onclick=()=>dia
 $('open-data').onclick=()=>exclusive('Opening monitor data folder…',async()=>{await request('/api/diagnostics/open-data','POST');notice('Data folder opened.','success');});
 $('copy-log').onclick=()=>exclusive('Copying log…',async()=>{await navigator.clipboard.writeText($('diagnostic-log').textContent);notice('Log copied.','success');});
 $('quit').onclick=()=>{
-  if(busy||!confirm('Exit Process Monitor and stop all managed applications?'+(dirty()?' Unsaved changes will be discarded.':'')))return;
-  exclusive('Requesting shutdown…',async()=>{
-    await request('/api/quit','POST');closing=true;clearDraft();remember('');$('dashboard').hidden=true;$('logout').hidden=true;$('login').hidden=true;$('separate-session').hidden=true;
-    connection('Shutdown requested','warning');notice('Shutdown requested. Process Monitor will stop its managed applications and exit. Open the EXE again to reconnect.');
+  if(busy)return;
+  exclusive('Checking exit preference…',async()=>{
+    const s=await request('/api/settings');
+    const stop=s.stop_managed_on_exit;
+    if(!confirm((stop?'Exit Process Monitor and stop all managed applications?':'Exit Process Monitor? Managed applications will keep running in the background.')+(dirty()?' Unsaved changes will be discarded.':'')))return;
+    await request('/api/quit?stop_managed_on_exit='+stop,'POST');closing=true;clearDraft();remember('');$('dashboard').hidden=true;$('logout').hidden=true;$('login').hidden=true;$('separate-session').hidden=true;
+    connection('Exit requested','warning');notice(stop?'Exit requested. Process Monitor will stop its managed applications and exit.':'Exit requested. Active applications remain supervised in the background. Open the EXE again to reconnect.');
   });
 };
 window.addEventListener('beforeunload',event=>{if(dirty()||busy||pickerPending){event.preventDefault();event.returnValue='';}});

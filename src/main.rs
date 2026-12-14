@@ -5,6 +5,8 @@ mod config;
 #[cfg(windows)]
 mod desktop;
 #[cfg(windows)]
+mod desktop_session;
+#[cfg(windows)]
 mod job;
 #[cfg(windows)]
 mod terminal;
@@ -41,6 +43,19 @@ fn main() {
             Ok(true) => std::process::exit(0), Ok(false) => std::process::exit(2),
             Err(e) => { desktop::show_error(&format!("Windows service operation failed.\n\n{e:#}")); std::process::exit(1); }
         }
+    }
+    // Internal supervisor has no tray and never attaches to the caller's console.
+    if args.get(1).is_some_and(|arg| arg == "--desktop-supervisor") {
+        let result = (|| -> anyhow::Result<()> {
+            let separate = args.len() == 3 && args[2] == "--separate";
+            anyhow::ensure!(args.len() == 2 || separate, "invalid supervisor arguments");
+            let path = desktop::default_config()?;
+            let lock = config::acquire(&path)?;
+            diagnostics::initialize(&path)?;
+            tray::supervise(path, lock, separate)
+        })();
+        if let Err(e) = result { tracing::error!(error = %e, "desktop supervisor failed"); std::process::exit(1); }
+        return;
     }
     let desktop = args.len() == 1 || (args.len() == 2 && args[1].to_str().is_some_and(|s| matches!(s, "--login" | "--login-dashboard")));
     if !desktop && args.get(1).is_none_or(|arg| arg != "service") {
@@ -101,23 +116,12 @@ fn run(interactive: bool) -> anyhow::Result<()> {
             }
         }
         None | Some("run" | "--login" | "--login-dashboard") => {
-            let lock = match config::acquire(&config) {
-                Ok(lock) => lock,
-                Err(e) if interactive && is_locked(&e) => {
-                    let url = config::existing_url(&config)?;
-                    if !open_existing || desktop::browser_suppressed() { return Ok(()); }
-                    return desktop::open_browser(&url);
-                }
-                Err(e) => return Err(e),
-            };
-            if interactive && !desktop::recover_config(&config)? { return Ok(()); }
-            diagnostics::initialize(&config)?;
             if interactive {
-                // Use the preference from the same configuration snapshot
-                // that the supervisor actually loads; login flags override it.
                 let launch_override = mode.as_deref().map(|flag| flag == OsStr::new("--login-dashboard"));
-                return tray::run(config, lock, launch_override, separate);
+                return tray::run(config, launch_override, separate);
             }
+            let lock = config::acquire(&config)?;
+            diagnostics::initialize(&config)?;
             let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
             let (stop, _) = tokio::sync::watch::channel(false);
             let stop_on_signal = stop.clone();
@@ -135,7 +139,7 @@ fn run(interactive: bool) -> anyhow::Result<()> {
 }
 
 #[cfg(windows)]
-fn is_locked(e: &anyhow::Error) -> bool {
+pub(crate) fn is_locked(e: &anyhow::Error) -> bool {
     e.downcast_ref::<std::io::Error>().is_some_and(|e| matches!(e.raw_os_error(), Some(32 | 33)))
 }
 
