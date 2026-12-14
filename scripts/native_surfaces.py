@@ -64,7 +64,7 @@ def capture(label, hwnd):
             "invalid native capture")
 
 
-def search_icon(hwnd, name, label):
+def search_button(hwnd, name, label):
     executable = shutil.which("winapp")
     p = subprocess.run([executable, "ui", "search", name, "-w", str(hwnd),
                         "--type", "Button", "--json"], capture_output=True,
@@ -74,7 +74,7 @@ def search_icon(hwnd, name, label):
     count = result.get("matchCount")
     if p.returncode == 1 and count == 0:
         return None
-    require(p.returncode == 0 and count == 1, "tray icon query failed or was ambiguous")
+    require(p.returncode == 0 and count == 1, f"button query failed or was ambiguous: {label}")
     match = result["matches"][0]
     return None if match.get("isOffscreen") else match
 
@@ -90,13 +90,13 @@ def current_tray(label, still_running):
         taskbar = find_window("Shell_TrayWnd", None)
         if not taskbar or not visible(taskbar):
             return None
-        if search_icon(taskbar, name, label + "-direct"):
+        if search_button(taskbar, name, label + "-direct"):
             return taskbar
-        toggle = search_icon(taskbar, "Show Hidden Icons", label + "-overflow-button")
+        toggle = search_button(taskbar, "Show Hidden Icons", label + "-overflow-button")
         shell_pid = window_identity(taskbar)["pid"]
         for item in windows(shell_pid):
             if "overflow" in item["class"].lower():
-                if search_icon(item["hwnd"], name, label + "-overflow-search"):
+                if search_button(item["hwnd"], name, label + "-overflow-search"):
                     return item["hwnd"]
         if not toggle:
             return None
@@ -249,12 +249,24 @@ def recovery_case(exe):
         capture(label,hwnd)
         return hwnd
     def choose(label,hwnd,button):
-        get_item=bind(U,"GetDlgItem",W.HWND,W.HWND,C.c_int)
-        expected={"OK":1,"Cancel":2,"Yes":6,"No":7}[button]
-        native_button=get_item(hwnd,expected)
-        require(native_button and window_identity(native_button)["pid"]==process.pid,
-                f"missing actual native {button} button for {label}")
-        cli(label,"ui","click",button,"-w",str(hwnd),"--type","Button","--json")
+        # The actual recovery error dialog was captured with a visible OK
+        # button, yet GetDlgItem(IDOK) returned no matching child. Use the
+        # same UI Automation contract as the tray tests, not an assumed
+        # numeric Win32 resource ID. Resolve the visible unique button inside
+        # the verified fixture dialog, then click that exact selector.
+        def resolve():
+            require(process.poll() is None and visible(hwnd)
+                    and window_identity(hwnd)["pid"]==process.pid,
+                    f"recovery dialog disappeared before {label}")
+            match=search_button(hwnd,button,label+"-button")
+            if match is None: return None
+            require(match.get("name")==button and match.get("selector"),
+                    f"unexpected native button for {label}")
+            return match
+        match=until(resolve,f"actual native {button} button not found for {label}")
+        require(visible(hwnd) and window_identity(hwnd)["pid"]==process.pid,
+                f"recovery dialog identity changed before {label}")
+        cli(label,"ui","click",match["selector"],"-w",str(hwnd),"--json")
         until(lambda:not visible(hwnd),"recovery dialog did not dismiss")
     def launch():
         return subprocess.Popen([str(exe),"--login"],env=env)
@@ -272,6 +284,13 @@ def recovery_case(exe):
             process=launch()
             choose("recovery-blocked-reset",dialog("recovery-blocked"),"Yes")
             error=dialog("recovery-replacement-error","Process Monitor")
+            # Verify the actual diagnostic as well as the window identity
+            # and the original/backup bytes. This is not a generic OK click.
+            raw=cli("recovery-replacement-error-inspect","ui","inspect","-w",str(error),"--json")
+            elements=list(flatten([e for w in json.loads(raw)["windows"] for e in w["elements"]]))
+            message=" ".join(e.get("name","") for e in elements).lower()
+            require("create replacement configuration" in message and "backup retained" in message,
+                    "native recovery error did not describe the failed replacement and retained backup")
             choose("recovery-error-dismiss",error,"OK")
             require(process.wait(timeout=15)!=0,"blocked replacement falsely succeeded")
             require(config.read_bytes()==original,"blocked replacement changed original")
