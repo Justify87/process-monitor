@@ -163,8 +163,7 @@ pub fn cancel_active(id: Option<usize>) {
     });
 }
 
-fn show(hwnd: HWND, id: usize, kind: Kind, cancelled: impl Fn() -> bool) -> Result<Option<String>> {
-    if cancelled() { return Ok(None); }
+fn prepare(kind: Kind) -> Result<Com> {
     let mut ptr = null_mut();
     hr(unsafe { CoCreateInstance(&FileOpenDialog, null_mut(), CLSCTX_INPROC_SERVER,
         &IID_FILE_DIALOG, &mut ptr) }, "create native file dialog")?;
@@ -189,9 +188,24 @@ fn show(hwnd: HWND, id: usize, kind: Kind, cancelled: impl Fn() -> bool) -> Resu
         hr((vtbl.set_ok_label)(ptr, select.as_ptr()), "set native dialog select button")?;
         hr((vtbl.set_filename_label)(ptr, label.as_ptr()), "set native dialog path label")?;
     }
-    // Do not open a dialog after a shutdown or cancelled request that
-    // arrived during CoCreateInstance or one of the reentrant setters.
+    Ok(dialog)
+}
+
+/// Preparation can dispatch reentrant COM messages before Show begins.
+/// Cancellation is checked both before and after preparation, so a request
+/// whose cancellation was already consumed cannot open a new modal window.
+fn prepare_current<T>(cancelled: &impl Fn() -> bool, prepare: impl FnOnce() -> Result<T>) -> Result<Option<T>> {
     if cancelled() { return Ok(None); }
+    let prepared = prepare()?;
+    if cancelled() { return Ok(None); }
+    Ok(Some(prepared))
+}
+
+fn show(hwnd: HWND, id: usize, kind: Kind, cancelled: impl Fn() -> bool) -> Result<Option<String>> {
+    let Some(dialog) = prepare_current(&cancelled, || prepare(kind))? else { return Ok(None); };
+    let ptr = dialog.0;
+    let vtbl = dialog.vtable::<DialogVtbl>();
+    let folder = matches!(kind, Kind::Folder);
     ACTIVE.with(|a| a.set(Some((id, ptr))));
     let active = Active;
     let result = unsafe { (vtbl.show)(ptr, hwnd) };
@@ -255,7 +269,13 @@ mod tests {
         assert!(!request.is_cancelled(&stop));
         // The cancellation precedes the receiver's destruction, exactly as
         // Cancellation::drop publishes before its native wake.
-        cancelled.store(true, Ordering::Release);
+        let prepared = prepare_current(&|| request.is_cancelled(&stop), || {
+            // Deterministically simulate a cancellation arriving while
+            // preparation has control, before native Show is invoked.
+            cancelled.store(true, Ordering::Release);
+            Ok(())
+        }).unwrap();
+        assert!(prepared.is_none());
         assert!(request.is_cancelled(&stop));
         cancelled.store(false, Ordering::Release);
         stop.send_replace(true);
