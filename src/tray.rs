@@ -15,7 +15,6 @@ use windows_sys::Win32::{
 };
 
 const TRAY: u32 = WM_APP + 1;
-const READY: u32 = WM_APP + 2;
 const DONE: u32 = WM_APP + 3;
 const RECREATE: u32 = WM_APP + 4;
 const OPEN: u32 = WM_APP + 5;
@@ -58,10 +57,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             WM_QUERYENDSESSION => 1,
             WM_ENDSESSION => { if wp != 0 { if !stop() { PostQuitMessage(0); } EndMenu(); crate::picker::cancel_active(None); cancel_modal(hwnd); } 0 }
             crate::picker::CANCEL => { crate::picker::cancel_active(Some(wp)); 0 }
-            READY | DONE | RECREATE | crate::picker::REQUEST => {
+            DONE | RECREATE | crate::picker::REQUEST => {
                 // Nested modal message loops can dispatch posted messages.
                 // Retain notifications until the outer owner loop resumes.
-                let bit = match message { READY => 1, DONE => 2, RECREATE => 4, _ => 8 };
+                let bit = match message { DONE => 2, RECREATE => 4, _ => 8 };
                 PENDING.with(|p| p.set(p.get() | bit));
                 if message == DONE { EndMenu(); crate::picker::cancel_active(None); cancel_modal(hwnd); }
                 0
@@ -76,7 +75,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                 }
                 0
             }
-            msg if msg == TASKBAR.load(Ordering::Relaxed) => { PostMessageW(hwnd, RECREATE, 0, 0); 0 }
+            msg if msg != 0 && msg == TASKBAR.load(Ordering::Relaxed) => { PostMessageW(hwnd, RECREATE, 0, 0); 0 }
             _ => DefWindowProcW(hwnd, message, wp, lp),
         }
     }
@@ -97,11 +96,15 @@ impl Owner {
     fn create(with_icon: bool) -> Result<Self> {
         let class = wide(if with_icon { "ProcessMonitor.DesktopOwner" } else { "ProcessMonitor.Supervisor" });
         let title = wide("Process Monitor");
-        let taskbar = wide("TaskbarCreated");
         unsafe {
-            let msg = RegisterWindowMessageW(taskbar.as_ptr());
-            ensure!(msg != 0, "register TaskbarCreated");
-            TASKBAR.store(msg, Ordering::Relaxed);
+            // Explorer broadcasts TaskbarCreated to both top-level HWNDs,
+            // but only the tray owns an icon and may request restoration.
+            if with_icon {
+                let taskbar = wide("TaskbarCreated");
+                let msg = RegisterWindowMessageW(taskbar.as_ptr());
+                ensure!(msg != 0, "register TaskbarCreated");
+                TASKBAR.store(msg, Ordering::Relaxed);
+            }
             let instance = GetModuleHandleW(null());
             ensure!(!instance.is_null(), "get desktop module");
             let mut wc: WNDCLASSW = zeroed();
@@ -233,13 +236,13 @@ pub fn supervise(config: PathBuf, lock: File, separate: bool) -> Result<()> {
     loop {
         let pending = PENDING.with(|p| {
             let bits = p.get();
-            let bit = if bits & 2 != 0 { 2 } else if bits & 1 != 0 { 1 } else if bits & 4 != 0 { 4 } else { bits & 8 };
+            let bit = if bits & 2 != 0 { 2 } else if bits & 8 != 0 { 8 } else { bits & 4 };
             p.set(bits & !bit);
             bit
         });
         let status = if pending != 0 {
             msg.hwnd = owner.hwnd;
-            msg.message = match pending { 1 => READY, 2 => DONE, 4 => RECREATE, _ => crate::picker::REQUEST };
+            msg.message = match pending { 2 => DONE, 4 => RECREATE, _ => crate::picker::REQUEST };
             1
         } else { unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } };
         if status <= 0 {
@@ -249,6 +252,9 @@ pub fn supervise(config: PathBuf, lock: File, separate: bool) -> Result<()> {
         if msg.hwnd == owner.hwnd {
             match msg.message {
                 DONE => break,
+                // Consume an irrelevant notification rather than dispatching
+                // it back to window_proc and re-arming its pending bit.
+                RECREATE => continue,
                 crate::picker::REQUEST => {
                     if let Ok(request) = picker_rx.try_recv() {
                         // Drop the watch read guard before entering COM's modal pump;
