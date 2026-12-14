@@ -439,7 +439,10 @@ mod tests {
         other.action("start").unwrap();
         while start.elapsed() < Duration::from_secs(2) {
             stalled.observe(); other.observe();
-            if other.phase == Phase::Running { break; }
+            // The recorder signals entry before CreateProcessW necessarily
+            // returns, and either launch worker may finish first. Observe
+            // both actual native completions within the original deadline.
+            if other.phase == Phase::Running && stalled.phase == Phase::Running { break; }
             thread::sleep(Duration::from_millis(10));
         }
         let ready = other.phase == Phase::Running;
@@ -447,6 +450,7 @@ mod tests {
         let other_phase = other.phase;
         let stalled_phase = stalled.phase;
         let other_error = other.error.clone();
+        let stalled_error = stalled.error.clone();
         // Inspect real live capture while the recorder has not written yet.
         let state = stalled.output.borrow().clone();
         let mut captured = Vec::new();
@@ -474,7 +478,8 @@ mod tests {
         assert!(had_live && not_recorded,
             "native ping capture while recorder stalled: marker={had_live}, uncommitted={not_recorded}, captured_bytes={}, capture_error={:?}, recording_error={:?}",
             captured.len(), stalled.output.borrow().error, stalled.output.borrow().recording_error);
-        assert_eq!(stalled_phase, Phase::Running, "stalled fixture must remain alive during independent readiness");
+        assert_eq!(stalled_phase, Phase::Running,
+            "stalled fixture did not reach running during independent readiness: {elapsed:?}, error={stalled_error:?}");
         println!("stalled recorder: unrelated readiness={elapsed:?}, live_bytes={}, both generations finalized={:?}", captured.len(), stop.elapsed());
         drop(stalled); drop(other); drop(history);
         std::fs::remove_dir_all(dir).unwrap();
