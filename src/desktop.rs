@@ -231,3 +231,17 @@ pub fn recover_config(path: &Path) -> Result<bool> {
     crate::config::Config::initial()?.save(path).context("create replacement configuration; backup retained")?;
     Ok(true)
 }
+
+/// Per-thread native COM apartment; no role-specific state is shared.
+pub(crate) struct Apartment;
+impl Apartment {
+    pub(crate) fn new() -> Result<Self> {
+        use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        let hr = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+        anyhow::ensure!(hr >= 0, "initialize native desktop COM ({hr:#x})");
+        Ok(Self)
+    }
+}
+impl Drop for Apartment {
+    fn drop(&mut self) { unsafe { windows_sys::Win32::System::Com::CoUninitialize(); } }
+}
