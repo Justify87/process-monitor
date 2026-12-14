@@ -300,14 +300,9 @@ pub fn verify_runtime(path: &Path, sid: &str) -> Result<()> {
 #[cfg(test)]
 pub(crate) fn stage_test_image(dir: &Path, bytes: &[u8]) -> Result<PathBuf> {
     ensure!(create_dir(dir, LOCAL_SERVICE, false)?, "test staging already exists");
-    stage_test_file(dir, "process-monitor.exe", bytes)
-}
-
-#[cfg(test)]
-pub(crate) fn stage_test_file(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf> {
-    let path = dir.join(name);
-    write_new(&path, bytes, LOCAL_SERVICE, false)?;
-    Ok(path)
+    let image = dir.join("process-monitor.exe");
+    write_new(&image, bytes, LOCAL_SERVICE, false)?;
+    Ok(image)
 }
 
 #[cfg(test)]

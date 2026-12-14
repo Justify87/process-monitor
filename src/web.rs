@@ -47,7 +47,6 @@ struct Settings {
     stop_managed_on_exit: bool,
     terminal_retention_mib: u64,
     process: Vec<ProcessConfig>,
-    duplicate_config_ids: Vec<String>,
     can_quit: bool,
     desktop: bool,
     separate_desktop: bool,
@@ -130,84 +129,10 @@ async fn list(State(app): State<Shared>) -> Response {
         Ok(mut guard) => {
             let Some(state) = guard.as_mut() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
             for e in state.entries.iter_mut() { e.observe(); }
-            Json(state.entries.iter().map(|e| {
-                let mut snapshot=e.snapshot();
-                snapshot.duplicate_config=state.entries.iter().any(|other|e.id()!=other.id() && crate::discovery::conflicts(e.config(),other.config()));
-                snapshot
-            }).collect::<Vec<_>>()).into_response()
+            Json(state.entries.iter().map(Entry::snapshot).collect::<Vec<_>>()).into_response()
         }
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "manager unavailable").into_response(),
     }
-}
-
-// Read-only scans happen on explicit UI requests, never on the status poll.
-// Snapshot acquisition is outside the manager lock. Revalidate configuration
-// and actual Job Object membership before publishing results or candidates.
-async fn check_instances(State(app): State<Shared>, RoutePath(id): RoutePath<String>) -> Response {
-    let (config, revision) = {
-        let Ok(guard)=app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
-        let Some(state)=guard.as_ref() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
-        let Some(e)=state.entries.iter().find(|e|e.id()==id) else { return StatusCode::NOT_FOUND.into_response(); };
-        (e.config().clone(),state.revision)
-    };
-    let rows=if crate::discovery::needs_scan(&config) {
-        match discovery_snapshot(&app).await {
-            Ok(rows) => Some(rows),
-            Err(error) if *app.shutdown.borrow() => {
-                tracing::debug!(%error, "instance check cancelled during shutdown");
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
-            }
-            Err(_) => None,
-        }
-    } else { Some(Vec::new()) };
-    let Ok(mut guard)=app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
-    let Some(state)=guard.as_mut() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
-    if *app.shutdown.borrow() || state.revision!=revision { return (StatusCode::CONFLICT,"Settings changed; check again.").into_response(); }
-    let Some(e)=state.entries.iter_mut().find(|e|e.id()==id) else { return StatusCode::NOT_FOUND.into_response(); };
-    e.observe();
-    if !e.detection_editable() { return (StatusCode::CONFLICT,"Wait for the application transition to finish.").into_response(); }
-    let report=if let Some(mut rows)=rows {
-        rows.retain(|row|!e.owns(row));
-        crate::discovery::evaluate(&config,&rows)
-    } else { crate::discovery::Report::new(crate::discovery::Outcome::Unavailable,vec![]) };
-    e.set_detection(report.clone());
-    Json(report).into_response()
-}
-// Discovery is read-only and has no lifetime authority over the supervisor.
-async fn discovery_snapshot(app: &App) -> Result<Vec<crate::discovery::Process>> {
-    let mut stop=app.shutdown.subscribe();
-    tokio::select! {
-        biased;
-        _ = async { if !*stop.borrow() { let _=stop.changed().await; } } => anyhow::bail!("supervisor stopping"),
-        result = crate::discovery::snapshot_async() => result,
-    }
-}
-async fn detection_candidates(State(app): State<Shared>, RoutePath(id): RoutePath<String>) -> Response {
-    let revision={
-        let Ok(guard)=app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
-        let Some(state)=guard.as_ref() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
-        if !state.entries.iter().any(|e|e.id()==id) { return StatusCode::NOT_FOUND.into_response(); }
-        state.revision
-    };
-    let Ok(rows)=discovery_snapshot(&app).await else {
-        return (StatusCode::SERVICE_UNAVAILABLE,"Cannot inspect running processes. Try again.").into_response();
-    };
-    let Ok(mut guard)=app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
-    let Some(state)=guard.as_mut() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
-    if *app.shutdown.borrow() || state.revision!=revision { return (StatusCode::CONFLICT,"Settings changed; check again.").into_response(); }
-    let Some(e)=state.entries.iter_mut().find(|e|e.id()==id) else { return StatusCode::NOT_FOUND.into_response(); };
-    e.observe();
-    if !e.detection_editable() { return (StatusCode::CONFLICT,"Wait for the application transition to finish.").into_response(); }
-    let mut candidates=rows.iter().filter(|row|row.pid!=std::process::id()).filter_map(|row| {
-        // Revalidate live identity before presenting a suggestion.
-        let (_,created,_)=crate::discovery::live(row.pid)?;
-        if created!=row.created { return None; }
-        let managed=e.owns(row);
-        if app.mode==Mode::Service && !managed { return None; }
-        crate::discovery::suggested(row,managed)
-    }).collect::<Vec<_>>();
-    candidates.sort_by_key(|c|(!c.managed,c.profile.executable.clone(),c.pid));
-    Json(candidates).into_response()
 }
 
 async fn action(State(app): State<Shared>, RoutePath((id, action)): RoutePath<(String, String)>) -> Response {
@@ -224,7 +149,6 @@ async fn action(State(app): State<Shared>, RoutePath((id, action)): RoutePath<(S
 fn settings_view(app: &App, state: &SettingsState) -> Settings {
     Settings { instance: state.instance.clone(), revision: state.revision, port: state.config.port, config_path: app.config_path.clone(),
         log_path: app.config_path.with_file_name("monitor.log"), active_port: app.active_port, debug: state.config.debug, open_dashboard_on_launch: state.config.open_dashboard_on_launch, stop_managed_on_exit: !app.mode.desktop() || state.config.stop_managed_on_exit, terminal_retention_mib: state.config.terminal_retention_mib, process: state.config.process.clone(),
-        duplicate_config_ids: state.config.process.iter().filter(|p|state.config.process.iter().any(|other|p.id!=other.id && crate::discovery::conflicts(p,other))).map(|p|p.id.clone()).collect(),
         can_quit: app.mode.can_quit(), desktop: app.mode.desktop(), separate_desktop: app.mode.separate() }
 }
 
@@ -243,16 +167,14 @@ fn apply_settings(state: &mut SettingsState, update: SettingsUpdate, path: &Path
             anyhow::ensure!(!history.contains_app(&p.id), "A removed application identity cannot be reused while terminal history exists; create a new application.");
         }
         if service { crate::service_security::workload(p)?; }
-        if !state.entries.iter().any(|old| old.same_workload(p)) {
+        if !state.config.process.iter().any(|old| old == p) {
             anyhow::ensure!(p.program.is_file(), "{}: application file not found.", p.name);
             anyhow::ensure!(p.cwd.is_dir(), "{}: working directory not found.", p.name);
         }
     }
     for entry in &mut state.entries {
         entry.observe();
-        if let Some(p)=candidate.process.iter().find(|p|entry.same_workload(p)) {
-            anyhow::ensure!(p==entry.config() || entry.detection_editable(), "Wait until {} finishes starting or stopping before changing detection.",entry.id());
-        } else {
+        if !candidate.process.iter().any(|p| p == entry.config()) {
             anyhow::ensure!(entry.editable(), "Stop {} before changing or removing it.", entry.id());
         }
     }
@@ -260,10 +182,8 @@ fn apply_settings(state: &mut SettingsState, update: SettingsUpdate, path: &Path
     candidate.save(path)?;
     let mut previous = std::mem::take(&mut state.entries);
     state.entries = candidate.process.iter().map(|p| {
-        if let Some(i) = previous.iter().position(|e| e.same_workload(p)) {
-            let mut entry=previous.swap_remove(i);
-            if entry.config()!=p { entry.update_detection(p.clone()); }
-            entry
+        if let Some(i) = previous.iter().position(|e| e.config() == p) {
+            previous.swap_remove(i)
         } else { Entry::new_idle(p.clone(), history.clone()).for_service(service) }
     }).collect();
     state.config = candidate;
@@ -838,8 +758,6 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         .route("/api/desktop/attach", post(attach_desktop))
         .route("/api/desktop/browser-failure", post(report_browser_failure))
         .route("/api/quit", post(quit))
-        .route("/api/processes/{id}/check-instances", post(check_instances))
-        .route("/api/processes/{id}/detection-candidates", get(detection_candidates))
         .route("/api/processes/{id}/{action}", post(action))
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app.clone());

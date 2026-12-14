@@ -237,11 +237,6 @@ impl Job {
         Ok(Self { handle, root, pid: info.dwProcessId, _terminal: terminal })
     }
 
-    pub fn owns(&self, pid: u32, created: u64) -> bool {
-        let Some((process, actual, _)) = crate::discovery::live(pid) else { return false; };
-        let mut member = 0;
-        actual == created && unsafe { IsProcessInJob(process.as_raw_handle(), self.handle.as_raw_handle(), &mut member) } != 0 && member != 0
-    }
     pub fn active(&self) -> io::Result<u32> {
         let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { zeroed() };
         unsafe { check(QueryInformationJobObject(self.handle.as_raw_handle(), JobObjectBasicAccountingInformation, (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(), size_of_val(&info) as u32, null_mut()))?; }
@@ -292,7 +287,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let script = dir.join("child.cmd");
         std::fs::write(&script, "@echo off\r\nstart \"\" /b ping.exe -n 60 127.0.0.1\r\nexit /b 0\r\n").unwrap();
-        let p = ProcessConfig { id:"test".into(), name:"Test".into(), program:script, cwd:dir.clone(), args:vec![], autostart:false, autorestart:false, env: Default::default(), detection: crate::discovery::Detection::disabled() };
+        let p = ProcessConfig { id:"test".into(), name:"Test".into(), program:script, cwd:dir.clone(), args:vec![], autostart:false, autorestart:false, env:Default::default() };
         let history = crate::history::History::open(dir.join("terminal-history"), 256);
         let job = Job::launch(&p, &history, crate::terminal::output()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);

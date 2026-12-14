@@ -465,16 +465,6 @@ def recovery_case(exe):
             require(wait_owner(picker_handle,0)==258 and visible(picker)
                     and running()["root_pid"]==workload["root_pid"]
                     and terminal_identity()==terminal,"reattachment replaced picker, workload or terminal")
-            # Actual concurrently living same-image tray, supervisor and picker
-            # must not be offered as external workload learning candidates.
-            # A positive owned-workload assertion prevents an empty-list pass.
-            internal_pids={owner_pid,process.pid,window_identity(picker)["pid"]}
-            candidates=api("/api/processes/native-detach/detection-candidates",timeout=8)
-            require(any(c["pid"]==workload["root_pid"] and c["managed"] for c in candidates),
-                    "owned workload missing from detection candidates")
-            require(not any(c["pid"] in internal_pids for c in candidates),
-                    "internal monitor role leaked into detection candidates")
-            print("AIIP: live tray, supervisor and picker excluded from workload candidates",flush=True)
             require(api("/api/quit?stop_managed_on_exit=false","POST") is True,"second detach rejected")
             require(process.wait(timeout=15)==0 and wait_owner(picker_handle,0)==258,
                     "detaching the replacement tray ended the picker")

@@ -349,17 +349,6 @@ def main():
             expect(page.get_by_role("heading",name="Ping from UI")).to_be_visible(timeout=10000)
             page.get_by_role("button",name="Start",exact=True).click()
             expect(page.locator("#running")).to_have_text("1",timeout=10000)
-            # Inspect and confirm detection without replacing the live job.
-            page.get_by_role("button",name="Instance protection",exact=True).click()
-            expect(page.locator('[data-key="program"]')).to_be_disabled()
-            expect(page.locator("#detect-prevent")).to_be_checked()
-            page.get_by_role("button",name="Learn from running application").click()
-            expect(page.locator("#detect-candidate optgroup").first).to_have_attribute("label","Managed by this application",timeout=12000)
-            page.get_by_role("button",name="Use selected process").click()
-            expect(page.locator("#detect-exe")).not_to_have_value("")
-            page.locator("#detect-mode").select_option("auto")
-            page.get_by_role("button",name="Save application").click()
-            expect(page.locator("#running")).to_have_text("1",timeout=10000)
             assert not terminal_requests and page.evaluate("typeof globalThis.Terminal")=="undefined", "terminal not lazy"
             assert not page.locator("#processes [data-console=terminal]").count(), "closed rows instantiated terminal controls"
             page.screenshot(path="desktop-smoke.png",full_page=True)

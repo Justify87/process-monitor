@@ -388,25 +388,13 @@ mod tests {
             .join(format!("pm-ci-{}", crate::config::random_token()?));
         let mut cleanup = Installation { root, stage, installed: false };
         let image = service_security::stage_test_image(&cleanup.stage, &bytes)?;
-        // A protected, unique ordinary executable supplies a real discovery
-        // target without granting the dedicated account additional rights.
-        let system = PathBuf::from(std::env::var_os("SystemRoot").context("SystemRoot unavailable")?).join("System32");
-        let probe = service_security::stage_test_file(&cleanup.stage, "dedicated-probe.exe", &fs::read(system.join("PING.EXE"))?)?;
-        let mut fixture = crate::config::Config::initial()?;
-        fixture.port = std::net::TcpListener::bind(("127.0.0.1",0))?.local_addr()?.port();
-        fixture.process.push(crate::config::ProcessConfig {
-            id: "discovery-probe".into(), name: "Discovery probe".into(), program: probe,
-            cwd: cleanup.stage.clone(), args: vec!["-n".into(),"120".into(),"127.0.0.1".into()],
-            autostart: false, autorestart: false, env: Default::default(), detection: Default::default(),
-        });
-        let source = service_security::stage_test_file(&cleanup.stage, "config.toml", toml::to_string_pretty(&fixture)?.as_bytes())?;
         let sid = account.sid.clone();
         let name = account.name.clone();
         // Keep a second native credential buffer only in this test process.
         let check_account = Account::from_credentials(
             account.local_user.as_ref().unwrap().to_str().unwrap(),
             Password(account.password.as_ref().unwrap().0.clone()))?;
-        crate::service::install_as(&image, Some(&source), account).context("provision and register dedicated account")?;
+        crate::service::install_as(&image, None, account).context("provision and register dedicated account")?;
         cleanup.installed = true;
         check_account.logon(LOGON32_LOGON_SERVICE)?;
         let actual_image = service_security::image()?;
@@ -444,21 +432,6 @@ mod tests {
         ensure!(unsafe { OpenProcessToken(process.as_raw_handle(), TOKEN_QUERY, &mut token) } != 0, "query actual service token");
         let token = unsafe { OwnedHandle::from_raw_handle(token) };
         ensure!(non_admin_sid(token.as_raw_handle())? == sid, "SCM process ran under wrong principal");
-        // Exercise the real read-only WMI path in the running dedicated service,
-        // not an elevated test-process impersonation or mock provider.
-        {
-            use std::io::{Read, Write};
-            let active = crate::config::Config::load(&config)?;
-            let mut stream = std::net::TcpStream::connect(("127.0.0.1", active.port))?;
-            stream.set_read_timeout(Some(Duration::from_secs(8)))?;
-            stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-            write!(stream, "POST /api/processes/discovery-probe/check-instances HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", active.port, active.token)?;
-            let mut response = String::new();
-            (&mut stream).take(16*1024).read_to_string(&mut response)?;
-            ensure!(response.starts_with("HTTP/1.1 200 ") && response.contains("\"outcome\":\"clear\""),
-                "dedicated service WMI discovery did not return a clear result");
-            println!("AIIP: actual dedicated non-admin SCM account completed read-only WMI discovery");
-        }
         crate::service::manage_registered(Stop)?;
         ensure!(service.query_status()?.current_state == ServiceState::Stopped, "dedicated stop failed");
         drop(service);

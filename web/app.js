@@ -36,8 +36,7 @@ const glyphs={
   wait:'<circle cx="12" cy="12" r="9"/><path d="M12 6v6l4 2"/>',
   alert:'<circle cx="12" cy="12" r="9"/><path d="M12 7v6M12 16h.1"/>',
   unknown:'<circle cx="12" cy="12" r="9"/><path d="M9 9a3 3 0 1 1 4 3l-1 1v1m0 3h.1"/>',
-  exited:'<path d="M5 12h14"/>',
-  scan:'<circle cx="10" cy="10" r="6"/><path d="m14.5 14.5 5 5M10 7v6M7 10h6"/>'
+  exited:'<path d="M5 12h14"/>'
 };
 function icon(name){
   const node=document.createElementNS('http://www.w3.org/2000/svg','svg');
@@ -56,7 +55,7 @@ for(const button of document.querySelectorAll('[data-service]')){
 }
 function connection(text,state){$('connection').textContent=text;$('connection').dataset.state=state;}
 const phases = {starting:'Starting',running:'Running', stopped:'Stopped', stopping:'Stopping', restart_wait:'Restart scheduled', exited:'Exited', failed:'Failed', unknown:'Unknown'};
-let token='', panel='process', base=null, editorId=null, editorDetectionOnly=false, selectedHistory=null;
+let token='', panel='process', base=null, editorId=null, selectedHistory=null;
 const applicationRows=new Map();
 let generalDirty=false, editorDirty=false, startupDirty=false, startupAvailable=false;
 let busy=false, generation=0, timer, refreshing=false, pickerPending=false, closing=false;
@@ -98,7 +97,7 @@ function reportDraft(){
 }
 function mayLeave(){return !dirty()||confirm('Discard unsaved changes?');}
 function clearDraft(){
-  base=null;editorId=null;editorDetectionOnly=false;generalDirty=editorDirty=startupDirty=false;
+  base=null;editorId=null;generalDirty=editorDirty=startupDirty=false;
   $('edit-processes').replaceChildren();reportDraft();
 }
 function showPanel(name){
@@ -137,9 +136,9 @@ function uptime(s){return s==null?'—':Math.floor(s/3600)+'h '+Math.floor(s%360
 function createApplicationRow(id){
   const row=el('article',undefined,'process'),top=el('div',undefined,'process-row');
   const info=el('div',undefined,'info'),title=el('div',undefined,'process-title'),controls=el('div',undefined,'controls');
-  const name=el('h3'),status=el('span'),metadata=el('p',undefined,'muted'),error=el('p',undefined,'error'),detection=el('p',undefined,'detection-state');
+  const name=el('h3'),status=el('span'),metadata=el('p',undefined,'muted'),error=el('p',undefined,'error');
   name.id='application-title-'+id;row.setAttribute('aria-labelledby',name.id);
-  title.append(name,status);info.append(title,metadata,error,detection);
+  title.append(name,status);info.append(title,metadata,error);
   const root=el('div');root.hidden=true;root.id='application-console-'+id;
   let viewer=null,terminalLabel='';
   function close(){if(viewer){viewer.close();viewer=null;root.replaceChildren();}}
@@ -177,9 +176,7 @@ function createApplicationRow(id){
     if(iconOnly)button.setAttribute('aria-label',label);
     else button.append(document.createTextNode(label));
   }
-  const restart=actionButton('restart','Restart',()=>act(id,'restart'),'',true);
-  actionButton('scan','Check instances',()=>checkInstances(id),'',true);
-  actionButton('settings','Instance protection',()=>openEditor(id,true),'',true);
+  actionButton('restart','Restart',()=>act(id,'restart'),'',true);
   const edit=actionButton('edit','Edit',()=>openEditor(id),'',true);
   const remove=actionButton('remove','Remove',()=>removeApplication(id),'danger',true);
   top.append(info,controls);row.append(top,root);
@@ -187,28 +184,16 @@ function createApplicationRow(id){
   function setText(node,value){if(node.textContent!==value)node.textContent=value;}
   function update(p){
     setText(name,p.name);
-    const report=p.detection, outcome=report?.outcome;
-    const externalState=p.editable&&['external','ambiguous','unavailable'].includes(outcome)?outcome:null;
-    const visual=externalState||p.phase;
-    if(phase!==visual){
-      phase=visual;status.className='phase '+visual;
-      const label={external:'Running externally',ambiguous:'Possible duplicate',unavailable:'Detection unavailable'}[visual]||phases[visual]||visual;
-      status.replaceChildren(icon(phaseIcons[visual]||'alert'),document.createTextNode(label));
+    if(phase!==p.phase){
+      phase=p.phase;status.className='phase '+phase;
+      status.replaceChildren(icon(phaseIcons[phase]||'unknown'),document.createTextNode(phases[phase]||phase));
     }
-    const labels={clear:'No matching external instance at last check',external:'Matching external instance',ambiguous:'Possible duplicate — verify identity',unavailable:'Could not inspect processes',unconfigured:'Batch launcher: set up detection profile',disabled:'Duplicate protection off'};
-    let description=report?labels[outcome]||'':!p.protection_enabled?'Duplicate protection off':p.batch_launcher&&!p.profile_configured?'Batch launcher: set up detection profile':'External instances not checked yet';
-    if(report?.pids?.length)description+=' · PID '+report.pids.join(', ');
-    if(report?.checked_at)description+=' · '+new Date(report.checked_at*1000).toLocaleTimeString();
-    if(p.duplicate_config)description+=' · Similar application configuration';
-    setText(detection,description);detection.dataset.warning=String(p.duplicate_config||['external','ambiguous','unavailable','unconfigured'].includes(outcome)||p.batch_launcher&&!p.profile_configured);
-    detection.hidden=!description;
     const pid='Root PID: '+(p.root_pid??'—')+' · Tree: '+(p.active_processes??'—');
     setText(metadata,pid+' · Uptime: '+uptime(p.uptime_seconds)+' · Last exit: '+(p.last_exit??'—')+' · Auto-restart: '+(p.autorestart?'On ('+p.retries+'/5)':'Off'));
     setText(error,p.error||'');error.hidden=!p.error;
-    const canStart=!['starting','running','stopping','unknown'].includes(p.phase);
-    const canStop=!['stopped','exited'].includes(p.phase);
-    primaryAction=canStop&&(!canStart||p.phase==='restart_wait')?'stop':'start';
-    restart.disabled=!!externalState;
+    const canStart=!['starting','running','stopping','unknown'].includes(phase);
+    const canStop=!['stopped','exited'].includes(phase);
+    primaryAction=canStop&&(!canStart||phase==='restart_wait')?'stop':'start';
     secondaryAction=primaryAction==='start'?'stop':'start';
     setPower(power,primaryAction,false);setPower(alternative,secondaryAction,true);
     alternative.hidden=!(canStart&&canStop);
@@ -223,7 +208,7 @@ function createApplicationRow(id){
 function render(items){
   $('running').textContent=items.filter(p=>p.phase==='running').length;
   $('total').textContent=items.length;
-  $('attention').textContent=items.filter(p=>['failed','unknown','restart_wait'].includes(p.phase)||['external','ambiguous','unavailable'].includes(p.detection?.outcome)||p.duplicate_config).length;
+  $('attention').textContent=items.filter(p=>['failed','unknown','restart_wait'].includes(p.phase)).length;
   const ids=new Set(items.map(p=>p.id));
   for(const [id,record] of applicationRows){
     if(!ids.has(id)){record.close();record.row.remove();applicationRows.delete(id);}
@@ -292,7 +277,7 @@ function field(parent,label,key,value,kind=null){
   const row=el('div',undefined,'input-row');row.append(input);parent.append(title,row);
   return input;
 }
-function addEditor(p,onlyDetection){
+function addEditor(p){
   const item=el('fieldset',undefined,'edit-item');item.dataset.id=p.id;
   item.append(el('h3','Application identity'));
   const name=field(item,'Display name','name',p.name);
@@ -355,82 +340,17 @@ function addEditor(p,onlyDetection){
   const batchNotice=el('p','Batch files cannot receive arguments directly. Remove all arguments or use an EXE.','muted note');item.append(batchNotice);
   const updateBatch=()=>{batchNotice.hidden=!/\.(bat|cmd)$/i.test(unquote(program.value.trim()));};
   program.addEventListener('input',updateBatch);updateBatch();
-  if(onlyDetection){
-    for(const input of item.querySelectorAll('input,button,select'))input.disabled=true;
-  }
-  const protection=el('section',undefined,'instance-settings');
-  protection.append(el('h3','Instance protection','form-section'));
-  const prevent=el('input');prevent.type='checkbox';prevent.id='detect-prevent';prevent.checked=p.detection?.prevent_duplicates!==false;
-  const preventLabel=el('label',undefined,'check');preventLabel.htmlFor=prevent.id;preventLabel.append(prevent,document.createTextNode('Prevent duplicate instances'));protection.append(preventLabel);
-  const modes=el('select');modes.id='detect-mode';
-  for(const [key,text] of [['auto','Automatic / launcher'],['profile','Confirmed detection profile']]){
-    const option=el('option',text);option.value=key;modes.append(option);
-  }
-  modes.value=p.detection?.profile?'profile':'auto';
-  const modeLabel=el('label','Detection method');modeLabel.htmlFor=modes.id;protection.append(modeLabel,modes);
-  const hint=el('p','EXE launches use the executable and full arguments. Batch launchers need a confirmed profile to detect the actual child application after the launcher exits. The original start file is never changed.','muted note');
-  protection.append(hint);
-  if(base.duplicate_config_ids?.includes(p.id))protection.append(el('p','Another configured application has a matching launch or detection identity. Allow duplicates explicitly only if intended.','detection-state'));
-  const profile=el('div',undefined,'detection-profile');
-  const exe=el('input');exe.id='detect-exe';exe.value=p.detection?.profile?.executable||'';exe.placeholder='C:\\Application\\python.exe';
-  const exeLabel=el('label','Running executable (full path)');exeLabel.htmlFor=exe.id;profile.append(exeLabel,exe);
-  profile.append(el('p','Required consecutive argument tokens, e.g. a script path or -m and its module name. Avoid secrets. Relative scripts and modules can remain ambiguous.','muted note'));
-  const selector=el('div',undefined,'arguments'),plus=withIcon(el('button','Add detection argument'),'add');plus.type='button';
-  function addSelector(value=''){
-    const line=el('div',undefined,'arg-row'),input=el('input'),remove=withIcon(el('button','Remove detection argument'),'remove');
-    input.value=value;input.dataset.detectArg='1';input.setAttribute('aria-label','Detection argument');remove.type='button';
-    remove.onclick=()=>{line.remove();editorDirty=true;reportDraft();};line.append(input,remove);selector.insertBefore(line,plus);return input;
-  }
-  selector.append(plus);for(const arg of p.detection?.profile?.arguments||[])addSelector(arg);
-  plus.onclick=()=>{addSelector().focus();editorDirty=true;reportDraft();};profile.append(selector);
-  protection.append(profile);
-  const learn=withIcon(el('button','Learn from running application'),'scan');learn.type='button';learn.disabled=!editorId;
-  const choices=el('div');choices.hidden=true;choices.className='detection-choices';
-  const select=el('select');select.id='detect-candidate';
-  const label=el('label','Choose the actual application process');label.htmlFor=select.id;
-  const use=el('button','Use selected process');use.type='button';
-  const text=el('p','Managed processes are listed first. Review the proposed executable and arguments, then save to confirm. Only processes visible to this Windows account and session are offered.','muted note');
-  choices.append(label,select,use,text);protection.append(learn,choices);
-  let candidates=[];
-  learn.onclick=()=>exclusive('Inspecting running processes…',async()=>{
-    candidates=await request('/api/processes/'+encodeURIComponent(editorId)+'/detection-candidates');
-    if(!candidates.length){choices.hidden=true;notice('No identifiable running processes found. Start the application or enter its detection profile manually.');return;}
-    select.replaceChildren();
-    for(const [owned,title] of [[true,'Managed by this application'],[false,'Other running processes']]){
-      const group=el('optgroup');group.label=title;
-      candidates.forEach((c,i)=>{if(c.managed===owned){const option=el('option','PID '+c.pid+' · '+c.profile.executable+' '+c.profile.arguments.join(' '));option.value=String(i);group.append(option);}});
-      if(group.children.length)select.append(group);
-    }
-    choices.hidden=false;notice('Select the actual application, not an updater, shell or temporary worker.');
-  });
-  use.onclick=()=>{
-    const candidate=candidates[Number(select.value)];if(!candidate)return;
-    modes.value='profile';exe.value=candidate.profile.executable;
-    for(const row of selector.querySelectorAll('.arg-row'))row.remove();
-    for(const arg of candidate.profile.arguments)addSelector(arg);
-    choices.hidden=true;syncDetection();editorDirty=true;reportDraft();
-  };
-  function syncDetection(){
-    profile.hidden=modes.value!=='profile';exe.required=!profile.hidden;
-    if(!prevent.checked)hint.textContent='Multiple instances are allowed. A saved profile is retained for later use.';
-    else hint.textContent='EXE launches use the executable and full arguments. Batch launchers need a confirmed profile to detect the actual child application after the launcher exits. The original start file is never changed.';
-  }
-  modes.onchange=syncDetection;prevent.onchange=syncDetection;syncDetection();
-  item.append(protection);
   $('edit-processes').replaceChildren(item);return name;
 }
-function renderEditor(s,id,onlyDetection=false){
+function renderEditor(s,id){
   const p=id?s.process.find(p=>p.id===id):{id:crypto.randomUUID(),name:'',program:'',cwd:'',args:[],autostart:false,autorestart:false};
   if(!p)throw new Error('Application no longer exists. Your draft was not discarded.');
-  clearDraft();base=s;editorId=id;editorDetectionOnly=onlyDetection;canQuit(s);addEditor(p,onlyDetection);
-  $('editor-heading').textContent=onlyDetection?'Instance protection':id?'Edit application':'Add application';showPanel('editor');
+  clearDraft();base=s;editorId=id;canQuit(s);addEditor(p);
+  $('editor-heading').textContent=id?'Edit application':'Add application';showPanel('editor');
 }
 function readEditor(){
   const item=$('edit-processes').firstElementChild;
-  const detection={prevent_duplicates:$('detect-prevent').checked};
-  if($('detect-mode').value==='profile')detection.profile={executable:unquote($('detect-exe').value.trim()),arguments:Array.from(item.querySelectorAll('[data-detect-arg]'),x=>x.value)};
-  if(editorDetectionOnly)return {...base.process.find(p=>p.id===editorId),detection};
-  const value={id:item.dataset.id,detection,args:Array.from(item.querySelectorAll('[data-arg]'),x=>x.value)};
+  const value={id:item.dataset.id,args:Array.from(item.querySelectorAll('[data-arg]'),x=>x.value)};
   for(const input of item.querySelectorAll('[data-key]'))value[input.dataset.key]=input.type==='checkbox'?input.checked:unquote(input.value.trim());
   const variables=Array.from(item.querySelectorAll('.env-row'),row=>[row.querySelector('[data-env-name]').value.trim(),row.querySelector('[data-env-value]').value]);
   const names=new Set();
@@ -443,11 +363,11 @@ function readEditor(){
   return value;
 }
 const payload=(s,process=s.process,port=s.port,debug=s.debug,terminal_retention_mib=s.terminal_retention_mib,open_dashboard_on_launch=s.open_dashboard_on_launch,stop_managed_on_exit=s.desktop?s.stop_managed_on_exit:undefined)=>({instance:s.instance,revision:s.revision,port,debug,terminal_retention_mib,open_dashboard_on_launch,stop_managed_on_exit,process});
-async function openEditor(id=null,onlyDetection=false){
+async function openEditor(id=null){
   if(busy||!mayLeave())return;
   await exclusive('Loading application…',async()=>{
     const s=await request('/api/settings');
-    renderEditor(s,id,onlyDetection);notice('');
+    renderEditor(s,id);notice('');
   });
 }
 $('editor-form').oninput=()=>{editorDirty=true;reportDraft();};
@@ -456,14 +376,13 @@ $('editor-form').onsubmit=e=>{
   exclusive('Saving application…',async()=>{
     const edited=readEditor(),process=base.process.slice();
     if(editorId){const i=process.findIndex(p=>p.id===editorId);if(i<0)throw new Error('Application no longer exists.');process[i]=edited;}else process.push(edited);
-    const saved=await request('/api/settings','PUT',payload(base,process));
-    const only=editorDetectionOnly,duplicate=saved.duplicate_config_ids?.includes(edited.id);
-    clearDraft();showPanel('process');notice((only?'Instance protection saved. Running applications were not restarted.':'Application saved. It will remain stopped until started.')+(duplicate?' A similar application configuration exists.':''),'success');
+    await request('/api/settings','PUT',payload(base,process));
+    clearDraft();showPanel('process');notice('Application saved. It will remain stopped until started.','success');
   });
 };
 $('reload-editor').onclick=()=>{
   if(busy||!mayLeave())return;
-  exclusive('Reloading application…',async()=>{const s=await request('/api/settings');renderEditor(s,editorId,editorDetectionOnly);notice('Application reloaded.');});
+  exclusive('Reloading application…',async()=>{const s=await request('/api/settings');renderEditor(s,editorId);notice('Application reloaded.');});
 };
 $('cancel-editor').onclick=()=>navigate('process');
 $('add-process').onclick=()=>openEditor();
@@ -475,12 +394,6 @@ async function removeApplication(id){
     if(!confirm('Remove '+p.name+' from Process Monitor? Its files will not be deleted.'))return;
     await request('/api/settings','PUT',payload(s,s.process.filter(p=>p.id!==id)));
     notice('Application removed.','success');
-  });
-}
-async function checkInstances(id){
-  await exclusive('Checking for external instances…',async()=>{
-    const result=await request('/api/processes/'+encodeURIComponent(id)+'/check-instances','POST');
-    notice({clear:'No matching external instance at this check.',external:'Matching external application found. It will not be stopped or adopted.',ambiguous:'Possible duplicate. Review the detection profile.',unavailable:'Windows process discovery unavailable.',unconfigured:'No confirmed child-process identity. Learn a detection profile.',disabled:'Duplicate protection disabled.'}[result.outcome]||'Check completed.');
   });
 }
 async function act(id,action){

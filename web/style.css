@@ -154,11 +154,3 @@ details{margin-top:12px}summary{cursor:pointer;font-weight:600;min-height:24px}
 .console-view .controls{gap:4px}
 #history-console .console-view{padding:10px;border:1px solid var(--border);border-radius:var(--radius-panel);background:var(--surface)}
 #terminal-retention{max-width:130px}
-
-/* Instance detection is read-only evidence, separate from owned process state. */
-.phase.external,.phase.ambiguous,.phase.unavailable{color:var(--warning);background:var(--warning-bg)}
-.detection-state{color:var(--muted)}.detection-state[data-warning=true]{color:var(--warning)}
-.instance-settings{border-top:1px solid var(--border);margin-top:16px;padding-top:4px}
-.instance-settings select{width:100%;margin-bottom:4px}.instance-settings>button{margin-top:10px}
-.detection-profile,.detection-choices{margin-top:10px;padding:10px;border:1px solid var(--border);border-radius:var(--radius-control)}
-.detection-choices select{max-width:100%;text-overflow:ellipsis}.detection-choices button{margin-top:6px}
