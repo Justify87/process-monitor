@@ -2,13 +2,13 @@
 //! arbitrary path access, or UI dependencies in foreground/service mode.
 use anyhow::{Context, Result, ensure};
 use std::{cell::Cell, ffi::{c_void, OsString}, os::windows::ffi::OsStringExt,
-    path::PathBuf, ptr::null_mut, sync::{Arc, atomic::{AtomicUsize, Ordering}, mpsc}};
+    path::PathBuf, ptr::null_mut, sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}, mpsc}};
 use tokio::sync::{Semaphore, OwnedSemaphorePermit, oneshot};
 use windows_sys::{core::GUID, Win32::{
     Foundation::HWND, System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER},
     UI::{Shell::{FileOpenDialog, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST,
         FOS_FILEMUSTEXIST, FOS_PICKFOLDERS, FOS_DONTADDTORECENT, SIGDN_FILESYSPATH},
-        WindowsAndMessaging::{PostMessageW, WM_APP}},
+        WindowsAndMessaging::WM_APP},
 }};
 
 pub const REQUEST: u32 = WM_APP + 7;
@@ -24,6 +24,7 @@ pub struct Request {
     id: usize,
     kind: Kind,
     reply: oneshot::Sender<Result<Option<String>>>,
+    cancelled: Arc<AtomicBool>,
     // Retained by the owner even if the HTTP caller disconnects during Show.
     _permit: OwnedSemaphorePermit,
 }
@@ -39,10 +40,17 @@ pub fn channel(hwnd: usize) -> (Client, mpsc::Receiver<Request>) {
     (Client { hwnd, tx, sequence: Arc::new(AtomicUsize::new(1)),
         one: Arc::new(Semaphore::new(1)) }, rx)
 }
-struct Cancellation { hwnd: usize, id: usize, armed: bool }
+struct Cancellation { hwnd: usize, id: usize, cancelled: Arc<AtomicBool>, armed: bool }
 impl Drop for Cancellation {
     fn drop(&mut self) {
-        if self.armed { unsafe { PostMessageW(self.hwnd as HWND, CANCEL, self.id, 0); } }
+        if self.armed {
+            // Publish cancellation before waking the STA. The modal message
+            // may be dispatched while COM is still preparing the dialog.
+            self.cancelled.store(true, Ordering::Release);
+            if let Err(error) = crate::desktop::notify_window(self.hwnd as HWND, CANCEL, self.id) {
+                tracing::warn!(%error, "could not notify native picker cancellation");
+            }
+        }
     }
 }
 impl Client {
@@ -53,9 +61,11 @@ impl Client {
         let permit = self.reserve_native()?;
         let id = self.sequence.fetch_add(1, Ordering::Relaxed);
         let (reply, result) = oneshot::channel();
-        let mut cancel = Cancellation { hwnd: self.hwnd, id, armed: true };
-        self.tx.send(Request { id, kind, reply, _permit: permit }).map_err(|_| Error::Unavailable)?;
-        if unsafe { PostMessageW(self.hwnd as HWND, REQUEST, 0, 0) } == 0 {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut cancel = Cancellation { hwnd: self.hwnd, id, cancelled: cancelled.clone(), armed: true };
+        self.tx.send(Request { id, kind, reply, cancelled, _permit: permit }).map_err(|_| Error::Unavailable)?;
+        if let Err(error) = crate::desktop::notify_window(self.hwnd as HWND, REQUEST, 0) {
+            tracing::error!(%error, "could not wake native picker owner");
             return Err(Error::Unavailable);
         }
         let result = result.await.map_err(|_| Error::Unavailable)?;
@@ -138,7 +148,8 @@ pub fn cancel_active(id: Option<usize>) {
     });
 }
 
-fn show(hwnd: HWND, id: usize, kind: Kind) -> Result<Option<String>> {
+fn show(hwnd: HWND, id: usize, kind: Kind, cancelled: impl Fn() -> bool) -> Result<Option<String>> {
+    if cancelled() { return Ok(None); }
     let mut ptr = null_mut();
     hr(unsafe { CoCreateInstance(&FileOpenDialog, null_mut(), CLSCTX_INPROC_SERVER,
         &IID_FILE_DIALOG, &mut ptr) }, "create native file dialog")?;
@@ -163,11 +174,14 @@ fn show(hwnd: HWND, id: usize, kind: Kind) -> Result<Option<String>> {
         hr((vtbl.set_ok_label)(ptr, select.as_ptr()), "set native dialog select button")?;
         hr((vtbl.set_filename_label)(ptr, label.as_ptr()), "set native dialog path label")?;
     }
+    // Do not open a dialog after a shutdown or cancelled request that
+    // arrived during CoCreateInstance or one of the reentrant setters.
+    if cancelled() { return Ok(None); }
     ACTIVE.with(|a| a.set(Some((id, ptr))));
     let active = Active;
     let result = unsafe { (vtbl.show)(ptr, hwnd) };
     drop(active);
-    if result == CANCELLED { return Ok(None); }
+    if result == CANCELLED || cancelled() { return Ok(None); }
     hr(result, "show native file dialog")?;
     let mut item = null_mut();
     hr(unsafe { (vtbl.get_result)(ptr, &mut item) }, "read native selection")?;
@@ -194,8 +208,8 @@ fn show(hwnd: HWND, id: usize, kind: Kind) -> Result<Option<String>> {
     Ok(Some(path.to_str().context("selected path is not valid Unicode")?.to_owned()))
 }
 
-pub fn handle(hwnd: HWND, request: Request, stopping: bool) {
-    if request.reply.is_closed() { return; }
-    let result = if stopping { Ok(None) } else { show(hwnd, request.id, request.kind) };
+pub fn handle(hwnd: HWND, request: Request, stop: &tokio::sync::watch::Sender<bool>) {
+    let cancelled = || request.cancelled.load(Ordering::Acquire) || request.reply.is_closed() || *stop.borrow();
+    let result = show(hwnd, request.id, request.kind, cancelled);
     let _ = request.reply.send(result);
 }
