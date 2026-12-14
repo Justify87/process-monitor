@@ -189,16 +189,20 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/#{token}", listener.local_addr().unwrap());
         let (release, hold) = mpsc::channel::<()>();
+        let (accepted, connected) = mpsc::channel::<()>();
         let server = thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
             // The peer supplies an incomplete response and remains connected.
             socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 60\r\n\r\nopen").unwrap();
+            let _ = accepted.send(());
             let _ = hold.recv_timeout(Duration::from_secs(8));
         });
         let start = Instant::now();
         let result = preferences(&url);
         let elapsed = start.elapsed();
         let _ = release.send(());
+        // Never join an accept() that did not observe the client.
+        connected.recv_timeout(Duration::from_secs(1)).expect("fixture did not accept the request");
         server.join().unwrap();
         assert!(result.is_err() && elapsed < Duration::from_secs(6),
             "incomplete response did not respect the desktop deadline: {elapsed:?}");
