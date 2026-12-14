@@ -432,22 +432,33 @@ mod tests {
             vec!["-n".into(), "60".into(), "127.0.0.1".into()]);
         let mut other = make("other", system.join("PING.EXE"), system,
             vec!["-n".into(), "60".into(), "127.0.0.1".into()]);
-        let entered = history.stall_recording_for_test("stall");
+        let (entered, release) = history.stall_recording_for_test("stall");
         stalled.action("start").unwrap();
-        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        let blocked_since = entered.recv_timeout(Duration::from_secs(5))
+            .expect("recorder never reached its first-write gate");
+        let readiness = Duration::from_secs(2);
+        // The recorder can reach the gate before CreateProcessW returns.
+        // Establish the stalled fixture's own native readiness separately;
+        // never infer it from the second generation's completion order.
+        while blocked_since.elapsed() < readiness {
+            stalled.observe();
+            if stalled.phase == Phase::Running { break; }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let first_elapsed = blocked_since.elapsed();
+        let first_phase = stalled.phase;
+        let first_error = stalled.error.clone();
         let start = Instant::now();
         other.action("start").unwrap();
-        while start.elapsed() < Duration::from_secs(2) {
+        while start.elapsed() < readiness {
             stalled.observe(); other.observe();
             if other.phase == Phase::Running { break; }
             thread::sleep(Duration::from_millis(10));
         }
-        let ready = other.phase == Phase::Running;
         let elapsed = start.elapsed();
         let other_phase = other.phase;
-        let stalled_phase = stalled.phase;
         let other_error = other.error.clone();
-        // Inspect real live capture while the recorder has not written yet.
+        // Inspect real live capture while the gate is still held.
         let state = stalled.output.borrow().clone();
         let mut captured = Vec::new();
         if let Some(capture) = state.capture {
@@ -462,20 +473,56 @@ mod tests {
             }
         }
         let had_live = captured.windows(b"127.0.0.1".len()).any(|x| x == b"127.0.0.1");
+        // Preserve the five-second minimum fault duration, without using a
+        // timed sleep in the recorder as a surrogate for synchronization.
+        let minimum = Duration::from_secs(5);
+        while blocked_since.elapsed() < minimum {
+            thread::sleep(minimum.saturating_sub(blocked_since.elapsed()));
+        }
+        stalled.observe(); other.observe();
+        let stalled_phase = stalled.phase;
+        let other_still_running = other.phase == Phase::Running;
         let not_recorded = stalled.output.borrow().committed == 0;
         let stop = Instant::now();
-        other.action("stop").unwrap(); stalled.action("stop").unwrap();
-        while (stalled.has_job() || other.has_job()) && stop.elapsed() < Duration::from_secs(10) {
+        let other_stop = other.action("stop");
+        let stalled_stop = stalled.action("stop");
+        let cleanup = Duration::from_secs(10);
+        // Even teardown of another real generation must finish while the
+        // stalled recorder is still held. Retain the single cleanup deadline.
+        while other.has_job() && stop.elapsed() < cleanup {
             stalled.observe(); other.observe();
             thread::sleep(Duration::from_millis(10));
         }
-        assert!(!stalled.has_job() && !other.has_job(), "owned cleanup deadline exceeded");
-        assert!(ready && elapsed < Duration::from_secs(2), "unrelated native readiness: {elapsed:?}, other={other_phase:?}, stalled={stalled_phase:?}, error={other_error:?}");
+        let independent_stop = stop.elapsed();
+        let other_finalized = !other.has_job() && other.phase == Phase::Stopped
+            && other.output.borrow().finalized;
+        let stalled_owned = stalled.has_job();
+        let held = blocked_since.elapsed();
+        let gate_released = release.send(()).is_ok();
+        while (stalled.has_job() || other.has_job()) && stop.elapsed() < cleanup {
+            stalled.observe(); other.observe();
+            thread::sleep(Duration::from_millis(10));
+        }
+        let finalized = stop.elapsed();
+        assert!(!stalled.has_job() && !other.has_job() && finalized < cleanup,
+            "owned cleanup deadline exceeded: {finalized:?}");
+        assert_eq!(stalled.phase, Phase::Stopped);
+        assert!(stalled.output.borrow().finalized, "stalled generation not finalized");
+        assert!(other_stop.is_ok() && stalled_stop.is_ok(), "native stop failed: other={other_stop:?}, stalled={stalled_stop:?}");
+        assert!(gate_released && held >= minimum && stalled_owned,
+            "recorder was not held through independent teardown: {held:?}");
+        assert!(first_phase == Phase::Running && first_elapsed < readiness,
+            "stalled native readiness: {first_elapsed:?}, phase={first_phase:?}, error={first_error:?}");
+        assert!(other_phase == Phase::Running && elapsed < readiness,
+            "unrelated native readiness: {elapsed:?}, other={other_phase:?}, stalled={stalled_phase:?}, error={other_error:?}");
+        assert_eq!(stalled_phase, Phase::Running, "stalled fixture must remain alive during independent readiness");
+        assert!(other_still_running, "independent fixture exited before explicit stop");
         assert!(had_live && not_recorded,
             "native ping capture while recorder stalled: marker={had_live}, uncommitted={not_recorded}, captured_bytes={}, capture_error={:?}, recording_error={:?}",
             captured.len(), stalled.output.borrow().error, stalled.output.borrow().recording_error);
-        assert_eq!(stalled_phase, Phase::Running, "stalled fixture must remain alive during independent readiness");
-        println!("stalled recorder: unrelated readiness={elapsed:?}, live_bytes={}, both generations finalized={:?}", captured.len(), stop.elapsed());
+        assert!(other_finalized && independent_stop < cleanup,
+            "independent generation could not finalize with recorder held: {independent_stop:?}");
+        println!("stalled recorder: first readiness={first_elapsed:?}, unrelated readiness={elapsed:?}, live_bytes={}, held={held:?}, independent cleanup={independent_stop:?}, both generations finalized={finalized:?}", captured.len());
         drop(stalled); drop(other); drop(history);
         std::fs::remove_dir_all(dir).unwrap();
     }
