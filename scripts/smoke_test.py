@@ -896,10 +896,104 @@ def desktop_startup_smoke(exe):
                 winreg.DeleteValue(key, name)
         if root.exists(): shutil.rmtree(root)
 
+
+def aiip_smoke(exe):
+    """External Python identity, batch ownership, reservations and opt-out."""
+    with tempfile.TemporaryDirectory(prefix="pm-aiip-") as directory:
+        root=Path(directory)
+        python=str(Path(sys.executable).resolve())
+        a=root/"app_a.py"; b=root/"app_b.py"
+        for script in (a,b):
+            script.write_text("import os,pathlib,time\npathlib.Path(__file__).with_suffix('.pid').write_text(str(os.getpid()))\ntime.sleep(180)\n",encoding="utf-8")
+        batch_a=root/"a.cmd"; batch_b=root/"b.cmd"
+        for batch,script in ((batch_a,a),(batch_b,b)):
+            batch.write_text(f'@echo off\nstart "" /b "{python}" "{script}"\nexit /b 0\n',encoding="utf-8")
+        p=port(); token=secrets.token_hex(32); base=f"http://127.0.0.1:{p}"
+        cfg=root/"config.toml"
+        entries=[]
+        for id,batch,script,autostart in (("app-a",batch_a,a,True),("app-b",batch_b,b,False),("duplicate-a",batch_a,a,False)):
+            entries.append(dict(id=id,name=id,program=str(batch),cwd=str(root),args=[],autostart=autostart,autorestart=True,
+                                detection=dict(prevent_duplicates=True,profile=dict(executable=python,arguments=[str(script)]))))
+        rows=[f"port={p}",f'token="{token}"']
+        for entry in entries:
+            rows.append("[[process]]")
+            for key,value in entry.items():
+                if key!="detection": rows.append(f"{key}={json.dumps(value)}")
+            rows.extend(["[process.detection]","prevent_duplicates=true","[process.detection.profile]",
+                         f"executable={json.dumps(python)}",f"arguments={json.dumps(entry['detection']['profile']['arguments'])}"])
+        cfg.write_text("\n".join(rows)+"\n",encoding="utf-8")
+        def api(path,method="GET",body=None):
+            headers={"Authorization":"Bearer "+token}
+            if body is not None: headers["Content-Type"]="application/json"
+            req=urllib.request.Request(base+path,data=None if body is None else json.dumps(body).encode(),headers=headers,method=method)
+            with urllib.request.urlopen(req,timeout=10) as response: return json.load(response)
+        def state(id):
+            return next(e for e in api("/api/processes") if e["id"]==id)
+        def act(id,action): return api(f"/api/processes/{id}/{action}","POST")
+        def outcome(id,value):
+            e=state(id)
+            return e if (e.get("detection") or {}).get("outcome")==value and e["editable"] else None
+        def running(id):
+            e=state(id)
+            return e if e["phase"]=="running" and (e["active_processes"] or 0)>0 else None
+        def pidfile(script): return int(script.with_suffix(".pid").read_text())
+        external=subprocess.Popen([python,str(a),"--external"],cwd=root,creationflags=subprocess.CREATE_NO_WINDOW)
+        proc=None
+        try:
+            wait(lambda:pidfile(a)==external.pid)
+            proc=subprocess.Popen([str(exe),"run",str(cfg)],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            blocked=wait(lambda:outcome("app-a","external"))
+            check(external.pid in blocked["detection"]["pids"],"autostart did not identify external Python")
+            check(blocked["active_processes"]==0 and external.poll() is None,"external process was adopted or killed")
+            check(act("app-a","check-instances")["outcome"]=="external","explicit detection missed external process")
+            act("app-a","restart")
+            wait(lambda:outcome("app-a","external"))
+            act("app-b","start")
+            wait(lambda:running("app-b"))
+            child_b=wait(lambda:pidfile(b))
+            wait(lambda:state("app-b")["root_pid"] is None and running("app-b"))
+            candidates=api("/api/processes/app-b/detection-candidates")
+            check(any(c["pid"]==child_b and c["managed"] and c["profile"]["arguments"]==[str(b)] for c in candidates),"managed Python child could not be learned")
+            check(act("app-b","check-instances")["outcome"]=="clear","own job falsely detected as external")
+            act("app-b","stop")
+            wait(lambda:state("app-b")["editable"])
+            check(external.poll() is None and not alive(child_b),"stop affected the wrong Python process")
+            external.terminate();external.wait(timeout=10)
+            a.with_suffix(".pid").unlink()
+            # Two launch requests may arrive before the first Python child exists.
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                list(pool.map(lambda id:act(id,"start"),("app-a","duplicate-a")))
+            winner=wait(lambda:next((id for id in ("app-a","duplicate-a") if running(id)),None))
+            loser="duplicate-a" if winner=="app-a" else "app-a"
+            wait(lambda:outcome(loser,"ambiguous"))
+            owned=wait(lambda:pidfile(a))
+            check(alive(owned),"winning job did not survive")
+            settings=api("/api/settings")
+            check(set(settings["duplicate_config_ids"])=={"app-a","duplicate-a"},"duplicate configuration warning missing")
+            settings_update={k:settings[k] for k in ("instance","revision","port","debug","terminal_retention_mib","process")}
+            for item in settings_update["process"]:
+                if item["id"]==loser: item["detection"]["prevent_duplicates"]=False
+            api("/api/settings","PUT",settings_update)
+            act(loser,"start")
+            wait(lambda:running(loser))
+            check(alive(owned),"opt-out stopped original instance")
+            for id in (winner,loser): act(id,"stop")
+            wait(lambda:all(state(id)["editable"] for id in (winner,loser)))
+            check(not alive(owned),"owned process survived shutdown")
+            print("AIIP: external autostart/restart block, distinct Python identities, surviving batch child, learning, local reservation and explicit opt-out passed")
+        finally:
+            if proc and proc.poll() is None:
+                proc.kill();proc.wait(timeout=10)
+            if external.poll() is None:
+                external.kill();external.wait(timeout=10)
+
 if __name__=="__main__":
     parser=argparse.ArgumentParser()
     parser.add_argument("executable",type=Path); parser.add_argument("--service",action="store_true"); parser.add_argument("--desktop-startup",action="store_true")
     args=parser.parse_args()
     if args.desktop_startup: desktop_startup_smoke(args.executable.resolve())
     elif args.service: protected_service_smoke(args.executable.resolve())
-    else: smoke(args.executable.resolve())
+    else:
+        smoke(args.executable.resolve())
+        aiip_smoke(args.executable.resolve())
