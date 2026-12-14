@@ -100,40 +100,26 @@ pub fn run(config: PathBuf, lock: File, separate: bool) -> Result<()> {
     let mut result = Ok(());
     let mut msg: MSG = unsafe { zeroed() };
     loop {
-        let pending = PENDING.with(|p| {
-            let bits = p.get();
-            let bit = if bits & 1 != 0 { 1 } else { bits & 2 };
-            p.set(bits & !bit);
-            bit
-        });
-        let status = if pending != 0 {
-            msg.hwnd = owner.hwnd;
-            msg.message = if pending == 1 { DONE } else { crate::picker::REQUEST };
-            1
-        } else {
-            match crate::desktop::wait_for_input(&[worker.as_raw_handle()]) {
-                Ok(Some(_)) => break,
-                Ok(None) => {}
-                Err(error) => { result = Err(error); break; }
+        // Both normal and nested modal dispatch use the same window procedure.
+        // Consume its notifications exactly once; never synthesize and
+        // redispatch an already-consumed Windows message.
+        let pending = PENDING.with(|p| p.replace(0));
+        if pending & 1 != 0 || worker.is_finished() { break; }
+        if pending & 2 != 0 {
+            if let Some(request) = picker_rx.take() {
+                crate::picker::handle(owner.hwnd, request, &tx);
             }
-            // PeekMessage also dispatches cross-thread sent notifications.
-            if unsafe { PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) } == 0 { continue; }
-            1
-        };
-        if status <= 0 || msg.message == WM_QUIT { break; }
-        if msg.hwnd == owner.hwnd {
-            match msg.message {
-                DONE => break,
-                crate::picker::REQUEST => {
-                    if let Some(request) = picker_rx.take() {
-                        crate::picker::handle(owner.hwnd, request, &tx);
-                    }
-                    continue;
-                }
-                crate::picker::CANCEL => { crate::picker::cancel_active(Some(msg.wParam)); continue; }
-                _ => {}
-            }
+            continue;
         }
+        match crate::desktop::wait_for_input(&[worker.as_raw_handle()]) {
+            Ok(Some(_)) => break,
+            Ok(None) => {}
+            Err(error) => { result = Err(error); break; }
+        }
+        // PeekMessage also dispatches cross-thread sent notifications. A
+        // sent-only wake may leave no posted message; consume its bits above.
+        if unsafe { PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) } == 0 { continue; }
+        if msg.message == WM_QUIT { break; }
         unsafe { TranslateMessage(&msg); DispatchMessageW(&msg); }
     }
     tx.send_replace(true);
