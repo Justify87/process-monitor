@@ -571,6 +571,19 @@ def shell_case(exe):
         port = until(ready, "actual product endpoint not ready", 30)
         summary.update(endpoint_ready=True, endpoint_port=port)
         observe = browser_observer(expected_browser, port, before, observed, pid, summary)
+        config=tomllib.loads((root/"config.toml").read_text(encoding="utf-8"))
+        require(config["open_dashboard_on_launch"] is False, "cold launch not tray-first")
+        # No suppression flag: the real default startup must be quiet. Allow the
+        # readiness message to reach the tray before checking actual windows.
+        deadline=time.monotonic()+2
+        while time.monotonic()<deadline:
+            require(not observe(), "browser opened during default tray-only startup")
+            require(not windows(pid), "product showed a visible top-level window on startup")
+            time.sleep(.05)
+        summary["silent_start_verified"]=True
+        # Explicit second launch opens the existing owner without changing its state.
+        activation=subprocess.Popen([str(exe)])
+        require(activation.wait(timeout=15)==0, "repeat manual activation failed")
         owned_browser = until(observe, "default browser did not show actual product endpoint", 45)
         summary.update(navigation_verified=True, browser_pid=owned_browser["pid"],
                        browser_hwnd=owned_browser["hwnd"], fragment_absent=True)

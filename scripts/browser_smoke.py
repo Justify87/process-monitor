@@ -219,6 +219,7 @@ def main():
         assert proc.poll() is None
         config=tomllib.loads(path.read_text(encoding="utf-8"))
         assert config["port"]==0 and len(config["token"])==64 and config.get("process",[])==[]
+        assert config["open_dashboard_on_launch"] is False
         assert urllib.parse.urlsplit(url).port not in (0,8787)
         assert url.split("#")[1]!=config["token"],"browser token must not be persistent config token"
         # Second invocation must not replace the first monitor or its configuration.
@@ -337,32 +338,32 @@ def main():
             page.reload()
             expect(page.locator("#running")).to_have_text("1",timeout=10000)
             page.get_by_role("button",name="Console",exact=True).click()
-            expect(page.locator("#console-status")).to_contain_text("Live",timeout=10000)
+            expect(page.locator("#processes [data-console=status]")).to_contain_text("Live",timeout=10000)
             # The real xterm textarea is read-only and a keyboard action must
             # not send any input request or create another transport.
             input_requests=[]
             def collect_input(req):
                 if req.method!="GET" and "/console" in req.url:input_requests.append(req.url)
             page.on("request",collect_input)
-            textarea=page.locator("#console-terminal .xterm-helper-textarea")
+            textarea=page.locator("#processes [data-console=terminal] .xterm-helper-textarea")
             expect(textarea).to_have_js_property("readOnly",True,timeout=10000)
             textarea.focus()
             page.keyboard.type("PM_INPUT_MUST_NOT_BE_SENT")
             page.keyboard.press("Enter")
             assert not input_requests
             page.remove_listener("request",collect_input)
-            rows=page.locator("#console-terminal .xterm-rows")
+            rows=page.locator("#processes [data-console=terminal] .xterm-rows")
             expect(rows).to_contain_text("127.0.0.1",timeout=10000)
             prior=rows.text_content()
-            page.wait_for_function("(prior) => document.querySelector(\'#console-terminal .xterm-rows\').textContent !== prior",arg=prior,timeout=10000)
+            page.wait_for_function("(prior) => document.querySelector(\'#processes [data-console=terminal] .xterm-rows\').textContent !== prior",arg=prior,timeout=10000)
             assert len(terminal_requests)==1,"unexpected duplicate stream"
             page.screenshot(path="desktop-console.png",full_page=True)
             with page.expect_event("requestfailed",predicate=lambda req:req.url.endswith("/console"),timeout=10000):
-                page.get_by_role("button",name="Applications",exact=True).click()
-            assert not page.locator("#console-terminal .xterm").count(),"closed view retained terminal renderer"
+                page.get_by_role("button",name="Console",exact=True).click()
+            assert not page.locator("#processes [data-console=terminal] .xterm").count(),"closed view retained terminal renderer"
             assert len(terminal_requests)==len(terminal_ended)==1,"closed view retained active stream"
             page.get_by_role("button",name="Console",exact=True).click()
-            expect(page.locator("#console-status")).to_contain_text("Live",timeout=10000)
+            expect(page.locator("#processes [data-console=status]")).to_contain_text("Live",timeout=10000)
             expect(rows).to_contain_text("127.0.0.1",timeout=10000)
             assert len(terminal_requests)==2,"reopened view did not reconnect"
             # Headless Chromium may keep all tabs visible; exercise the real
@@ -370,21 +371,21 @@ def main():
             with page.expect_event("requestfailed",predicate=lambda req:req.url.endswith("/console"),timeout=2000):
                 page.evaluate("""() => {Object.defineProperty(document,'hidden',{configurable:true,value:true});
                     document.dispatchEvent(new Event('visibilitychange'));}""")
-            expect(page.locator("#console-terminal .xterm")).to_have_count(0,timeout=2000)
+            expect(page.locator("#processes [data-console=terminal] .xterm")).to_have_count(0,timeout=2000)
             page.evaluate("""() => {delete document.hidden;
                 document.dispatchEvent(new Event('visibilitychange'));}""")
             expect(rows).to_contain_text("127.0.0.1",timeout=10000)
             with page.expect_event("requestfailed",predicate=lambda req:req.url.endswith("/console"),timeout=2000):
-                page.get_by_role("button",name="Applications",exact=True).click()
+                page.get_by_role("button",name="Console",exact=True).click()
             page.once("dialog",lambda dialog:dialog.accept())
             page.get_by_role("button",name="Stop",exact=True).click()
             expect(page.locator("#running")).to_have_text("0",timeout=10000)
             page.get_by_role("button",name="Console",exact=True).click()
-            expect(page.locator("#log-title")).to_contain_text("Ping from UI")
-            expect(page.locator("#console-status")).to_contain_text("Ended",timeout=10000)
-            expect(page.locator("#console-terminal .xterm")).to_be_visible()
-            expect(page.locator("#console-terminal .xterm-rows")).to_contain_text("127.0.0.1",timeout=10000)
-            page.get_by_role("button",name="Monitor log",exact=True).click()
+            expect(page.locator("#process-panel")).to_be_visible()
+            expect(page.locator("#processes [data-console=status]")).to_contain_text("Ended",timeout=10000)
+            expect(page.locator("#processes [data-console=terminal] .xterm")).to_be_visible()
+            expect(page.locator("#processes [data-console=terminal] .xterm-rows")).to_contain_text("127.0.0.1",timeout=10000)
+            page.get_by_role("button",name="Diagnostics",exact=True).click()
             expect(page.locator("#diagnostic-log")).to_contain_text("settings saved")
             page.locator("#show-about").click()
             expect(page.locator("#about-version")).to_contain_text("Version ")
@@ -450,6 +451,8 @@ def main():
             second.close()
             page.get_by_role("button",name="Settings",exact=True).click()
             page.locator("#debug").check()
+            expect(page.locator("#open-dashboard-on-launch")).not_to_be_checked()
+            page.locator("#open-dashboard-on-launch").check()
             page.get_by_role("button",name="Save settings").click()
             expect(page.locator("#general-draft")).to_have_text("No unsaved changes")
             page.screenshot(path="desktop-general.png",full_page=True)
@@ -515,19 +518,19 @@ def main():
                 print("Finalized fixture wire status:",status,flush=True)
                 assert status.startswith("Ended"),status
             page.get_by_role("button",name="Console",exact=True).click()
-            expect(page.locator("#console-status")).to_contain_text("Ended",timeout=10000)
-            expect(page.locator("#console-terminal .xterm-rows")).to_contain_text("TERMINAL_DONE",timeout=20000)
-            expect(page.locator("#console-terminal .xterm-rows")).to_contain_text("PROGRESS 100%")
-            expect(page.locator("#console-terminal .xterm-rows")).not_to_contain_text("PROGRESS 10%")
-            expect(page.locator("#console-terminal .xterm-rows .xterm-fg-1").filter(has_text="RED_MARKER")).to_be_visible()
-            page.locator("#console-search").fill("TERMINAL_DONE")
+            expect(page.locator("#processes [data-console=status]")).to_contain_text("Ended",timeout=10000)
+            expect(page.locator("#processes [data-console=terminal] .xterm-rows")).to_contain_text("TERMINAL_DONE",timeout=20000)
+            expect(page.locator("#processes [data-console=terminal] .xterm-rows")).to_contain_text("PROGRESS 100%")
+            expect(page.locator("#processes [data-console=terminal] .xterm-rows")).not_to_contain_text("PROGRESS 10%")
+            expect(page.locator("#processes [data-console=terminal] .xterm-rows .xterm-fg-1").filter(has_text="RED_MARKER")).to_be_visible()
+            page.locator("#processes [data-console=search]").fill("TERMINAL_DONE")
             page.get_by_role("button",name="Find next").click()
-            expect(page.locator("#console-search-status")).to_contain_text("Match in displayed row")
-            expect(page.locator("#console-follow")).to_have_attribute("aria-pressed","false")
+            expect(page.locator("#processes [data-console=search-status]")).to_contain_text("Match in displayed row")
+            expect(page.locator("#processes [data-console=follow]")).to_have_attribute("aria-pressed","false")
             page.get_by_role("button",name="Increase terminal text size").click()
-            expect(page.locator("#console-zoom-reset")).not_to_have_text("100%")
+            expect(page.locator("#processes [data-console=zoom-reset]")).not_to_have_text("100%")
             page.get_by_role("button",name="Reset terminal text size").click()
-            expect(page.locator("#console-zoom-reset")).to_have_text("100%")
+            expect(page.locator("#processes [data-console=zoom-reset]")).to_have_text("100%")
             page.set_viewport_size({"width":320,"height":844})
             assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"), "terminal page overflows at 320px"
             page.set_viewport_size({"width":1100,"height":800})
@@ -536,12 +539,12 @@ def main():
             assert response.ok
             transcript=response.body()
             assert len(transcript)>32768 and "TERMINAL_DONE \u00fc \u96ea \U0001f680".encode("utf-8") in transcript, "high-volume terminal transcript was truncated"
-            page.get_by_role("button",name="Applications",exact=True).click()
+            page.get_by_role("button",name="Console",exact=True).click()
             page.once("dialog",lambda dialog:dialog.accept())
             page.get_by_role("button",name="Remove",exact=True).click()
             expect(page.locator("#total")).to_have_text("0",timeout=10000)
             persisted=tomllib.loads(path.read_text(encoding="utf-8"))
-            assert persisted.get("process",[])==[] and persisted["debug"] is True
+            assert persisted.get("process",[])==[] and persisted["debug"] is True and persisted["open_dashboard_on_launch"] is True
             page.get_by_role("button",name="Diagnostics",exact=True).click()
             select=page.locator("#terminal-history")
             historic=select.locator("option").filter(has_text="Terminal fixture")
@@ -596,6 +599,7 @@ def main():
             expect(page.locator("#dashboard")).to_be_visible(timeout=15000)
             page.get_by_role("button",name="Settings",exact=True).click()
             expect(page.locator("#port")).to_have_value("8787")
+            expect(page.locator("#open-dashboard-on-launch")).to_be_checked()
             expect(page.locator("#port-status")).to_contain_text("unavailable at startup")
             measure_replay(page,browser,profiles,partial_id)
             assert not errors,errors
@@ -690,6 +694,7 @@ def main():
                     service_page.get_by_role("button",name="Back to applications").click()
                     service_page.get_by_role("button",name="Settings",exact=True).click()
                     expect(service_page.locator("#startup-settings")).to_be_hidden()
+                    expect(service_page.locator("#manual-launch-setting")).to_be_hidden()
                     expect(service_page.locator("#port")).to_have_value(str(service_config["port"]))
                     service_page.get_by_role("button",name="Windows Service",exact=True).click()
                     expect(service_page.locator("#service-controls")).to_be_hidden()

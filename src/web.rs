@@ -41,6 +41,7 @@ struct Settings {
     log_path: PathBuf,
     active_port: u16,
     debug: bool,
+    open_dashboard_on_launch: bool,
     terminal_retention_mib: u64,
     process: Vec<ProcessConfig>,
     can_quit: bool,
@@ -57,6 +58,8 @@ struct SettingsUpdate {
     debug: bool,
     #[serde(default)]
     terminal_retention_mib: Option<u64>,
+    #[serde(default)]
+    open_dashboard_on_launch: Option<bool>,
     process: Vec<ProcessConfig>,
 }
 type Shared = Arc<App>;
@@ -135,7 +138,7 @@ async fn action(State(app): State<Shared>, RoutePath((id, action)): RoutePath<(S
 
 fn settings_view(app: &App, state: &SettingsState) -> Settings {
     Settings { instance: state.instance.clone(), revision: state.revision, port: state.config.port, config_path: app.config_path.clone(),
-        log_path: app.config_path.with_file_name("monitor.log"), active_port: app.active_port, debug: state.config.debug, terminal_retention_mib: state.config.terminal_retention_mib, process: state.config.process.clone(),
+        log_path: app.config_path.with_file_name("monitor.log"), active_port: app.active_port, debug: state.config.debug, open_dashboard_on_launch: state.config.open_dashboard_on_launch, terminal_retention_mib: state.config.terminal_retention_mib, process: state.config.process.clone(),
         can_quit: app.mode.can_quit(), desktop: app.mode.desktop(), separate_desktop: app.mode.separate() }
 }
 
@@ -146,7 +149,7 @@ async fn get_settings(State(app): State<Shared>) -> Response {
 }
 
 fn apply_settings(state: &mut SettingsState, update: SettingsUpdate, path: &Path, history: &Arc<crate::history::History>, service: bool) -> Result<()> {
-    let candidate = Config { port: update.port, token: state.config.token.clone(), debug: update.debug, terminal_retention_mib: update.terminal_retention_mib.unwrap_or(state.config.terminal_retention_mib), process: update.process };
+    let candidate = Config { port: update.port, token: state.config.token.clone(), debug: update.debug, open_dashboard_on_launch: if service { state.config.open_dashboard_on_launch } else { update.open_dashboard_on_launch.unwrap_or(state.config.open_dashboard_on_launch) }, terminal_retention_mib: update.terminal_retention_mib.unwrap_or(state.config.terminal_retention_mib), process: update.process };
     candidate.validate()?;
     for p in &candidate.process {
         if !state.config.process.iter().any(|old| old.id == p.id) {

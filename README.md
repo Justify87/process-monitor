@@ -18,7 +18,7 @@ Manage your local tools from one simple browser dashboard.</p>
 Keep ComfyUI, local servers and other background applications in one place.
 
 - **One portable EXE** — no installer, separate runtime or manual configuration; just Windows and your installed browser.
-- **Application control** — start, stop and restart EXE, BAT and CMD applications in a native background pseudoconsole; open the read-only live Console to see current output and session history.
+- **Application control** — start, stop and restart EXE, BAT and CMD applications in a native background pseudoconsole; expand the read-only live Console directly in each application row; use Diagnostics for retained session history.
 - **Environment overrides** — optional process-local variables in desktop/foreground mode, without changing the monitor or other applications. Protected service mode rejects overrides; do not store credentials in application settings.
 - **Automatic recovery** — optionally restart applications after exit.
 - **System tray** — keep supervising when the browser is closed and launch at Windows sign-in if desired.
@@ -27,7 +27,7 @@ Keep ComfyUI, local servers and other background applications in one place.
 ## Quick start
 
 1. Open [Releases](https://github.com/Justify87/process-monitor/releases) and download the Windows x64 **.exe** under Assets from the newest release (including previews). No source archive is needed.
-2. Save the EXE in a permanent folder and double-click it. The dashboard opens in your browser; settings are created automatically.
+2. Save the EXE in a permanent folder and double-click it. Process Monitor starts in the system tray; settings are created automatically. Open the dashboard from the tray or double-click the running EXE again. Enable **Open dashboard on manual launch** in Settings if you prefer automatic browser opening.
 3. Click **Add application**. Enter a name, select the EXE or batch file and working directory, and add arguments if needed (one field per argument, EXE only).
 4. Click **Save application**, then **Start**.
 
@@ -79,7 +79,7 @@ Desktop applications and credentials are not copied to the service. Setup starts
 
 Service updates require an administrator to stop the service and explicitly replace the protected executable without weakening permissions or overwriting data. If a service cannot start because its port is occupied, an administrator must select a free nonzero port in its configuration while stopped.
 
-**Limitations:** Stop and restart forcibly terminate the complete owned process tree. Running is process existence, not application health. Process Monitor is local-only, supervises applications it starts and is not a Task Manager or resource monitor. The read-only Console connects only while visible. Choose the latest session or a retained historical session, including history of removed applications. Search and copy displayed terminal rows, adjust text zoom, or download retained raw VT bytes. Application output can contain secrets: export only to trusted locations. History retains up to 16 MiB per session, 128 session records and 256 MiB total by default; change the total quota (16–1024 MiB) in Settings, effective after restarting Process Monitor. Older eligible sessions are pruned; active or pinned sessions are not. Existing process-*.log files remain separate original downloads outside automatic pruning. The transcript is a retained ConPTY UTF-8/VT prefix, not an exact log of stdout/stderr calls; incomplete capture or history is indicated. Applications requiring interactive terminal input are not supported. Input is never simulated; a workload waiting for input may remain blocked until you stop or restart it. A native pseudoconsole needs Windows 10 version 1809 or later; independent GUI windows explicitly opened by applications are not hidden.
+**Limitations:** Stop and restart forcibly terminate the complete owned process tree. Running is process existence, not application health. Process Monitor is local-only, supervises applications it starts and is not a Task Manager or resource monitor. The read-only Console connects only while visible. Expand the latest session directly in Applications, or choose a retained historical session in Diagnostics, including history of removed applications. Search and copy displayed terminal rows, adjust text zoom, or download retained raw VT bytes. Application output can contain secrets: export only to trusted locations. History retains up to 16 MiB per session, 128 session records and 256 MiB total by default; change the total quota (16–1024 MiB) in Settings, effective after restarting Process Monitor. Older eligible sessions are pruned; active or pinned sessions are not. Existing process-*.log files remain separate original downloads outside automatic pruning. The transcript is a retained ConPTY UTF-8/VT prefix, not an exact log of stdout/stderr calls; incomplete capture or history is indicated. Applications requiring interactive terminal input are not supported. Input is never simulated; a workload waiting for input may remain blocked until you stop or restart it. A native pseudoconsole needs Windows 10 version 1809 or later; independent GUI windows explicitly opened by applications are not hidden.
 
 ## Development & license
 

@@ -53,7 +53,8 @@ for(const button of document.querySelectorAll('[data-service]')){
 }
 function connection(text,state){$('connection').textContent=text;$('connection').dataset.state=state;}
 const phases = {starting:'Starting',running:'Running', stopped:'Stopped', stopping:'Stopping', restart_wait:'Restart scheduled', exited:'Exited', failed:'Failed', unknown:'Unknown'};
-let token='', panel='process', base=null, editorId=null, selectedLog=null, selectedHistory=null;
+let token='', panel='process', base=null, editorId=null, selectedHistory=null;
+const applicationRows=new Map();
 let generalDirty=false, editorDirty=false, startupDirty=false, startupAvailable=false;
 let busy=false, generation=0, timer, refreshing=false, pickerPending=false, closing=false;
 const dirty=()=>generalDirty||editorDirty||startupDirty;
@@ -62,7 +63,7 @@ function notice(text,kind='info'){
   $('message').textContent=text;$('message').dataset.kind=kind;$('message').hidden=!text;
 }
 function remember(value){
-  if(token!==value)closeConsole();
+  if(token!==value)closeAllConsoles(true);
   token=value;try{if(value)sessionStorage.setItem('pm-token',value);else sessionStorage.removeItem('pm-token');}catch{}
 }
 class HttpError extends Error{constructor(status,text){super(text||'HTTP '+status);this.status=status;}}
@@ -72,10 +73,10 @@ async function request(path,method='GET',body,signal=AbortSignal.timeout(8000),c
   return res.json();
 }
 function connected(){
-  connection('Connected','connected');$('login').hidden=true;$('dashboard').hidden=false;$('logout').hidden=false;if(panel==='diagnostics'&&(selectedLog||selectedHistory))openConsole();
+  connection('Connected','connected');$('login').hidden=true;$('dashboard').hidden=false;$('logout').hidden=false;resumeConsoles();
 }
 function disconnected(error){
-  closeConsole();
+  closeAllConsoles(true);applicationRows.clear();
   connection('Disconnected','warning');
   if(error?.status===401){remember('');$('login').hidden=false;$('separate-session').hidden=true;}
   $('processes').replaceChildren(el('p','Status unavailable. Reconnect or wait for the monitor.','empty'));
@@ -96,7 +97,7 @@ function clearDraft(){
   $('edit-processes').replaceChildren();reportDraft();
 }
 function showPanel(name){
-  if(name!=='diagnostics')closeConsole();
+  if(name!==panel)closeAllConsoles(true);
   panel=name;
   history.replaceState(null,'',location.pathname+(['settings','service','diagnostics','about'].includes(name)?'?view='+name:''));
   for(const p of ['process','editor','settings','service','diagnostics','about'])$(p+'-panel').hidden=p!==name;
@@ -128,13 +129,30 @@ async function exclusive(label,work){
 function uptime(s){return s==null?'—':Math.floor(s/3600)+'h '+Math.floor(s%3600/60)+'m '+s%60+'s';}
 function render(items){
   $('running').textContent=items.filter(p=>p.phase==='running').length;
-  const selected=items.find(p=>p.id===selectedLog);
-  $('console-process-state').textContent=selected&&!selectedHistory?'Application: '+(phases[selected.phase]||selected.phase)+' · Root PID: '+(selected.root_pid??'—')+' · Tree: '+(selected.active_processes??'—'):selectedHistory?'Historical session · independent of current process state':'';
   $('total').textContent=items.length;
   $('attention').textContent=items.filter(p=>['failed','unknown','restart_wait'].includes(p.phase)).length;
   const focusKey=document.activeElement?.dataset.controlKey;
+  const ids=new Set(items.map(p=>p.id));
+  for(const [id,record] of applicationRows){
+    if(!ids.has(id)){record.viewer.close();record.row.remove();applicationRows.delete(id);}
+  }
   const rows=items.map(p=>{
-    const row=el('article',undefined,'process'),info=el('div',undefined,'info'),title=el('div',undefined,'process-title'),controls=el('div',undefined,'controls');
+    let record=applicationRows.get(p.id);
+    if(!record){
+      const row=el('article',undefined,'process'),top=el('div',undefined,'process-row');
+      const root=cloneConsole();root.classList.add('inline-console');
+      root.id='application-console-'+p.id;
+      const viewer=createConsole(root,()=>({id:p.id,history:null}),()=>panel==='process');
+      row.append(top,root);record={row,top,root,viewer,signature:null};
+      applicationRows.set(p.id,record);
+    }
+    const {row,top,root,viewer}=record;
+    // The terminal DOM is never replaced or detached by status refresh.
+    viewer.processState((phases[p.phase]||p.phase)+' · Root PID: '+(p.root_pid??'—')+' · Tree: '+(p.active_processes??'—'));
+    const signature=JSON.stringify(p);
+    if(record.signature===signature)return row;
+    record.signature=signature;
+    const info=el('div',undefined,'info'),title=el('div',undefined,'process-title'),controls=el('div',undefined,'controls');
     const status=withIcon(el('span',phases[p.phase]||p.phase,'phase '+p.phase),phaseIcons[p.phase]||'unknown');
     title.append(el('h3',p.name),status);
     const recovery=el('span','Auto-restart: '+(p.autorestart?'On ('+p.retries+'/5)':'Off'),p.autorestart?'recovery':'');
@@ -142,7 +160,7 @@ function render(items){
     info.append(title,el('p','Root PID: '+(p.root_pid??'—')+' · Tree: '+(p.active_processes??'—')+' · Uptime: '+uptime(p.uptime_seconds),'muted'),history);
     if(p.error)info.append(el('p',p.error,'error'));
     function button(action,label,handler,disabled=false,cls=''){
-      const b=withIcon(el('button',label,cls),action);b.dataset.controlKey=p.id+':'+action;b.disabled=disabled;b.onclick=handler;
+      const b=withIcon(el('button',label,cls),action);b.dataset.controlKey=p.id+':'+action;b.disabled=disabled;b.onclick=handler;b.title=label;
       if(disabled&&['edit','remove'].includes(action))b.title='Stop this application and cancel queued restarts first';
       controls.append(b);
     }
@@ -151,8 +169,15 @@ function render(items){
     button('restart','Restart',()=>act(p.id,'restart'));
     button('edit','Edit',()=>openEditor(p.id),!p.editable);
     button('remove','Remove',()=>removeApplication(p.id),!p.editable,'danger');
-    button('logs','Console',()=>diagnostics(p.id));
-    row.append(info,controls);return row;
+    const toggle=withIcon(el('button','Console','console-toggle'),'logs');
+    toggle.dataset.controlKey=p.id+':logs';toggle.setAttribute('aria-controls',root.id);
+    toggle.setAttribute('aria-expanded',String(!root.hidden));
+    toggle.onclick=()=>{
+      root.hidden=!root.hidden;toggle.setAttribute('aria-expanded',String(!root.hidden));
+      if(root.hidden)viewer.close();else viewer.open();
+    };
+    controls.prepend(toggle);record.toggle=toggle;
+    top.replaceChildren(info,controls);return row;
   });
   if(!rows.length){
     const empty=el('div',undefined,'empty'),art=el('div',undefined,'empty-art');
@@ -160,7 +185,11 @@ function render(items){
     art.innerHTML='<svg viewBox="0 0 160 110" width="144" height="99" focusable="false"><path class="art-brackets" d="M32 44 49 28H111L128 44M32 66 49 82H111L128 66" fill="none" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/><rect class="art-core" x="68" y="43" width="24" height="24" rx="5" fill="none" stroke-width="2" stroke-dasharray="4 3"/></svg>';
     empty.append(art,el('h3','No applications yet'),el('p','Choose Add application to configure your first background application.','muted'));rows.push(empty);
   }
-  $('processes').replaceChildren(...rows);
+  const container=$('processes');
+  // Reconcile in place. Do not detach existing xterm renderers or move focus
+  // on the ordinary status refresh path.
+  for(const child of [...container.children])if(!rows.includes(child))child.remove();
+  for(let i=0;i<rows.length;i++)if(container.children[i]!==rows[i])container.insertBefore(rows[i],container.children[i]||null);
   if(focusKey&&!busy)Array.from($('processes').querySelectorAll('[data-control-key]')).find(b=>b.dataset.controlKey===focusKey)?.focus({preventScroll:true});
 }
 async function refresh(){
@@ -191,7 +220,7 @@ $('login-form').onsubmit=e=>{e.preventDefault();const value=$('token').value.tri
 $('logout').onclick=()=>{
   if(busy||!mayLeave())return;
   generation++;clearTimeout(timer);remember('');clearDraft();showPanel('process');
-  $('processes').replaceChildren();$('diagnostic-log').textContent='';$('log-warning').hidden=true;
+  applicationRows.clear();$('processes').replaceChildren();$('diagnostic-log').textContent='';$('log-warning').hidden=true;
   $('login').hidden=false;$('dashboard').hidden=true;$('logout').hidden=true;$('separate-session').hidden=true;connection('Not connected','neutral');notice('');
 };
 function unquote(s){return s.length>=2&&s.startsWith('"')&&s.endsWith('"')?s.slice(1,-1):s;}
@@ -297,7 +326,7 @@ function readEditor(){
   if(/\.(bat|cmd)$/i.test(value.program)&&value.args.length)throw new Error('Batch files require an empty argument list.');
   return value;
 }
-const payload=(s,process=s.process,port=s.port,debug=s.debug,terminal_retention_mib=s.terminal_retention_mib)=>({instance:s.instance,revision:s.revision,port,debug,terminal_retention_mib,process});
+const payload=(s,process=s.process,port=s.port,debug=s.debug,terminal_retention_mib=s.terminal_retention_mib,open_dashboard_on_launch=s.open_dashboard_on_launch)=>({instance:s.instance,revision:s.revision,port,debug,terminal_retention_mib,open_dashboard_on_launch,process});
 async function openEditor(id=null){
   if(busy||!mayLeave())return;
   await exclusive('Loading application…',async()=>{
@@ -349,6 +378,8 @@ function renderStartup(s){
 function renderGeneral(s,startup,error){
   clearDraft();base=s;canQuit(s);
   $('port').value=s.port;$('port').min=s.can_quit?'0':'1';$('debug').checked=s.debug;$('terminal-retention').value=s.terminal_retention_mib;
+  $('manual-launch-setting').hidden=!s.desktop;
+  $('open-dashboard-on-launch').checked=!!s.open_dashboard_on_launch;
   $('config-location').textContent=s.config_path;
   portStatus(s);
   $('startup-settings').hidden=!s.desktop;
@@ -365,8 +396,8 @@ $('settings-form').oninput=()=>{generalDirty=true;reportDraft();};
 $('settings-form').onsubmit=e=>{
   e.preventDefault();
   exclusive('Saving preferences…',async()=>{
-    const s=await request('/api/settings','PUT',payload(base,base.process,Number($('port').value),$('debug').checked,Number($('terminal-retention').value)));
-    base=s;generalDirty=false;portStatus(s);notice('Settings saved. Port, diagnostic level and terminal retention apply after restart.','success');
+    const s=await request('/api/settings','PUT',payload(base,base.process,Number($('port').value),$('debug').checked,Number($('terminal-retention').value),$('open-dashboard-on-launch').checked));
+    base=s;generalDirty=false;portStatus(s);notice('Settings saved. Port, diagnostic level, terminal retention and launch preference apply after restart.','success');
   });
 };
 $('startup-enabled').onchange=()=>{
@@ -434,19 +465,14 @@ async function loadView(name,id=null){
     $('about-dependencies').textContent=info.dependencies;
     showPanel('about');
   }else if(name==='diagnostics'){
-    const entry=id?s.process.find(p=>p.id===id):null;
-    if(id&&!entry)throw new Error('Application no longer exists.');
-    const log=id?'':await request('/api/diagnostics');
-    closeConsole();clearDraft();selectedLog=id;selectedHistory=null;canQuit(s);
-    // A storage failure must not prevent a live console from opening.
+    const log=await request('/api/diagnostics');
+    closeConsole();clearDraft();selectedHistory=null;canQuit(s);
     try{await Promise.all([loadHistory(),loadLegacy()]);}catch(e){$('history-status').textContent='History unavailable: '+e.message;}
-    $('log-title').textContent=entry?entry.name+' — console':'Diagnostics';
-    $('log-location').textContent=entry?'Managed terminal sessions · read-only':s.log_path;
+    $('log-title').textContent='Diagnostics';$('log-location').textContent=s.log_path;
     $('open-data').hidden=!s.desktop;
-    $('diagnostic-log').textContent=log;$('diagnostic-log').hidden=!!entry;
-    $('console-view').hidden=!entry;
-    const refresh=$('refresh-log');refresh.replaceChildren(document.createTextNode(entry?'Reconnect console':'Refresh log'));withIcon(refresh,'restart');
-    showPanel('diagnostics');if(entry)openConsole();
+    $('diagnostic-log').textContent=log;$('diagnostic-log').hidden=false;
+    historyRoot.hidden=true;
+    showPanel('diagnostics');
   }
 }
 async function navigate(name,id=null,force=false){
@@ -454,20 +480,8 @@ async function navigate(name,id=null,force=false){
   await exclusive('Loading '+name+'…',async()=>{await loadView(name,id);notice('');});
 }
 
-// The terminal and its fetch are owned by the visible diagnostics view, not
-// by the app status timer. Abort on navigation, hidden tab, lock or shutdown.
-let consoleAssets, consoleSession=null, terminalFontSize=13;
-function closeConsole(){
-  const old=consoleSession;consoleSession=null;
-  if(old){old.controller.abort();old.term?.dispose();}
-  $('console-terminal').replaceChildren();
-  $('console-status').textContent='Not connected';
-  delete $('console-status').dataset.replayComplete;
-  delete $('console-status').dataset.renderedBytes;
-  $('console-search-status').textContent='';
-  $('console-search').value='';
-  $('console-process-state').textContent='';
-}
+// One implementation, independent state and lifecycle for each mounted viewer.
+let consoleAssets;
 function terminalAssets(){
   if(!consoleAssets){
     const css=el('link');css.rel='stylesheet';css.href='/xterm.css';
@@ -477,28 +491,52 @@ function terminalAssets(){
   }
   return consoleAssets;
 }
-function consoleVisible(){return panel==='diagnostics'&&!!(selectedLog||selectedHistory)&&!!token&&!closing&&!document.hidden&&!$('dashboard').hidden;}
+async function nativeDownload(endpoint,name){
+  if(!confirm('Download the original raw file? Application output may contain passwords or other sensitive information.'))return;
+  const res=await fetch(endpoint,{method:'POST',headers:{Authorization:'Bearer '+token},cache:'no-store',credentials:'omit'});
+  if(!res.ok)throw new Error('Transcript unavailable (HTTP '+res.status+')');
+  if(res.status===204){notice('No transcript yet.');return;}
+  const {url}=await res.json();
+  if(!/^\/api\/console\/grant\/[a-f0-9]{64}$/.test(url))throw new Error('Invalid download authorization');
+  const a=el('a');a.href=url;a.download=name;a.click();
+}
+
+function cloneConsole(){return $('console-template').content.firstElementChild.cloneNode(true);}
+function createConsole(root,selection,visible){
+  const node=role=>root.querySelector('[data-console="'+role+'"]');
+  let consoleSession=null,terminalFontSize=13;
+function closeConsole(){
+  const old=consoleSession;consoleSession=null;
+  if(old){old.controller.abort();old.term?.dispose();}
+  node('terminal').replaceChildren();
+  node('status').textContent='Not connected';
+  delete node('status').dataset.replayComplete;
+  delete node('status').dataset.renderedBytes;
+  node('search-status').textContent='';
+  node('search').value='';
+}
+function consoleVisible(){return visible()&&!root.hidden&&!!token&&!closing&&!document.hidden&&!$('dashboard').hidden;}
 async function openConsole(){
   if(!consoleVisible()||consoleSession)return;
-  const session={controller:new AbortController(),term:null,follow:true,id:selectedLog,history:selectedHistory,sessionId:null};
+  const session={controller:new AbortController(),term:null,follow:true,...selection(),sessionId:null};
   consoleSession=session;
   const signal=session.controller.signal,active=()=>consoleSession===session&&!signal.aborted;
-  $('console-status').textContent='Loading terminal…';
-  $('console-follow').setAttribute('aria-pressed','true');
+  node('status').textContent='Loading terminal…';
+  node('follow').setAttribute('aria-pressed','true');
   try{
     await terminalAssets();
     if(!active())return;
     function newParser(){
       session.term?.dispose();
-      $('console-terminal').replaceChildren();
+      node('terminal').replaceChildren();
       const term=new globalThis.Terminal({cols:120,rows:30,scrollback:10000,disableStdin:true,
         cursorBlink:false,fontFamily:'Consolas, ui-monospace, monospace',fontSize:terminalFontSize,
         theme:{background:'#10131c',foreground:'#e4e6f0',cursor:'#a8aec4'},
         linkHandler:{activate:()=>{},allowNonHttpProtocols:false}});
-      session.term=term;term.open($('console-terminal'));updateTerminalZoom();
+      session.term=term;term.open(node('terminal'));updateTerminalZoom();
       term.parser.registerOscHandler(52,()=>true);
       term.parser.registerOscHandler(8,()=>true);
-      term.onScroll(()=>{if(!session.writing&&session.follow&&term.buffer.active.viewportY<term.buffer.active.baseY){session.follow=false;$('console-follow').setAttribute('aria-pressed','false');}});
+      term.onScroll(()=>{if(!session.writing&&session.follow&&term.buffer.active.viewportY<term.buffer.active.baseY){session.follow=false;node('follow').setAttribute('aria-pressed','false');}});
       return term;
     }
     let term=newParser();
@@ -516,7 +554,7 @@ async function openConsole(){
     let pending=new Uint8Array(0),offset=0n,partial=false,ended=false,statusText='';
     let batch=new Uint8Array(BATCH_BYTES),batchLength=0,renderedOffset=0n;
     let historical=!!session.history;
-    const statusNode=$('console-status');
+    const statusNode=node('status');
     function renderTerminalStatus(){
       const restoring=!ended&&(statusText.startsWith('Ended')||statusText.startsWith('Historical snapshot'));
       statusNode.textContent=statusText+(partial?' · partial display':'')+(restoring?' · restoring output':'');
@@ -535,7 +573,7 @@ async function openConsole(){
         renderedOffset+=BigInt(batchLength);
         statusNode.dataset.renderedBytes=String(renderedOffset);
         batchLength=0;
-        if(session.follow)term.scrollToBottom();
+        if(session.follow){term.scrollToBottom();node('terminal').scrollTop=node('terminal').scrollHeight;}
       }finally{session.writing=false;}
     }
     try{
@@ -558,7 +596,7 @@ async function openConsole(){
           if(kind===1){
             const id=decoder.decode(payload);if(!/^[a-f0-9]{64}$/.test(id))throw new Error('Invalid terminal session');
             if(session.sessionId)term=newParser();
-            session.sessionId=id;session.lastSearch=null;$('console-search-status').textContent='';offset=0n;partial=false;ended=false;
+            session.sessionId=id;session.lastSearch=null;node('search-status').textContent='';offset=0n;partial=false;ended=false;
             renderedOffset=0n;statusNode.dataset.renderedBytes='0';
             delete statusNode.dataset.replayComplete;
             historical=!!session.history;
@@ -569,8 +607,8 @@ async function openConsole(){
             batch.set(bytes,batchLength);batchLength+=bytes.length;offset+=BigInt(bytes.length);
           }else if(kind===3){
             if(!session.sessionId||ended||size!==8||data.getBigUint64(0)<=offset)throw new Error('Invalid terminal gap');
-            offset=data.getBigUint64(0);renderedOffset=offset;term=newParser();session.lastSearch=null;$('console-search-status').textContent='';partial=true;
-            $('console-status').textContent='Partial output · missing bytes';
+            offset=data.getBigUint64(0);renderedOffset=offset;term=newParser();session.lastSearch=null;node('search-status').textContent='';partial=true;
+            node('status').textContent='Partial output · missing bytes';
           }else if(kind===4){
             if(!session.sessionId||ended||size!==0)throw new Error('Invalid terminal end');
             ended=true;statusNode.dataset.replayComplete='true';renderTerminalStatus();
@@ -592,28 +630,28 @@ async function openConsole(){
       try{await reader.cancel();}catch{}
       reader.releaseLock();
     }
-    if(active()&&!ended)$('console-status').textContent='Disconnected · reconnect to resume';
+    if(active()&&!ended)node('status').textContent='Disconnected · reconnect to resume';
   }catch(e){
     if(active()){
-      $('console-status').textContent='Console unavailable: '+(e.message||String(e));
+      node('status').textContent='Console unavailable: '+(e.message||String(e));
       session.controller.abort();
     }
   }
 }
 function updateTerminalZoom(){
-  $('console-zoom-reset').textContent=Math.round(terminalFontSize/13*100)+'%';
-  $('console-zoom-out').disabled=terminalFontSize<=10;
-  $('console-zoom-in').disabled=terminalFontSize>=24;
+  node('zoom-reset').textContent=Math.round(terminalFontSize/13*100)+'%';
+  node('zoom-out').disabled=terminalFontSize<=10;
+  node('zoom-in').disabled=terminalFontSize>=24;
   if(consoleSession?.term)consoleSession.term.options.fontSize=terminalFontSize;
 }
 function terminalZoom(delta){terminalFontSize=Math.max(10,Math.min(24,delta===0?13:terminalFontSize+delta));updateTerminalZoom();}
-$('console-zoom-out').onclick=()=>terminalZoom(-1);
-$('console-zoom-reset').onclick=()=>terminalZoom(0);
-$('console-zoom-in').onclick=()=>terminalZoom(1);
-$('console-search-form').onsubmit=e=>{
+node('zoom-out').onclick=()=>terminalZoom(-1);
+node('zoom-reset').onclick=()=>terminalZoom(0);
+node('zoom-in').onclick=()=>terminalZoom(1);
+node('search-form').onsubmit=e=>{
   e.preventDefault();
-  const s=consoleSession,t=s?.term,q=$('console-search').value;
-  if(!t||!q){$('console-search-status').textContent='Enter text to find.';return;}
+  const s=consoleSession,t=s?.term,q=node('search').value;
+  if(!t||!q){node('search-status').textContent='Enter text to find.';return;}
   const buffer=t.buffer.active,after=s.lastSearch?.query===q?s.lastSearch.row+1:buffer.viewportY;
   // Search only rendered buffer rows, not raw VT bytes. Map UTF-16 indices
   // to terminal cells so wide and combined glyphs select the right columns.
@@ -629,38 +667,60 @@ $('console-search-form').onsubmit=e=>{
     const index=text.indexOf(q);
     if(index<0)continue;
     const start=cols[index].x,last=cols[index+q.length-1];
-    s.follow=false;$('console-follow').setAttribute('aria-pressed','false');
-    t.select(start,row,last.x+last.width-start);t.scrollToLine(row);
+    s.follow=false;node('follow').setAttribute('aria-pressed','false');
+    t.select(start,row,last.x+last.width-start);t.scrollToLine(row);node('terminal').scrollTop=0;
     s.lastSearch={query:q,row};
-    $('console-search-status').textContent='Match in displayed row '+(row+1)+' · follow paused';
+    node('search-status').textContent='Match in displayed row '+(row+1)+' · follow paused';
     return;
   }
-  $('console-search-status').textContent='No match in displayed terminal rows.';
+  node('search-status').textContent='No match in displayed terminal rows.';
 };
-$('console-follow').onclick=()=>{
+node('follow').onclick=()=>{
   const s=consoleSession;if(!s)return;
-  s.follow=!s.follow;$('console-follow').setAttribute('aria-pressed',String(s.follow));
-  if(s.follow)s.term?.scrollToBottom();
+  s.follow=!s.follow;node('follow').setAttribute('aria-pressed',String(s.follow));
+  if(s.follow){s.term?.scrollToBottom();node('terminal').scrollTop=node('terminal').scrollHeight;}
 };
-$('console-fullscreen').onclick=async()=>{
-  try{if(document.fullscreenElement)await document.exitFullscreen();else await $('console-view').requestFullscreen();}
+node('fullscreen').onclick=async()=>{
+  try{if(document.fullscreenElement===root)await document.exitFullscreen();else await root.requestFullscreen();}
   catch(e){notice('Full screen unavailable: '+e.message,'error');}
 };
-document.addEventListener('fullscreenchange',()=>{$('console-fullscreen').textContent=document.fullscreenElement?'Exit full screen':'Full screen';});
-async function nativeDownload(endpoint,name){
-  if(!confirm('Download the original raw file? Application output may contain passwords or other sensitive information.'))return;
-  const res=await fetch(endpoint,{method:'POST',headers:{Authorization:'Bearer '+token},cache:'no-store',credentials:'omit'});
-  if(!res.ok)throw new Error('Transcript unavailable (HTTP '+res.status+')');
-  if(res.status===204){notice('No transcript yet.');return;}
-  const {url}=await res.json();
-  if(!/^\/api\/console\/grant\/[a-f0-9]{64}$/.test(url))throw new Error('Invalid download authorization');
-  const a=el('a');a.href=url;a.download=name;a.click();
-}
-$('console-download').onclick=()=>exclusive('Preparing transcript…',async()=>{
+root.addEventListener('fullscreenchange',()=>{node('fullscreen').textContent=document.fullscreenElement===root?'Exit full screen':'Full screen';});
+node('download').onclick=()=>exclusive('Preparing transcript…',async()=>{
   const id=consoleSession?.sessionId;
   if(!id){notice('No transcript yet.');return;}
   await nativeDownload('/api/console/sessions/'+encodeURIComponent(id)+'/grant','terminal-'+id+'.vt');
 });
+function copyConsole(){
+  const t=consoleSession?.term;if(!t)return '';
+  if(t.hasSelection())return t.getSelection();
+  const b=t.buffer.active,lines=[];
+  for(let i=0;i<b.length;i++)lines.push(b.getLine(i)?.translateToString(true)||'');
+  return lines.join('\n');
+}
+  node('reconnect').onclick=()=>{closeConsole();openConsole();};
+  node('copy').onclick=()=>exclusive('Copying terminal…',async()=>{await navigator.clipboard.writeText(copyConsole());notice('Terminal copied.','success');});
+  return {close:closeConsole,open:openConsole,copy:copyConsole,processState:text=>{node('process-state').textContent=text;}};
+
+}
+const historyRoot=cloneConsole();
+historyRoot.id='console-view';
+// Stable diagnostics selectors are retained for accessibility and existing tests.
+for(const node of historyRoot.querySelectorAll('[data-console]'))node.id='console-'+node.dataset.console;
+$('history-console').append(historyRoot);
+const historyViewer=createConsole(historyRoot,()=>({id:null,history:selectedHistory}),()=>panel==='diagnostics'&&!!selectedHistory);
+function closeConsole(){historyViewer.close();}
+function openConsole(){historyViewer.open();}
+function closeAllConsoles(collapse=false){
+  closeConsole();
+  for(const record of applicationRows.values()){
+    record.viewer.close();
+    if(collapse){record.root.hidden=true;record.toggle?.setAttribute('aria-expanded','false');}
+  }
+}
+function resumeConsoles(){
+  openConsole();
+  for(const record of applicationRows.values())record.viewer.open();
+}
 async function loadLegacy(){
   const select=$('legacy-history');select.replaceChildren();
   $('legacy-section').hidden=true;
@@ -678,9 +738,8 @@ async function loadHistory(){
   const [records,status]=await Promise.all([request('/api/console/sessions'),request('/api/console/status')]);
   $('history-status').textContent=(status.charged_bytes/1048576).toFixed(1)+' / '+(status.limit_bytes/1048576)+' MiB reserved or retained · '+status.records+' / '+status.record_limit+' sessions'+(status.over_budget?' · over budget':'')+(status.blocked_records?' · '+status.blocked_records+' blocked records':'')+(status.error?' · '+status.error:'');
   const select=$('terminal-history');select.replaceChildren();
-  const first=el('option',selectedLog?'Latest session':'Monitor log');first.value='';select.append(first);
+  const first=el('option','Monitor log');first.value='';select.append(first);
   for(const record of records){
-    if(selectedLog&&record.app_id!==selectedLog)continue;
     const option=el('option',record.app_name+' · '+new Date(record.started_ms).toLocaleString()+' · '+record.recording);
     option.value=record.id;select.append(option);
   }
@@ -688,29 +747,23 @@ async function loadHistory(){
 }
 $('terminal-history').onchange=()=>{
   closeConsole();selectedHistory=$('terminal-history').value||null;
-  $('diagnostic-log').hidden=!!(selectedLog||selectedHistory);
-  $('console-view').hidden=!(selectedLog||selectedHistory);
-  $('log-title').textContent=selectedHistory?'Terminal history':selectedLog?'Application console':'Diagnostics';
+  $('diagnostic-log').hidden=!!selectedHistory;
+  historyRoot.hidden=!selectedHistory;
+  $('log-title').textContent=selectedHistory?'Terminal history':'Diagnostics';
+  historyViewer.processState(selectedHistory?'Historical session · independent of current process state':'');
   openConsole();
 };
-function copyConsole(){
-  const t=consoleSession?.term;if(!t)return '';
-  if(t.hasSelection())return t.getSelection();
-  const b=t.buffer.active,lines=[];
-  for(let i=0;i<b.length;i++)lines.push(b.getLine(i)?.translateToString(true)||'');
-  return lines.join('\n');
-}
-document.addEventListener('visibilitychange',()=>{if(document.hidden)closeConsole();else openConsole();});
-window.addEventListener('pagehide',closeConsole);
+document.addEventListener('visibilitychange',()=>{if(document.hidden)closeAllConsoles();else resumeConsoles();});
+window.addEventListener('pagehide',()=>closeAllConsoles());
 
 function diagnostics(id=null){return navigate('diagnostics',id,true);}
 $('show-processes').onclick=()=>navigate('process');$('show-settings').onclick=()=>navigate('settings');
 $('reload-settings').onclick=()=>navigate('settings',null,true);
 $('show-service').onclick=()=>navigate('service');$('refresh-service').onclick=()=>navigate('service',null,true);
 $('show-about').onclick=()=>navigate('about');
-$('show-diagnostics').onclick=()=>diagnostics();$('monitor-log').onclick=()=>diagnostics();$('refresh-log').onclick=()=>{if(selectedHistory){closeConsole();openConsole();}else diagnostics(selectedLog);};
+$('show-diagnostics').onclick=()=>diagnostics();$('monitor-log').onclick=()=>diagnostics();$('refresh-log').onclick=()=>{if(selectedHistory){closeConsole();openConsole();}else diagnostics();};
 $('open-data').onclick=()=>exclusive('Opening monitor data folder…',async()=>{await request('/api/diagnostics/open-data','POST');notice('Data folder opened.','success');});
-$('copy-log').onclick=()=>exclusive('Copying log…',async()=>{await navigator.clipboard.writeText((selectedLog||selectedHistory)?copyConsole():$('diagnostic-log').textContent);notice('Log copied.','success');});
+$('copy-log').onclick=()=>exclusive('Copying log…',async()=>{await navigator.clipboard.writeText(selectedHistory?historyViewer.copy():$('diagnostic-log').textContent);notice('Log copied.','success');});
 $('quit').onclick=()=>{
   if(busy||!confirm('Exit Process Monitor and stop all managed applications?'+(dirty()?' Unsaved changes will be discarded.':'')))return;
   exclusive('Requesting shutdown…',async()=>{

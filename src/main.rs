@@ -43,7 +43,7 @@ fn main() {
         }
     }
     let desktop = args.len() == 1 || (args.len() == 2 && args[1].to_str().is_some_and(|s| matches!(s, "--login" | "--login-dashboard")));
-    if !desktop && std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new("service")) {
+    if !desktop && args.get(1).and_then(|s| s.to_str()).is_some_and(|s| matches!(s, "--version" | "--licenses" | "run" | "open" | "install-service" | "uninstall-service")) {
         // Preserve redirected streams (including CI). Attach only when the
         // GUI-subsystem process has no stdout/stderr supplied by its caller.
         desktop::attach_cli_console();
@@ -78,9 +78,11 @@ fn run(interactive: bool) -> anyhow::Result<()> {
         ensure!(args.next().is_none() && source.as_ref().is_none_or(|p| p.is_absolute()), "optional absolute service configuration path required");
         return service::install(source.as_deref());
     }
-    let open_on_start = mode.as_deref() != Some(OsStr::new("--login"));
+    // Repeat manual activation is an explicit request to reopen the existing
+    // dashboard. The cold-start preference is independent of login flags.
+    let open_existing = mode.as_deref() != Some(OsStr::new("--login"));
     let separate = if interactive {
-        match desktop::choose_startup(mode.is_some(), open_on_start)? {
+        match desktop::choose_startup(mode.is_some(), open_existing)? {
             desktop::StartupChoice::Desktop => false,
             desktop::StartupChoice::SeparateDesktop => true,
             desktop::StartupChoice::Exit => return Ok(()),
@@ -103,7 +105,7 @@ fn run(interactive: bool) -> anyhow::Result<()> {
                 Ok(lock) => lock,
                 Err(e) if interactive && is_locked(&e) => {
                     let url = config::existing_url(&config)?;
-                    if !open_on_start || desktop::browser_suppressed() { return Ok(()); }
+                    if !open_existing || desktop::browser_suppressed() { return Ok(()); }
                     return desktop::open_browser(&url);
                 }
                 Err(e) => return Err(e),
@@ -111,6 +113,14 @@ fn run(interactive: bool) -> anyhow::Result<()> {
             if interactive && !desktop::recover_config(&config)? { return Ok(()); }
             diagnostics::initialize(&config)?;
             if interactive {
+                let open_on_start = match mode.as_deref() {
+                    Some(flag) => flag == OsStr::new("--login-dashboard"),
+                    None => match std::fs::metadata(&config) {
+                        Ok(_) => config::Config::load(&config)?.open_dashboard_on_launch,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                        Err(e) => return Err(e).context("read launch preference"),
+                    },
+                };
                 return tray::run(config, lock, open_on_start, separate);
             }
             let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
