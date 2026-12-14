@@ -203,15 +203,50 @@ fn request_exit(owner: &TrayWindow, endpoint: &str) {
     }
 }
 
-/// A failed endpoint lookup never grants ownership. Only successful acquisition
-/// of the original exclusive lock permits a cold start. A single recheck covers
-/// the old owner finishing shutdown during an explicit activation.
-fn activate(config: &std::path::Path, separate: bool) -> Result<Option<(String, std::os::windows::io::OwnedHandle, bool)>> {
-    use std::process::{Command, Stdio};
-    for attempt in 0..2 {
+/// Only explicit activation waits for a changing owner. The existing lock
+/// grants authority; endpoint lookup failure never grants ownership.
+fn acquire_activation(config: &std::path::Path, launch_override: Option<bool>) -> Result<Option<std::fs::File>> {
+    use crate::desktop_session::{ExitWaiter, OwnerPreferences, owner_preferences};
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match crate::config::acquire_tray(config) {
+            Ok(lock) => return Ok(Some(lock)),
+            Err(e) if crate::is_locked(&e) => {
+                if let Ok((url, _process)) = crate::config::read_owned_endpoint(config) {
+                    // A confirmed detach has already committed the old tray to
+                    // exit. Never mistake its still-held lock for a live client.
+                    let live = match owner_preferences(&url) {
+                        Ok(OwnerPreferences::Desktop(_)) => !ExitWaiter::open(&url)?.signaled()?,
+                        Ok(OwnerPreferences::Other) => true,
+                        Ok(OwnerPreferences::Stopping) | Err(_) => false,
+                    };
+                    if live {
+                        if launch_override != Some(false) && !crate::desktop::browser_suppressed() {
+                            crate::desktop::open_browser(&url)?;
+                        }
+                        return Ok(None);
+                    }
+                }
+            }
+            Err(e) => return Err(e),
+        }
+        ensure!(Instant::now() < deadline, "Process Monitor is starting or stopping; try opening it again.");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn activate(config: &std::path::Path, separate: bool) -> Result<Option<(String, std::os::windows::io::OwnedHandle, bool, TrayWindow)>> {
+    use std::{process::{Command, Stdio}, time::{Duration, Instant}};
+    use crate::desktop_session::{owner_preferences, OwnerPreferences};
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
         match crate::config::acquire(config) {
             Ok(lock) => {
+                // Recovery is the initial user's modal interaction, before
+                // any tray window or background workload is created.
                 if !crate::desktop::recover_config(config)? { return Ok(None); }
+                let owner = TrayWindow::create()?;
                 drop(lock);
                 let mut command = Command::new(std::env::current_exe()?);
                 command.arg("--desktop-supervisor");
@@ -219,7 +254,7 @@ fn activate(config: &std::path::Path, separate: bool) -> Result<Option<(String, 
                 let mut child = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
                     .spawn().context("start background supervisor")?;
                 return match crate::config::existing_owner(config) {
-                    Ok((endpoint, handle)) => Ok(Some((endpoint, handle, true))),
+                    Ok((endpoint, handle)) => Ok(Some((endpoint, handle, true, owner))),
                     Err(error) => {
                         let _ = child.try_wait();
                         Err(error.context("background supervisor did not publish readiness"))
@@ -227,16 +262,20 @@ fn activate(config: &std::path::Path, separate: bool) -> Result<Option<(String, 
                 };
             }
             Err(error) if crate::is_locked(&error) => {
-                match crate::config::existing_owner(config) {
-                    Ok((endpoint, handle)) => return Ok(Some((endpoint, handle, false))),
-                    Err(_) if attempt == 0 => continue,
-                    Err(error) => return Err(error),
+                if let Ok((endpoint, handle)) = crate::config::read_owned_endpoint(config) {
+                    match owner_preferences(&endpoint) {
+                        Ok(OwnerPreferences::Desktop(_) | OwnerPreferences::Other) =>
+                            return Ok(Some((endpoint, handle, false, TrayWindow::create()?))),
+                        Ok(OwnerPreferences::Stopping) => {}
+                        Err(error) => return Err(error),
+                    }
                 }
             }
             Err(error) => return Err(error),
         }
+        ensure!(Instant::now() < deadline, "Process Monitor is starting or stopping; try opening it again.");
+        thread::sleep(Duration::from_millis(50));
     }
-    unreachable!("bounded desktop activation")
 }
 
 /// The user-visible process owns only the tray and an attachment to the verified
@@ -245,20 +284,9 @@ pub fn run(config: PathBuf, launch_override: Option<bool>, separate: bool) -> Re
     use std::{os::windows::io::AsRawHandle, sync::Arc};
     use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::{WaitForMultipleObjects, GetExitCodeProcess}};
     use crate::desktop_session::{ExitEvent, ExitWaiter};
-    let tray_lock = match crate::config::acquire_tray(&config) {
-        Ok(lock) => lock,
-        Err(e) if crate::is_locked(&e) => {
-            let url = crate::config::existing_url(&config)?;
-            if launch_override != Some(false) && !crate::desktop::browser_suppressed() { crate::desktop::open_browser(&url)?; }
-            return Ok(());
-        }
-        Err(e) => return Err(e),
-    };
+    let Some(tray_lock) = acquire_activation(&config, launch_override)? else { return Ok(()); };
     let _apartment = crate::desktop::Apartment::new()?;
-    let owner = TrayWindow::create()?;
-    let Some((endpoint, process, cold)) = activate(&config, separate)? else { return Ok(()); };
-    // Classify the verified owner through its authenticated API, not a missing
-    // kernel event (which could also mean a desktop startup/shutdown failure).
+    let Some((endpoint, process, cold, owner)) = activate(&config, separate)? else { return Ok(()); };
     let Some(preferences) = crate::desktop_session::preferences(&endpoint)? else {
         if launch_override != Some(false) && !crate::desktop::browser_suppressed() { crate::desktop::open_browser(&endpoint)?; }
         return Ok(());
