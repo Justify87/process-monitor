@@ -161,6 +161,50 @@ fn request(url: &str, method: &str, path: &str, want_body: bool) -> Result<(u16,
 mod tests {
     use super::*;
     #[test]
+    fn native_preferences_request_is_bounded_and_reads_the_typed_body() {
+        use std::{net::TcpListener, sync::mpsc, thread};
+        let token = crate::config::random_token().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/#{token}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 256];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = socket.read(&mut buf).unwrap();
+                assert!(n > 0 && request.len() < 4096);
+                request.extend_from_slice(&buf[..n]);
+            }
+            assert!(request.starts_with(b"GET /api/desktop/preferences HTTP/1.1\r\n"));
+            let body = DesktopPreferences { open_dashboard_on_launch: true, stop_managed_on_exit: false }.wire();
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+            socket.write_all(&body.as_bytes()[..10]).unwrap();
+            socket.write_all(&body.as_bytes()[10..]).unwrap();
+        });
+        let value = preferences(&url).unwrap().unwrap();
+        server.join().unwrap();
+        assert!(value.open_dashboard_on_launch && !value.stop_managed_on_exit);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/#{token}", listener.local_addr().unwrap());
+        let (release, hold) = mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            // The peer supplies an incomplete response and remains connected.
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 60\r\n\r\nopen").unwrap();
+            let _ = hold.recv_timeout(Duration::from_secs(8));
+        });
+        let start = Instant::now();
+        let result = preferences(&url);
+        let elapsed = start.elapsed();
+        let _ = release.send(());
+        server.join().unwrap();
+        assert!(result.is_err() && elapsed < Duration::from_secs(6),
+            "incomplete response did not respect the desktop deadline: {elapsed:?}");
+    }
+
+    #[test]
     fn named_event_reconnects_without_recreating_supervisor() {
         let token = crate::config::random_token().unwrap();
         let event = ExitEvent::create(&token).unwrap();
