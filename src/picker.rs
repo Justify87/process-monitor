@@ -223,8 +223,45 @@ fn show(hwnd: HWND, id: usize, kind: Kind, cancelled: impl Fn() -> bool) -> Resu
     Ok(Some(path.to_str().context("selected path is not valid Unicode")?.to_owned()))
 }
 
+impl Request {
+    fn is_cancelled(&self, stop: &tokio::sync::watch::Sender<bool>) -> bool {
+        self.cancelled.load(Ordering::Acquire) || self.reply.is_closed() || *stop.borrow()
+    }
+}
+
 pub fn handle(hwnd: HWND, request: Request, stop: &tokio::sync::watch::Sender<bool>) {
-    let cancelled = || request.cancelled.load(Ordering::Acquire) || request.reply.is_closed() || *stop.borrow();
-    let result = show(hwnd, request.id, request.kind, cancelled);
+    let result = show(hwnd, request.id, request.kind, || request.is_cancelled(stop));
     let _ = request.reply.send(result);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn failed_notification_releases_native_admission() {
+        let (client, inbox) = channel(0);
+        assert!(matches!(client.pick(Kind::File).await, Err(Error::Unavailable)));
+        assert!(inbox.take().is_none());
+        assert!(client.reserve_native().is_ok());
+    }
+
+    #[tokio::test]
+    async fn preparation_observes_cancellation_before_dialog_registration() {
+        let permit = Arc::new(Semaphore::new(1)).acquire_owned().await.unwrap();
+        let (reply, result) = oneshot::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let request = Request { id: 1, kind: Kind::File, reply, cancelled: cancelled.clone(), _permit: permit };
+        let (stop, _) = tokio::sync::watch::channel(false);
+        assert!(!request.is_cancelled(&stop));
+        // The cancellation precedes the receiver's destruction, exactly as
+        // Cancellation::drop publishes before its native wake.
+        cancelled.store(true, Ordering::Release);
+        assert!(request.is_cancelled(&stop));
+        cancelled.store(false, Ordering::Release);
+        stop.send_replace(true);
+        assert!(request.is_cancelled(&stop));
+        stop.send_replace(false);
+        drop(result);
+        assert!(request.is_cancelled(&stop));
+    }
 }
