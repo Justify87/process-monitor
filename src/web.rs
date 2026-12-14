@@ -109,6 +109,7 @@ async fn about() -> Json<About> {
 
 async fn index() -> Html<&'static str> { Html(include_str!("../web/index.html")) }
 async fn js() -> impl IntoResponse { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../web/app.js")) }
+async fn console_js() -> impl IntoResponse { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../web/console.js")) }
 async fn css() -> impl IntoResponse { ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], include_str!("../web/style.css")) }
 async fn xterm_js() -> impl IntoResponse { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../web/vendor/xterm.js")) }
 async fn xterm_css() -> impl IntoResponse { ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], include_str!("../web/vendor/xterm.css")) }
@@ -648,7 +649,7 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         state: Mutex::new(Some(SettingsState { config, revision: 0, instance: crate::config::random_token()?, entries })),
         config_path: config_path.to_owned(),
         history,
-        viewers: Arc::new(tokio::sync::Semaphore::new(8)),
+        viewers: Arc::new(tokio::sync::Semaphore::new(4)),
         grants: Mutex::new(std::collections::HashMap::new()),
         shutdown: stop.clone(),
         mode,
@@ -657,6 +658,7 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
     let router = Router::new()
         .route("/", get(index))
         .route("/app.js", get(js))
+        .route("/console.js", get(console_js))
         .route("/xterm.js", get(xterm_js))
         .route("/xterm.css", get(xterm_css))
         .route("/style.css", get(css))
@@ -828,7 +830,7 @@ mod terminal_feed_tests {
             s.committed = 3;
         });
         let (shutdown, _) = tokio::sync::watch::channel(false);
-        let permits = Arc::new(tokio::sync::Semaphore::new(8));
+        let permits = Arc::new(tokio::sync::Semaphore::new(4));
         let make = || ConsoleFeed { history: history.clone(), latest: Some(output.subscribe()),
             initial: None, shutdown: shutdown.subscribe(), _viewer: permits.clone().try_acquire_owned().unwrap(),
             session: None, offset: 0, opened: None, status: String::new(), ended: false };

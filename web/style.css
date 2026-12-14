@@ -61,9 +61,9 @@ label:not(.check){display:block;font-weight:600;margin:8px 0 4px}
 #message[data-kind=success]{color:var(--success);background:var(--success-bg)}
 #message[data-kind=error],#log-warning{color:var(--danger);background:var(--danger-bg)}
  .section-title{margin-bottom:10px}.section-title p{margin-top:5px}
-.summary{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-bottom:10px}
-.summary span{color:var(--muted);font-size:.8125rem;overflow-wrap:anywhere}
-.summary>div{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:6px 10px;flex-wrap:wrap}.summary strong{font-size:1.125rem;font-variant-numeric:tabular-nums;line-height:1.25}
+.summary{display:flex;align-items:center;flex-wrap:wrap;gap:6px 16px;margin-bottom:8px;color:var(--muted);font-size:.8125rem}
+.summary strong{font-size:inherit;color:var(--text);font-variant-numeric:tabular-nums}
+.summary span+span{border-inline-start:1px solid var(--border);padding-inline-start:12px}
 #processes{display:grid;gap:6px}
 .process{padding:0;min-width:0}.process-row{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;padding:9px 10px}
 .info{flex:1 1 330px;min-width:0;overflow-wrap:anywhere}
@@ -79,7 +79,7 @@ label:not(.check){display:block;font-weight:600;margin:8px 0 4px}
 .error{color:var(--danger)}.recovery{color:var(--teal)}
 #separate-session{color:var(--warning);background:var(--warning-bg)}
 .process .controls{justify-content:flex-end;align-self:center;gap:6px;max-width:100%}
-.process .controls button{padding-inline:7px}.console-toggle[aria-expanded=true]{color:var(--brand);background:var(--brand-subtle)}.console-toggle[aria-expanded=true] .icon{transform:rotate(90deg)}
+.process .controls button{padding-inline:7px}.process .icon-action{min-width:32px}.console-toggle[aria-expanded=true]{color:var(--brand);background:var(--brand-subtle)}.console-toggle[aria-expanded=true] .icon{transform:rotate(90deg)}
 .empty{text-align:center;padding:32px 16px}.empty p{margin-top:5px}
 .empty-art{width:152px;max-width:100%;margin:0 auto 12px;border-radius:12px;background:var(--brand-subtle)}
 .empty-art svg{display:block;max-width:100%;height:auto;margin:auto}
@@ -103,7 +103,7 @@ details{margin-top:12px}summary{cursor:pointer;font-weight:600;min-height:24px}
   nav button{min-height:36px;padding:8px;font-size:.8125rem}
   nav .exit{margin-left:0}
   .app-header,.section-title{align-items:flex-start}
-  .summary{gap:8px}.summary>div{padding:10px}
+  .summary{gap:6px}
   
   .process .controls{justify-content:flex-start}
 }
@@ -127,7 +127,7 @@ details{margin-top:12px}summary{cursor:pointer;font-weight:600;min-height:24px}
 
 /* Terminal cell geometry is fixed for lossless replay across viewers. */
 .console-view{min-width:0;}
-[data-console=terminal]{overflow:auto;max-width:100%;padding:.5rem;background:#10131c;border-radius:var(--radius-control);color-scheme:dark;}
+[data-console=terminal]{overflow-x:auto;overflow-y:hidden;max-width:100%;padding:.5rem;background:#10131c;border-radius:var(--radius-control);color-scheme:dark;}
 [data-console=terminal] .xterm{width:max-content;min-width:0;}
 .console-view:fullscreen{padding:1rem;overflow:auto;background:var(--canvas);}
 [data-console=follow][aria-pressed=true]{color:var(--teal);background:var(--teal-bg);}
@@ -143,10 +143,8 @@ details{margin-top:12px}summary{cursor:pointer;font-weight:600;min-height:24px}
 [data-console=search-status]:empty,[data-console=process-state]:empty{display:none}
 [data-console=terminal]:focus-visible{outline:2px solid var(--focus);outline-offset:3px}
 
-/* Native terminal cell geometry remains fixed; only the outer viewport is resized. */
+/* Keep a single vertical scrolling authority (xterm), with horizontal overflow for the fixed 120-column grid. */
 .inline-console{border-top:1px solid var(--border);padding:8px 10px;}
-.inline-console [data-console=terminal]{height:300px;min-height:120px;max-height:75vh;resize:vertical;}
-.inline-console:fullscreen [data-console=terminal]{height:auto;max-height:none;resize:none;}
 .console-view .note{margin-top:4px}
 .console-view .section-title{gap:6px;margin-bottom:6px}
 .console-view .controls{gap:4px}

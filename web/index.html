@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>Process Monitor</title><link rel="icon" type="image/svg+xml" href="/process-monitor.svg"><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script></head>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>Process Monitor</title><link rel="icon" type="image/svg+xml" href="/process-monitor.svg"><link rel="stylesheet" href="/style.css"><script type="module" src="/app.js"></script></head>
 <body><main>
 <header class="app-header">
   <div class="brand"><img class="brand-mark" src="/process-monitor.svg" alt="" width="36" height="36"><div><h1>Process Monitor</h1></div></div>
@@ -25,7 +25,7 @@
 <div class="content">
 <section id="process-panel" aria-labelledby="process-heading">
   <div class="section-title"><div><h2 id="process-heading">Applications</h2></div><button id="add-process" class="primary">Add application</button></div>
-  <div class="summary"><div><span>Running</span><strong id="running">—</strong></div><div><span>Configured</span><strong id="total">—</strong></div><div><span>Needs attention</span><strong id="attention">—</strong></div></div>
+  <div class="summary" aria-label="Application status"><span><strong id="running">—</strong> running</span><span><strong id="total">—</strong> configured</span><span><strong id="attention">—</strong> need attention</span></div>
   <div id="processes"></div>
   <p class="muted note">Stop and restart forcibly terminate the complete owned process tree. Running indicates process existence, not application health.</p>
 </section>
@@ -106,7 +106,7 @@
     <p data-console="search-status" class="muted note" role="status"></p>
     <p data-console="process-state" class="muted note"></p>
     <div data-console="terminal" role="region" aria-label="Read-only application terminal" tabindex="0"></div>
-    <p class="muted note">Read-only · 120 × 30 terminal · current or selected session · raw retained transcript download.</p>
+    <p class="muted note">Read-only · 120 × 30 · up to four concurrent viewers and download grants.</p>
   </div>
 </template>
 </body></html>

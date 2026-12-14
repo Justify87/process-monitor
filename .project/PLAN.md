@@ -8,4 +8,4 @@ Scope: owner means the monitor EXE itself, not managed workloads. Preserve the e
 - M04 / F10: replace obsolete README screenshots with actual validated captures.
 - M05: review, run existing Windows validation, remove plan before frozen Ready candidate, verify acceptance. No merge or release without explicit authorization.
 
-Status: M01 test implementation underway; reported machine-specific flash not yet reproduced. All runtime evidence pending.
+Status: M01 native observer and opt-in test implemented; reported machine-specific flash not yet reproduced. M02/M03 initial consolidation implemented; static review, runtime evidence, screenshots and final acceptance pending.

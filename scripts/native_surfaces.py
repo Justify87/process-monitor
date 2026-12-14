@@ -596,7 +596,7 @@ def verify_startup_observer():
         control = subprocess.Popen([str(Path(os.environ["SystemRoot"])/"System32"/"cmd.exe"),
                                     "/d", "/k", "rem startup observer control"],
                                    creationflags=subprocess.CREATE_NEW_CONSOLE)
-        until(probe.consoles, "observer missed positive console-window control", 10)
+        until(lambda: probe.consoles() or None, "observer missed positive console-window control", 10)
     finally:
         if control is not None:
             control.terminate()

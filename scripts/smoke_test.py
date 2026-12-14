@@ -299,7 +299,8 @@ time.sleep(180)
             # Close one and prove a new viewer can be admitted within 2 s.
             import contextlib
             with contextlib.ExitStack() as stack:
-                views=[stack.enter_context(viewer()) for _ in range(8)]
+                views=[stack.enter_context(viewer()) for _ in range(4)]
+                check(isinstance(api('/api/processes'), list), 'control API unavailable at full viewer capacity')
                 denied("/api/processes/listener/console","GET",429)
                 denied(f"/api/console/sessions/{session_id}/grant","POST",429)
                 views[0].close()
@@ -318,7 +319,7 @@ time.sleep(180)
                     return None
             expiring=wait(available_grant,timeout=2)
             deadline=time.monotonic()+31
-            print("Native ConPTY, redirected parent stdio isolation, all three native console handles, invisible console, UTF-8 download, running history, eight-viewer admission, one-use grants and original legacy bytes verified")
+            print("Native ConPTY, redirected parent stdio isolation, all three native console handles, invisible console, UTF-8 download, running history, four-viewer admission, one-use grants and original legacy bytes verified")
             bad={k:settings[k] for k in ("instance","revision","port","debug","process")}
             denied("/api/settings","PUT",400,body={**bad,"terminal_retention_mib":15})
             denied("/api/settings","PUT",400,body={**bad,"terminal_retention_mib":1025})
@@ -384,7 +385,7 @@ time.sleep(180)
             while (remaining:=deadline-time.monotonic())>0: time.sleep(remaining)
             denied(expiring,"GET",404,auth=False)
             with contextlib.ExitStack() as stack:
-                for _ in range(8): stack.enter_context(viewer())
+                for _ in range(4): stack.enter_context(viewer())
                 denied("/api/processes/listener/console","GET",429)
             print("Expired grant released its shared viewer permit")
             proc.kill(); proc.wait(timeout=10)
