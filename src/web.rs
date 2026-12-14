@@ -783,13 +783,10 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
                     if !*stop.borrow() { for e in state.entries.iter_mut() { e.tick(); } }
                     // A detached supervisor is no longer needed once all
                     // applications and queued restarts have finished.
-                    if let Some(event) = &app.desktop_exit {
-                        match event.signaled() {
-                            Ok(true) if state.entries.iter().all(Entry::editable) => { stop.send_replace(true); }
-                            Ok(_) => {}
-                            Err(error) => break Err(error.context("observe confirmed desktop detach")),
-                        }
-                    }
+                    // Failure to observe a notification is not consent to stop.
+                    // Keep the original owner available until an explicit exit.
+                    if app.desktop_exit.as_ref().is_some_and(|event| matches!(event.signaled(), Ok(true)))
+                        && state.entries.iter().all(Entry::editable) { stop.send_replace(true); }
                 }
             }
         }
