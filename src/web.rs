@@ -151,7 +151,14 @@ async fn check_instances(State(app): State<Shared>, RoutePath(id): RoutePath<Str
         (e.config().clone(),state.revision)
     };
     let rows=if crate::discovery::needs_scan(&config) {
-        tokio::task::spawn_blocking(crate::discovery::bounded_snapshot).await.ok().and_then(|result|result.ok())
+        match discovery_snapshot(&app).await {
+            Ok(rows) => Some(rows),
+            Err(error) if *app.shutdown.borrow() => {
+                tracing::debug!(%error, "instance check cancelled during shutdown");
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+            Err(_) => None,
+        }
     } else { Some(Vec::new()) };
     let Ok(mut guard)=app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
     let Some(state)=guard.as_mut() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
@@ -166,6 +173,15 @@ async fn check_instances(State(app): State<Shared>, RoutePath(id): RoutePath<Str
     e.set_detection(report.clone());
     Json(report).into_response()
 }
+// Discovery is read-only and has no lifetime authority over the supervisor.
+async fn discovery_snapshot(app: &App) -> Result<Vec<crate::discovery::Process>> {
+    let mut stop=app.shutdown.clone();
+    tokio::select! {
+        biased;
+        _ = async { if !*stop.borrow() { let _=stop.changed().await; } } => anyhow::bail!("supervisor stopping"),
+        result = crate::discovery::snapshot_async() => result,
+    }
+}
 async fn detection_candidates(State(app): State<Shared>, RoutePath(id): RoutePath<String>) -> Response {
     let revision={
         let Ok(guard)=app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
@@ -173,7 +189,7 @@ async fn detection_candidates(State(app): State<Shared>, RoutePath(id): RoutePat
         if !state.entries.iter().any(|e|e.id()==id) { return StatusCode::NOT_FOUND.into_response(); }
         state.revision
     };
-    let Ok(Ok(rows))=tokio::task::spawn_blocking(crate::discovery::bounded_snapshot).await else {
+    let Ok(rows)=discovery_snapshot(&app).await else {
         return (StatusCode::SERVICE_UNAVAILABLE,"Cannot inspect running processes. Try again.").into_response();
     };
     let Ok(mut guard)=app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };

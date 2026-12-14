@@ -271,19 +271,35 @@ fn owner(h: windows_sys::Win32::Foundation::HANDLE) -> Option<String> {
 static SCANS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 struct ScanPermit;
 impl Drop for ScanPermit { fn drop(&mut self) { SCANS.fetch_sub(1,std::sync::atomic::Ordering::AcqRel); } }
-pub fn bounded_snapshot() -> Result<Vec<Process>> {
+fn start_scan(deliver: impl FnOnce(Result<Vec<Process>>) + Send + 'static) -> Result<()> {
     use std::sync::atomic::Ordering;
     SCANS.try_update(Ordering::AcqRel,Ordering::Acquire,|n|(n<16).then_some(n+1)).map_err(|_|anyhow::anyhow!("process discovery is busy"))?;
     let permit=ScanPermit;
-    let (tx,rx)=std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new().name("process-discovery".into()).spawn(move||{
         let _permit=permit;
-        let _=tx.send(snapshot());
+        deliver(snapshot());
     })?;
+    Ok(())
+}
+pub fn bounded_snapshot() -> Result<Vec<Process>> {
+    let (tx,rx)=std::sync::mpsc::sync_channel(1);
+    start_scan(move |result| { let _=tx.send(result); })?;
     rx.recv_timeout(Duration::from_secs(6)).context("process discovery timed out")?
+}
+// HTTP requests need no blocking runtime task. A dropped receiver never
+// holds the supervisor runtime open; the same native admission limit applies.
+pub async fn snapshot_async() -> Result<Vec<Process>> {
+    let (tx,rx)=tokio::sync::oneshot::channel();
+    start_scan(move |result| { let _=tx.send(result); })?;
+    tokio::time::timeout(Duration::from_secs(6),rx).await
+        .context("process discovery timed out")?.context("process discovery worker ended")?
 }
 fn snapshot() -> Result<Vec<Process>> {
     let own_session = session(std::process::id())?;
+    // The executable is the product identity, irrespective of its transient
+    // tray, supervisor, picker or administration role. Never infer it from
+    // a process name or command-line flag supplied by another application.
+    let (_,_,own_image) = live(std::process::id()).context("cannot identify monitor image")?;
     let own_user = owner(unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() }).context("cannot identify monitor user")?;
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()?; }
     let _com = Com;
@@ -306,6 +322,7 @@ fn snapshot() -> Result<Vec<Process>> {
         }
         let o = item[0].take().context("missing WMI process row")?;
         let pid = number(&o,w!("ProcessId"))?;
+        if pid == std::process::id() { continue; }
         let name = string(&o,w!("Name")).unwrap_or_default();
         let image = string(&o,w!("ExecutablePath")).map(PathBuf::from);
         let creation = string(&o,w!("CreationDate"));
@@ -316,6 +333,7 @@ fn snapshot() -> Result<Vec<Process>> {
             rows.push(Process { pid, created:0, executable:image, name, same_user:None, arguments:None });
             continue;
         };
+        if same_path(&exe,&own_image) { continue; }
         let same_user = owner(h.as_raw_handle()).map(|sid| sid == own_user);
         if same_user == Some(false) { continue; }
         let trusted = same_user == Some(true) && session(pid).ok()==Some(own_session) && image.as_ref().is_some_and(|p|same_path(p,&exe))
