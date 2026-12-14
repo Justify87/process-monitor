@@ -834,10 +834,12 @@ def desktop_startup_smoke(exe):
         # managed Job Object and emits continuing ConPTY output while detached.
         workload = root / "lifecycle.py"
         child_file = root / "lifecycle-child.pid"
+        detached_file = root / "lifecycle-detached"
         workload.write_text("import os, pathlib, subprocess, sys, time\n"
             "p = subprocess.Popen([str(pathlib.Path(os.environ['SystemRoot'])/'System32'/'PING.EXE'), '-t', '127.0.0.1'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
             "pathlib.Path(sys.argv[1]).write_text(str(p.pid), encoding='ascii')\n"
-            "while True:\n    print('LIFECYCLE_ALIVE', flush=True)\n    time.sleep(0.25)\n", encoding="utf-8")
+            "detached = pathlib.Path(sys.argv[2])\n"
+            "while True:\n    print('LIFECYCLE_DETACHED' if detached.exists() else 'LIFECYCLE_ALIVE', flush=True)\n    time.sleep(0.25)\n", encoding="utf-8")
         def update_policy(stop, entries=None):
             settings=api(base,token,"/api/settings")
             payload={k:settings[k] for k in ("instance","revision","port","debug","terminal_retention_mib","open_dashboard_on_launch","process")}
@@ -846,7 +848,7 @@ def desktop_startup_smoke(exe):
             return api(base,token,"/api/settings","PUT",payload)
         settings=api(base,token,"/api/settings")
         check(settings["stop_managed_on_exit"] is False, "keep-running is not the default")
-        entry=dict(id="lifecycle",name="Lifecycle fixture",program=sys.executable,cwd=str(root),args=[str(workload),str(child_file)],autostart=False,autorestart=False)
+        entry=dict(id="lifecycle",name="Lifecycle fixture",program=sys.executable,cwd=str(root),args=[str(workload),str(child_file),str(detached_file)],autostart=False,autorestart=False)
         update_policy(False,[entry])
         api(base,token,"/api/processes/lifecycle/start","POST")
         def current():
@@ -857,13 +859,27 @@ def desktop_startup_smoke(exe):
         check(alive(pid) and alive(child_pid),"fixture tree not running")
         def session():
             return next((r for r in api(base,token,"/api/console/sessions") if r["app_id"]=="lifecycle"),None)
-        before=wait(lambda: (s if (s:=session()) and s["committed"]>0 else None))
+        # Inventory exposes durable checkpoints (256 KiB), not the live
+        # recorded length. Export the recorded bytes through the real API.
+        def recorded():
+            request=urllib.request.Request(base+"/api/processes/lifecycle/console/download",
+                headers={"Authorization":"Bearer "+token})
+            with urllib.request.urlopen(request,timeout=4) as response:
+                return response.read()
+        before=wait(session)
+        initial=wait(lambda: (raw if b"LIFECYCLE_ALIVE" in (raw:=recorded()) else None))
+        check(b"LIFECYCLE_DETACHED" not in initial,"unexpected detached marker before exit")
         check(api(base,token,"/api/quit?stop_managed_on_exit=false","POST") is True,"keep-running exit rejected")
         check(proc.wait(timeout=15)==0,"tray did not exit")
         check(alive(supervisor_pid) and alive(pid) and alive(child_pid),"keep-running exit killed owned processes")
         check(fixture_supervisor(root)==(supervisor_pid,supervisor_created),"supervisor was replaced")
-        later=wait(lambda: (s if (s:=session()) and s["committed"]>before["committed"] else None))
-        check(later["id"]==before["id"],"terminal session changed while tray was closed")
+        # Signal the fixture only after the tray has actually exited.
+        # The new marker proves capture AND recording continued detached,
+        # not merely that buffered pre-exit output eventually arrived.
+        detached_file.touch()
+        later=wait(lambda: (raw if b"LIFECYCLE_DETACHED" in (raw:=recorded()) else None))
+        check(len(later)>len(initial) and later.startswith(initial),"detached recording lost its original prefix")
+        check(session()["id"]==before["id"],"terminal session changed while tray was closed")
         proc=subprocess.Popen([str(exe),"--login"],env=env)
         wait(endpoint)
         check(current()["root_pid"]==pid and fixture_supervisor(root)==(supervisor_pid,supervisor_created),"reattachment restarted a workload")
