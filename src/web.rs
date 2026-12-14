@@ -544,8 +544,8 @@ async fn choose_path(State(app): State<Shared>, RoutePath(kind): RoutePath<Strin
         "folder" => crate::picker::Kind::Folder,
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
-    // No manager lock is held during the native modal interaction. Dropping
-    // the request on shutdown publishes cancellation before waking its STA.
+    // No manager lock is held during native selection. Dropping the request
+    // signals the isolated host worker; shutdown independently verifies exit.
     let mut stop = app.shutdown.subscribe();
     let result = tokio::select! {
         biased;
@@ -842,7 +842,20 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
             }
         }
     };
-    let (cleanup, http_result) = tokio::join!(shutdown_entries(&mut entries), drain);
+    let picker_cleanup = async {
+        if let Some(picker) = &app.picker {
+            tokio::time::timeout(Duration::from_secs(8), picker.shutdown()).await
+                .context("native picker shutdown deadline exceeded")??;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let (cleanup, http_result, picker_result) = tokio::join!(shutdown_entries(&mut entries), drain, picker_cleanup);
+    tracing::info!(workloads = cleanup.is_ok(), http = http_result.is_ok(),
+        picker = picker_result.is_ok(), "supervisor shutdown stages completed");
+    if let Err(error) = picker_result {
+        tracing::error!(%error, "native picker shutdown failed; terminating supervisor with failure");
+        std::process::exit(1);
+    }
     if let Err(error) = cleanup {
         // A noncancelable native fault is a failed shutdown, not a successful
         // detached worker. Keep the generation owners and directory lock

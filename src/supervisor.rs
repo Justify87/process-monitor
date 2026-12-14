@@ -1,6 +1,6 @@
-//! Desktop supervisor STA and runtime ownership. No notification-area integration.
+//! Desktop supervisor session window and runtime ownership. No modal picker or tray.
 use anyhow::{Result, ensure};
-use std::{cell::{Cell, RefCell}, fs::File, mem::zeroed, os::windows::io::AsRawHandle, path::PathBuf, ptr::{null, null_mut}, thread};
+use std::{cell::RefCell, fs::File, mem::zeroed, os::windows::io::AsRawHandle, path::PathBuf, ptr::{null, null_mut}, thread};
 use tokio::sync::watch;
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
@@ -8,34 +8,24 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::*,
 };
 
-const DONE: u32 = WM_APP + 3;
 thread_local! {
     static STOP: RefCell<Option<watch::Sender<bool>>> = const { RefCell::new(None) };
-    static PENDING: Cell<u8> = const { Cell::new(0) };
 }
 fn request_stop() {
     STOP.with(|slot| {
         if let Some(tx) = slot.borrow().as_ref() { tx.send_replace(true); }
     });
-    crate::picker::cancel_active(None);
 }
 
 unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     // The invisible top-level window receives session broadcasts, but has no
-    // tray or Explorer handlers. Native picker modal loops can dispatch these.
+    // tray, Explorer or native picker handlers.
     unsafe {
         match message {
             WM_QUERYENDSESSION => 1,
             WM_ENDSESSION => { if wp != 0 { request_stop(); } 0 }
             WM_CLOSE => { request_stop(); 0 }
             WM_DESTROY => { PostQuitMessage(0); 0 }
-            DONE => {
-                PENDING.with(|p| p.set(p.get() | 1));
-                crate::picker::cancel_active(None);
-                0
-            }
-            crate::picker::REQUEST => { PENDING.with(|p| p.set(p.get() | 2)); 0 }
-            crate::picker::CANCEL => { crate::picker::cancel_active(Some(wp)); 0 }
             _ => DefWindowProcW(hwnd, message, wp, lp),
         }
     }
@@ -65,59 +55,35 @@ impl Drop for SupervisorWindow {
     fn drop(&mut self) { unsafe { DestroyWindow(self.hwnd); } }
 }
 
-// Wake the STA even when the runtime worker unwinds; no second owner or poller.
-struct RuntimeDone { window: usize, stop: watch::Sender<bool> }
-impl Drop for RuntimeDone {
-    fn drop(&mut self) {
-        self.stop.send_replace(true);
-        if let Err(error) = crate::desktop::notify_window(self.window as HWND, DONE, 0) {
-            tracing::error!(%error, "could not notify supervisor STA of runtime completion");
-        }
-    }
-}
-
 pub fn run(config: PathBuf, lock: File, separate: bool) -> Result<()> {
-    let _apartment = crate::desktop::Apartment::new()?;
-    let owner = SupervisorWindow::create()?;
+    let _owner = SupervisorWindow::create()?;
     // Retain the exclusive owner lock through runtime and native window teardown.
     let runtime_lock = lock.try_clone()?;
     let (tx, mut rx) = watch::channel(false);
     STOP.with(|slot| *slot.borrow_mut() = Some(tx.clone()));
-    // HWND is an opaque handle; only this owner thread mutates its window.
-    let window = owner.hwnd as usize;
     let worker_stop = tx.clone();
-    let (picker, picker_rx) = crate::picker::channel(window);
+    let picker = crate::picker::Client::new()?;
     let worker = thread::Builder::new().name("monitor-runtime".into()).spawn(move || {
-        let _done = RuntimeDone { window, stop: worker_stop.clone() };
         let result = (|| -> Result<()> {
             let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
             runtime.block_on(crate::web::run(&config, worker_stop, async move {
                 if !*rx.borrow() { let _ = rx.changed().await; }
             }, |url, _| crate::config::record_url(&runtime_lock, url), || { runtime_lock.set_len(0)?; Ok(()) }, Some(picker), crate::web::Mode::Desktop { separate }))
         })();
+        tracing::info!(success = result.is_ok(), "supervisor runtime exited");
         result
     })?;
     let mut result = Ok(());
     let mut msg: MSG = unsafe { zeroed() };
     loop {
-        // Both normal and nested modal dispatch use the same window procedure.
-        // Consume its notifications exactly once; never synthesize and
-        // redispatch an already-consumed Windows message.
-        let pending = PENDING.with(|p| p.replace(0));
-        if pending & 1 != 0 || worker.is_finished() { break; }
-        if pending & 2 != 0 {
-            if let Some(request) = picker_rx.take() {
-                crate::picker::handle(owner.hwnd, request, &tx);
-            }
-            continue;
-        }
+        // The actual runtime thread handle is the authoritative completion signal.
+        if worker.is_finished() { break; }
         match crate::desktop::wait_for_input(&[worker.as_raw_handle()]) {
             Ok(Some(_)) => break,
             Ok(None) => {}
             Err(error) => { result = Err(error); break; }
         }
-        // PeekMessage also dispatches cross-thread sent notifications. A
-        // sent-only wake may leave no posted message; consume its bits above.
+        // A sent-only wake may leave no posted message.
         if unsafe { PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) } == 0 { continue; }
         if msg.message == WM_QUIT { break; }
         unsafe { TranslateMessage(&msg); DispatchMessageW(&msg); }
