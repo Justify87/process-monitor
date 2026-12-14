@@ -1,5 +1,5 @@
 //! Desktop supervisor STA and runtime ownership. No notification-area integration.
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use std::{cell::{Cell, RefCell}, fs::File, mem::zeroed, path::PathBuf, ptr::{null, null_mut}, thread};
 use tokio::sync::watch;
 use windows_sys::Win32::{
