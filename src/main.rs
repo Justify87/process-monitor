@@ -43,7 +43,7 @@ fn main() {
         }
     }
     let desktop = args.len() == 1 || (args.len() == 2 && args[1].to_str().is_some_and(|s| matches!(s, "--login" | "--login-dashboard")));
-    if !desktop && std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new("service")) {
+    if !desktop && args.get(1).is_none_or(|arg| arg != "service") {
         // Preserve redirected streams (including CI). Attach only when the
         // GUI-subsystem process has no stdout/stderr supplied by its caller.
         desktop::attach_cli_console();
@@ -78,9 +78,11 @@ fn run(interactive: bool) -> anyhow::Result<()> {
         ensure!(args.next().is_none() && source.as_ref().is_none_or(|p| p.is_absolute()), "optional absolute service configuration path required");
         return service::install(source.as_deref());
     }
-    let open_on_start = mode.as_deref() != Some(OsStr::new("--login"));
+    // Repeat manual activation is an explicit request to reopen the existing
+    // dashboard. The cold-start preference is independent of login flags.
+    let open_existing = mode.as_deref() != Some(OsStr::new("--login"));
     let separate = if interactive {
-        match desktop::choose_startup(mode.is_some(), open_on_start)? {
+        match desktop::choose_startup(mode.is_some(), open_existing)? {
             desktop::StartupChoice::Desktop => false,
             desktop::StartupChoice::SeparateDesktop => true,
             desktop::StartupChoice::Exit => return Ok(()),
@@ -103,7 +105,7 @@ fn run(interactive: bool) -> anyhow::Result<()> {
                 Ok(lock) => lock,
                 Err(e) if interactive && is_locked(&e) => {
                     let url = config::existing_url(&config)?;
-                    if !open_on_start || desktop::browser_suppressed() { return Ok(()); }
+                    if !open_existing || desktop::browser_suppressed() { return Ok(()); }
                     return desktop::open_browser(&url);
                 }
                 Err(e) => return Err(e),
@@ -111,7 +113,10 @@ fn run(interactive: bool) -> anyhow::Result<()> {
             if interactive && !desktop::recover_config(&config)? { return Ok(()); }
             diagnostics::initialize(&config)?;
             if interactive {
-                return tray::run(config, lock, open_on_start, separate);
+                // Use the preference from the same configuration snapshot
+                // that the supervisor actually loads; login flags override it.
+                let launch_override = mode.as_deref().map(|flag| flag == OsStr::new("--login-dashboard"));
+                return tray::run(config, lock, launch_override, separate);
             }
             let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
             let (stop, _) = tokio::sync::watch::channel(false);
@@ -119,7 +124,7 @@ fn run(interactive: bool) -> anyhow::Result<()> {
             runtime.block_on(web::run(&config, stop, async move {
                 let _ = tokio::signal::ctrl_c().await;
                 stop_on_signal.send_replace(true);
-            }, |url| {
+            }, |url, _| {
                 config::record_url(&lock, url)?;
                 println!("Process Monitor is ready.");
                 Ok(())

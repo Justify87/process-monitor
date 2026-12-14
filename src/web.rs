@@ -21,6 +21,7 @@ struct App {
     config_path: PathBuf,
     history: Arc<crate::history::History>,
     viewers: Arc<tokio::sync::Semaphore>,
+    exports: Arc<tokio::sync::Semaphore>,
     grants: Mutex<std::collections::HashMap<String, DownloadGrant>>,
     shutdown: tokio::sync::watch::Sender<bool>,
     mode: Mode,
@@ -41,6 +42,7 @@ struct Settings {
     log_path: PathBuf,
     active_port: u16,
     debug: bool,
+    open_dashboard_on_launch: bool,
     terminal_retention_mib: u64,
     process: Vec<ProcessConfig>,
     can_quit: bool,
@@ -57,9 +59,15 @@ struct SettingsUpdate {
     debug: bool,
     #[serde(default)]
     terminal_retention_mib: Option<u64>,
+    #[serde(default)]
+    open_dashboard_on_launch: Option<bool>,
     process: Vec<ProcessConfig>,
 }
 type Shared = Arc<App>;
+// Fixed admission limits: three viewers plus one export leave two typical
+// HTTP/1.1 connections for control. No competing or nested permits.
+const CONSOLE_VIEWER_LIMIT: usize = 3;
+const CONSOLE_EXPORT_LIMIT: usize = 1;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode { Desktop { separate: bool }, Foreground, Service }
@@ -106,6 +114,7 @@ async fn about() -> Json<About> {
 
 async fn index() -> Html<&'static str> { Html(include_str!("../web/index.html")) }
 async fn js() -> impl IntoResponse { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../web/app.js")) }
+async fn console_js() -> impl IntoResponse { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../web/console.js")) }
 async fn css() -> impl IntoResponse { ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], include_str!("../web/style.css")) }
 async fn xterm_js() -> impl IntoResponse { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../web/vendor/xterm.js")) }
 async fn xterm_css() -> impl IntoResponse { ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], include_str!("../web/vendor/xterm.css")) }
@@ -135,7 +144,7 @@ async fn action(State(app): State<Shared>, RoutePath((id, action)): RoutePath<(S
 
 fn settings_view(app: &App, state: &SettingsState) -> Settings {
     Settings { instance: state.instance.clone(), revision: state.revision, port: state.config.port, config_path: app.config_path.clone(),
-        log_path: app.config_path.with_file_name("monitor.log"), active_port: app.active_port, debug: state.config.debug, terminal_retention_mib: state.config.terminal_retention_mib, process: state.config.process.clone(),
+        log_path: app.config_path.with_file_name("monitor.log"), active_port: app.active_port, debug: state.config.debug, open_dashboard_on_launch: state.config.open_dashboard_on_launch, terminal_retention_mib: state.config.terminal_retention_mib, process: state.config.process.clone(),
         can_quit: app.mode.can_quit(), desktop: app.mode.desktop(), separate_desktop: app.mode.separate() }
 }
 
@@ -146,7 +155,7 @@ async fn get_settings(State(app): State<Shared>) -> Response {
 }
 
 fn apply_settings(state: &mut SettingsState, update: SettingsUpdate, path: &Path, history: &Arc<crate::history::History>, service: bool) -> Result<()> {
-    let candidate = Config { port: update.port, token: state.config.token.clone(), debug: update.debug, terminal_retention_mib: update.terminal_retention_mib.unwrap_or(state.config.terminal_retention_mib), process: update.process };
+    let candidate = Config { port: update.port, token: state.config.token.clone(), debug: update.debug, open_dashboard_on_launch: if service { state.config.open_dashboard_on_launch } else { update.open_dashboard_on_launch.unwrap_or(state.config.open_dashboard_on_launch) }, terminal_retention_mib: update.terminal_retention_mib.unwrap_or(state.config.terminal_retention_mib), process: update.process };
     candidate.validate()?;
     for p in &candidate.process {
         if !state.config.process.iter().any(|old| old.id == p.id) {
@@ -410,7 +419,7 @@ struct DownloadFile {
     name: String,
 }
 async fn prepare_download(app: &App, id: String, requested: Option<u64>) -> Result<DownloadFile, StatusCode> {
-    let permit = app.viewers.clone().try_acquire_owned().map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    let permit = app.exports.clone().try_acquire_owned().map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
     let live = live_committed(app, &id);
     let (pin, file) = pinned_file(app.history.clone(), id.clone()).await.map_err(|_| StatusCode::NOT_FOUND)?;
     let available = live.unwrap_or(pin.meta.committed);
@@ -461,9 +470,8 @@ fn grant(app: &App, download: DownloadFile) -> Response {
     let now = std::time::Instant::now();
     let Ok(mut grants) = app.grants.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
     grants.retain(|_, g| g.expires > now);
-    if grants.len() >= 8 { return StatusCode::TOO_MANY_REQUESTS.into_response(); }
     // A one-use grant owns the exact already-open snapshot; expiry releases
-    // both the pin and shared viewer permit.
+    // both the pin and export permit.
     grants.insert(token.clone(), DownloadGrant { download, expires: now + Duration::from_secs(30) });
     Json(GrantView { url: format!("/api/console/grant/{token}") }).into_response()
 }
@@ -483,7 +491,7 @@ async fn legacy_inventory(State(app): State<Shared>) -> Response {
 }
 async fn legacy_grant(State(app): State<Shared>, RoutePath(name): RoutePath<String>) -> Response {
     if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
-    let Ok(permit) = app.viewers.clone().try_acquire_owned() else { return StatusCode::TOO_MANY_REQUESTS.into_response(); };
+    let Ok(permit) = app.exports.clone().try_acquire_owned() else { return StatusCode::TOO_MANY_REQUESTS.into_response(); };
     let history = app.history.clone();
     let filename = name.clone();
     let Ok(Ok(file)) = tokio::task::spawn_blocking(move || history.legacy_file(&filename)).await else { return StatusCode::NOT_FOUND.into_response(); };
@@ -596,7 +604,7 @@ async fn quit(State(app): State<Shared>) -> Response {
     } else { (StatusCode::CONFLICT, "Stop the Windows service through Services.").into_response() }
 }
 
-pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shutdown: impl Future<Output = ()>, ready: impl FnOnce(&str) -> Result<()>, stopping: impl FnOnce() -> Result<()>, picker: Option<crate::picker::Client>, mode: Mode) -> Result<()> {
+pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shutdown: impl Future<Output = ()>, ready: impl FnOnce(&str, bool) -> Result<()>, stopping: impl FnOnce() -> Result<()>, picker: Option<crate::picker::Client>, mode: Mode) -> Result<()> {
     let interactive = mode.can_quit();
     let mut quit_rx = stop.subscribe();
     let (config, first) = match std::fs::metadata(config_path) {
@@ -635,6 +643,7 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         else { Entry::new(p, history.clone()).for_service(mode == Mode::Service) }
     }).collect();
     if mode.separate() { tracing::info!("Separate desktop session: automatic workload startup suppressed"); }
+    let open_dashboard_on_launch = config.open_dashboard_on_launch;
     let app = Arc::new(App {
         token: config.token.clone(),
         session_token,
@@ -644,7 +653,8 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         state: Mutex::new(Some(SettingsState { config, revision: 0, instance: crate::config::random_token()?, entries })),
         config_path: config_path.to_owned(),
         history,
-        viewers: Arc::new(tokio::sync::Semaphore::new(8)),
+        viewers: Arc::new(tokio::sync::Semaphore::new(CONSOLE_VIEWER_LIMIT)),
+        exports: Arc::new(tokio::sync::Semaphore::new(CONSOLE_EXPORT_LIMIT)),
         grants: Mutex::new(std::collections::HashMap::new()),
         shutdown: stop.clone(),
         mode,
@@ -653,6 +663,7 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
     let router = Router::new()
         .route("/", get(index))
         .route("/app.js", get(js))
+        .route("/console.js", get(console_js))
         .route("/xterm.js", get(xterm_js))
         .route("/xterm.css", get(xterm_css))
         .route("/style.css", get(css))
@@ -685,7 +696,7 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
     let mut server = tokio::spawn(async move { axum::serve(listener, router).await });
     if let Err(error) = confirm_ready(&app).await.and_then(|_| {
         anyhow::ensure!(!*stop.borrow(), "shutdown requested during startup");
-        ready(&url)
+        ready(&url, open_dashboard_on_launch)
     }) {
         server.abort();
         let _ = server.await;
@@ -824,7 +835,7 @@ mod terminal_feed_tests {
             s.committed = 3;
         });
         let (shutdown, _) = tokio::sync::watch::channel(false);
-        let permits = Arc::new(tokio::sync::Semaphore::new(8));
+        let permits = Arc::new(tokio::sync::Semaphore::new(CONSOLE_VIEWER_LIMIT));
         let make = || ConsoleFeed { history: history.clone(), latest: Some(output.subscribe()),
             initial: None, shutdown: shutdown.subscribe(), _viewer: permits.clone().try_acquire_owned().unwrap(),
             session: None, offset: 0, opened: None, status: String::new(), ended: false };
@@ -869,7 +880,7 @@ mod terminal_feed_tests {
         shutdown.send_replace(true);
         assert!(tokio::time::timeout(Duration::from_secs(2), fast.next()).await.unwrap().unwrap().is_none());
         drop(fast); drop(slow);
-        assert_eq!(permits.available_permits(), 8);
+        assert_eq!(permits.available_permits(), CONSOLE_VIEWER_LIMIT);
         drop(history);
         std::fs::remove_dir_all(root).unwrap();
     }

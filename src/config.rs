@@ -9,6 +9,8 @@ pub struct Config {
     pub token: String,
     #[serde(default)]
     pub debug: bool,
+    #[serde(default)]
+    pub open_dashboard_on_launch: bool,
     #[serde(default = "default_terminal_retention")]
     pub terminal_retention_mib: u64,
     #[serde(default)]
@@ -56,7 +58,7 @@ fn default_terminal_retention() -> u64 { 256 }
 
 impl Config {
     pub fn initial() -> Result<Self> {
-        Ok(Self { port: 0, token: random_token()?, debug: false, terminal_retention_mib: default_terminal_retention(), process: vec![] })
+        Ok(Self { port: 0, token: random_token()?, debug: false, open_dashboard_on_launch: false, terminal_retention_mib: default_terminal_retention(), process: vec![] })
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -269,6 +271,9 @@ cwd = 'C:\Apps'
         let path = dir.join("config.toml");
         let mut c = Config::initial().unwrap();
         assert_eq!(c.port, 0);
+        assert!(!c.open_dashboard_on_launch);
+        assert!(!config().open_dashboard_on_launch);
+        c.open_dashboard_on_launch = true;
         assert_ne!(c.token, Config::initial().unwrap().token);
         c.save(&path).unwrap();
         c.debug = true;
@@ -277,6 +282,7 @@ cwd = 'C:\Apps'
         let original = std::fs::read(&path).unwrap();
         let loaded = Config::load(&path).unwrap();
         assert!(loaded.debug);
+        assert!(loaded.open_dashboard_on_launch);
         assert_eq!(loaded.port, 12345);
         assert_eq!(loaded.token, c.token);
         c.port = 0;

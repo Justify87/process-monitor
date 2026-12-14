@@ -219,6 +219,7 @@ def main():
         assert proc.poll() is None
         config=tomllib.loads(path.read_text(encoding="utf-8"))
         assert config["port"]==0 and len(config["token"])==64 and config.get("process",[])==[]
+        assert config["open_dashboard_on_launch"] is False
         assert urllib.parse.urlsplit(url).port not in (0,8787)
         assert url.split("#")[1]!=config["token"],"browser token must not be persistent config token"
         # Second invocation must not replace the first monitor or its configuration.
@@ -330,6 +331,7 @@ def main():
             page.get_by_role("button",name="Start",exact=True).click()
             expect(page.locator("#running")).to_have_text("1",timeout=10000)
             assert not terminal_requests and page.evaluate("typeof globalThis.Terminal")=="undefined", "terminal not lazy"
+            assert not page.locator("#processes [data-console=terminal]").count(), "closed rows instantiated terminal controls"
             page.screenshot(path="desktop-smoke.png",full_page=True)
             theme.select_option("dark")
             page.screenshot(path="desktop-dashboard-dark.png",full_page=True)
@@ -337,55 +339,119 @@ def main():
             page.reload()
             expect(page.locator("#running")).to_have_text("1",timeout=10000)
             page.get_by_role("button",name="Console",exact=True).click()
-            expect(page.locator("#console-status")).to_contain_text("Live",timeout=10000)
+            expect(page.locator("#processes [data-console=status]")).to_contain_text("Live",timeout=10000)
             # The real xterm textarea is read-only and a keyboard action must
             # not send any input request or create another transport.
             input_requests=[]
             def collect_input(req):
                 if req.method!="GET" and "/console" in req.url:input_requests.append(req.url)
             page.on("request",collect_input)
-            textarea=page.locator("#console-terminal .xterm-helper-textarea")
+            textarea=page.locator("#processes [data-console=terminal] .xterm-helper-textarea")
             expect(textarea).to_have_js_property("readOnly",True,timeout=10000)
             textarea.focus()
             page.keyboard.type("PM_INPUT_MUST_NOT_BE_SENT")
             page.keyboard.press("Enter")
             assert not input_requests
             page.remove_listener("request",collect_input)
-            rows=page.locator("#console-terminal .xterm-rows")
+            rows=page.locator("#processes [data-console=terminal] .xterm-rows")
             expect(rows).to_contain_text("127.0.0.1",timeout=10000)
             prior=rows.text_content()
-            page.wait_for_function("(prior) => document.querySelector(\'#console-terminal .xterm-rows\').textContent !== prior",arg=prior,timeout=10000)
+            page.wait_for_function("(prior) => document.querySelector(\'#processes [data-console=terminal] .xterm-rows\').textContent !== prior",arg=prior,timeout=10000)
             assert len(terminal_requests)==1,"unexpected duplicate stream"
             page.screenshot(path="desktop-console.png",full_page=True)
+            # Keep two independent viewers alive across status refresh and
+            # application-list reconciliation; closing one must not close the other.
+            first_row=page.locator("#processes article").filter(has_text="Ping from UI")
+            first_terminal=first_row.locator(".xterm").element_handle()
+            first_button=first_row.get_by_role("button",name="Console",exact=True).element_handle()
+            headers={"Authorization":"Bearer "+url.split("#")[1]}
+            settings=page.request.get(urllib.parse.urljoin(page.url,"/api/settings"),headers=headers).json()
+            candidate={k:settings[k] for k in ("instance","revision","port","debug","terminal_retention_mib","process")}
+            candidate["process"]=[*settings["process"],{**settings["process"][0],"id":uuid.uuid4().hex,"name":"Parallel terminal","args":["-n","120","127.0.0.2"]}]
+            response=page.request.put(urllib.parse.urljoin(page.url,"/api/settings"),headers=headers,data=candidate)
+            assert response.ok, response.text()
+            second_row=page.locator("#processes article").filter(has_text="Parallel terminal")
+            second_row.get_by_role("button",name="Start",exact=True).click()
+            second_row.get_by_role("button",name="Console",exact=True).click()
+            expect(second_row.locator(".xterm-rows")).to_contain_text("127.0.0.2",timeout=10000)
+            expect(first_row.locator(".xterm-rows")).to_contain_text("127.0.0.1")
+            assert first_terminal.evaluate("(node) => node.isConnected")
+            assert first_button.evaluate("(node) => node.isConnected")
+            assert len(terminal_requests)==2
+            # Saturate three viewer slots from the same origin. The fourth
+            # viewer is refused, while export and ordinary control still work.
+            capacity=page.evaluate("""async ({endpoint,auth})=>{
+              const abort=new AbortController();
+              const signal=AbortSignal.any([abort.signal,AbortSignal.timeout(8000)]);
+              const opts={headers:{Authorization:auth},signal,cache:'no-store'};
+              try{
+                const stream=await fetch(endpoint+'?capacity=third',opts);
+                const [denied,status]=await Promise.all([
+                  fetch(endpoint+'?capacity=denied',opts),fetch('/api/processes',opts)]);
+                const sessions=await fetch('/api/console/sessions',opts).then(r=>r.json());
+                const record=sessions.find(r=>endpoint.includes('/'+r.app_id+'/'));
+                const grant=await fetch('/api/console/sessions/'+record.id+'/grant',{...opts,method:'POST'});
+                const download=await fetch((await grant.json()).url,{signal});
+                const bytes=(await download.arrayBuffer()).byteLength;
+                return {stream:stream.status,denied:denied.status,control:status.status,export:download.status,bytes:bytes>0};
+              }finally{abort.abort();}
+            }""",{"endpoint":"/api/processes/"+settings["process"][0]["id"]+"/console","auth":headers["Authorization"]})
+            assert capacity=={"stream":200,"denied":429,"control":200,"export":200,"bytes":True},capacity
             with page.expect_event("requestfailed",predicate=lambda req:req.url.endswith("/console"),timeout=10000):
-                page.get_by_role("button",name="Applications",exact=True).click()
-            assert not page.locator("#console-terminal .xterm").count(),"closed view retained terminal renderer"
-            assert len(terminal_requests)==len(terminal_ended)==1,"closed view retained active stream"
+                second_row.get_by_role("button",name="Console",exact=True).click()
+            expect(first_row.locator(".xterm")).to_be_visible()
+            page.once("dialog",lambda dialog:dialog.accept())
+            second_row.get_by_role("button",name="Stop",exact=True).click()
+            expect(second_row.get_by_role("button",name="Remove",exact=True)).to_be_enabled(timeout=10000)
+            page.once("dialog",lambda dialog:dialog.accept())
+            second_row.get_by_role("button",name="Remove",exact=True).click()
+            expect(second_row).to_have_count(0,timeout=10000)
+            assert first_terminal.evaluate("(node) => node.isConnected")
+            with page.expect_event("requestfailed",predicate=lambda req:req.url.endswith("/console"),timeout=10000):
+                page.get_by_role("button",name="Console",exact=True).click()
+            assert not page.locator("#processes [data-console=terminal] .xterm").count(),"closed view retained terminal renderer"
+            assert len(terminal_requests)==len(terminal_ended)==2,"closed view retained active stream"
             page.get_by_role("button",name="Console",exact=True).click()
-            expect(page.locator("#console-status")).to_contain_text("Live",timeout=10000)
+            expect(page.locator("#processes [data-console=status]")).to_contain_text("Live",timeout=10000)
             expect(rows).to_contain_text("127.0.0.1",timeout=10000)
-            assert len(terminal_requests)==2,"reopened view did not reconnect"
+            assert len(terminal_requests)==3,"reopened view did not reconnect"
             # Headless Chromium may keep all tabs visible; exercise the real
             # application visibility handler with a controlled document property.
             with page.expect_event("requestfailed",predicate=lambda req:req.url.endswith("/console"),timeout=2000):
                 page.evaluate("""() => {Object.defineProperty(document,'hidden',{configurable:true,value:true});
                     document.dispatchEvent(new Event('visibilitychange'));}""")
-            expect(page.locator("#console-terminal .xterm")).to_have_count(0,timeout=2000)
+            expect(page.locator("#processes [data-console=terminal] .xterm")).to_have_count(0,timeout=2000)
             page.evaluate("""() => {delete document.hidden;
                 document.dispatchEvent(new Event('visibilitychange'));}""")
             expect(rows).to_contain_text("127.0.0.1",timeout=10000)
             with page.expect_event("requestfailed",predicate=lambda req:req.url.endswith("/console"),timeout=2000):
-                page.get_by_role("button",name="Applications",exact=True).click()
+                page.get_by_role("button",name="Console",exact=True).click()
             page.once("dialog",lambda dialog:dialog.accept())
             page.get_by_role("button",name="Stop",exact=True).click()
             expect(page.locator("#running")).to_have_text("0",timeout=10000)
             page.get_by_role("button",name="Console",exact=True).click()
-            expect(page.locator("#log-title")).to_contain_text("Ping from UI")
-            expect(page.locator("#console-status")).to_contain_text("Ended",timeout=10000)
-            expect(page.locator("#console-terminal .xterm")).to_be_visible()
-            expect(page.locator("#console-terminal .xterm-rows")).to_contain_text("127.0.0.1",timeout=10000)
-            page.get_by_role("button",name="Monitor log",exact=True).click()
+            expect(page.locator("#process-panel")).to_be_visible()
+            expect(page.locator("#processes [data-console=status]")).to_contain_text("Ended",timeout=10000)
+            expect(page.locator("#processes [data-console=terminal] .xterm")).to_be_visible()
+            expect(page.locator("#processes [data-console=terminal] .xterm-rows")).to_contain_text("127.0.0.1",timeout=10000)
+            page.get_by_role("button",name="Diagnostics",exact=True).click()
+            expect(page.locator("#processes [data-console=terminal]")).to_have_count(0)
             expect(page.locator("#diagnostic-log")).to_contain_text("settings saved")
+            page.get_by_role("button",name="Applications",exact=True).click()
+            expect(page.locator("#processes .console-toggle")).to_have_attribute("aria-expanded","true")
+            expect(page.locator("#processes [data-console=status]")).to_contain_text("Ended",timeout=10000)
+            # A temporary API outage releases viewers without losing the
+            # user's expansion choice or enabling stale process controls.
+            page.route("**/api/processes",lambda route:route.fulfill(status=503,body="temporary status failure"))
+            expect(page.locator("#connection")).to_have_text("Disconnected",timeout=10000)
+            expect(page.locator("#processes .xterm")).to_have_count(0)
+            expect(page.locator("#processes article")).to_have_count(0)
+            page.unroute("**/api/processes")
+            expect(page.locator("#connection")).to_have_text("Connected",timeout=10000)
+            expect(page.locator("#processes .console-toggle")).to_have_attribute("aria-expanded","true")
+            expect(page.locator("#processes [data-console=status]")).to_contain_text("Ended",timeout=10000)
+            page.get_by_role("button",name="Console",exact=True).click()
+            page.get_by_role("button",name="Diagnostics",exact=True).click()
             page.locator("#show-about").click()
             expect(page.locator("#about-version")).to_contain_text("Version ")
             expect(page.locator("#about-license")).to_contain_text("MIT License")
@@ -450,6 +516,8 @@ def main():
             second.close()
             page.get_by_role("button",name="Settings",exact=True).click()
             page.locator("#debug").check()
+            expect(page.locator("#open-dashboard-on-launch")).not_to_be_checked()
+            page.locator("#open-dashboard-on-launch").check()
             page.get_by_role("button",name="Save settings").click()
             expect(page.locator("#general-draft")).to_have_text("No unsaved changes")
             page.screenshot(path="desktop-general.png",full_page=True)
@@ -515,33 +583,48 @@ def main():
                 print("Finalized fixture wire status:",status,flush=True)
                 assert status.startswith("Ended"),status
             page.get_by_role("button",name="Console",exact=True).click()
-            expect(page.locator("#console-status")).to_contain_text("Ended",timeout=10000)
-            expect(page.locator("#console-terminal .xterm-rows")).to_contain_text("TERMINAL_DONE",timeout=20000)
-            expect(page.locator("#console-terminal .xterm-rows")).to_contain_text("PROGRESS 100%")
-            expect(page.locator("#console-terminal .xterm-rows")).not_to_contain_text("PROGRESS 10%")
-            expect(page.locator("#console-terminal .xterm-rows .xterm-fg-1").filter(has_text="RED_MARKER")).to_be_visible()
-            page.locator("#console-search").fill("TERMINAL_DONE")
+            expect(page.locator("#processes [data-console=status]")).to_contain_text("Ended",timeout=10000)
+            expect(page.locator("#processes [data-console=terminal] .xterm-rows")).to_contain_text("TERMINAL_DONE",timeout=20000)
+            expect(page.locator("#processes [data-console=terminal] .xterm-rows")).to_contain_text("PROGRESS 100%")
+            expect(page.locator("#processes [data-console=terminal] .xterm-rows")).not_to_contain_text("PROGRESS 10%")
+            expect(page.locator("#processes [data-console=terminal] .xterm-rows .xterm-fg-1").filter(has_text="RED_MARKER")).to_be_visible()
+            tools=page.locator("#processes [data-console=tools]")
+            expect(tools).not_to_have_attribute("open","")
+            tools.locator("summary").click()
+            page.locator("#processes [data-console=search]").fill("TERMINAL_DONE")
             page.get_by_role("button",name="Find next").click()
-            expect(page.locator("#console-search-status")).to_contain_text("Match in displayed row")
-            expect(page.locator("#console-follow")).to_have_attribute("aria-pressed","false")
+            expect(page.locator("#processes [data-console=search-status]")).to_contain_text("Match in displayed row")
+            expect(page.locator("#processes [data-console=follow]")).to_have_attribute("aria-pressed","false")
             page.get_by_role("button",name="Increase terminal text size").click()
-            expect(page.locator("#console-zoom-reset")).not_to_have_text("100%")
+            expect(page.locator("#processes [data-console=zoom-reset]")).not_to_have_text("100%")
             page.get_by_role("button",name="Reset terminal text size").click()
-            expect(page.locator("#console-zoom-reset")).to_have_text("100%")
+            expect(page.locator("#processes [data-console=zoom-reset]")).to_have_text("100%")
+            tools.locator("summary").click()
             page.set_viewport_size({"width":320,"height":844})
             assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"), "terminal page overflows at 320px"
             page.set_viewport_size({"width":1100,"height":800})
             page.screenshot(path="desktop-console-vt.png",full_page=True)
+            # A failed connection must expose its distinct state and allow an
+            # explicit reconnect without remounting the application row.
+            console_endpoint="**/api/processes/"+fixture["id"]+"/console"
+            page.route(console_endpoint,lambda route:route.fulfill(status=503,body="temporary stream failure"))
+            page.get_by_role("button",name="Reconnect",exact=True).click()
+            expect(page.locator("#processes .console-view")).to_have_attribute("data-connection","error")
+            expect(page.locator("#processes [data-console=status]")).to_contain_text("HTTP 503")
+            expect(page.locator("#processes .xterm")).to_have_count(0)
+            page.unroute(console_endpoint)
+            page.get_by_role("button",name="Reconnect",exact=True).click()
+            expect(page.locator("#processes [data-console=terminal] .xterm-rows")).to_contain_text("TERMINAL_DONE",timeout=20000)
             response=page.request.get(urllib.parse.urljoin(page.url,"/api/processes/"+fixture["id"]+"/console/download"),headers=headers)
             assert response.ok
             transcript=response.body()
             assert len(transcript)>32768 and "TERMINAL_DONE \u00fc \u96ea \U0001f680".encode("utf-8") in transcript, "high-volume terminal transcript was truncated"
-            page.get_by_role("button",name="Applications",exact=True).click()
+            page.get_by_role("button",name="Console",exact=True).click()
             page.once("dialog",lambda dialog:dialog.accept())
             page.get_by_role("button",name="Remove",exact=True).click()
             expect(page.locator("#total")).to_have_text("0",timeout=10000)
             persisted=tomllib.loads(path.read_text(encoding="utf-8"))
-            assert persisted.get("process",[])==[] and persisted["debug"] is True
+            assert persisted.get("process",[])==[] and persisted["debug"] is True and persisted["open_dashboard_on_launch"] is True
             page.get_by_role("button",name="Diagnostics",exact=True).click()
             select=page.locator("#terminal-history")
             historic=select.locator("option").filter(has_text="Terminal fixture")
@@ -596,6 +679,7 @@ def main():
             expect(page.locator("#dashboard")).to_be_visible(timeout=15000)
             page.get_by_role("button",name="Settings",exact=True).click()
             expect(page.locator("#port")).to_have_value("8787")
+            expect(page.locator("#open-dashboard-on-launch")).to_be_checked()
             expect(page.locator("#port-status")).to_contain_text("unavailable at startup")
             measure_replay(page,browser,profiles,partial_id)
             assert not errors,errors
@@ -690,6 +774,7 @@ def main():
                     service_page.get_by_role("button",name="Back to applications").click()
                     service_page.get_by_role("button",name="Settings",exact=True).click()
                     expect(service_page.locator("#startup-settings")).to_be_hidden()
+                    expect(service_page.locator("#manual-launch-setting")).to_be_hidden()
                     expect(service_page.locator("#port")).to_have_value(str(service_config["port"]))
                     service_page.get_by_role("button",name="Windows Service",exact=True).click()
                     expect(service_page.locator("#service-controls")).to_be_hidden()

@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import time
+import threading
 import urllib.parse
 import urllib.request
 import tomllib
@@ -221,7 +222,7 @@ def product_tray_exit(process_pid, browser_window, close_control, still_running,
     dialog=until(confirm,"actual exit confirmation not shown")
     cli("product-tray-accept","ui","click","Yes","-w",str(dialog),"--type","Button","--json")
     require(wait_exit(),"actual product did not complete native exit")
-    print("Actual product tray menu, Explorer restart, keyboard and confirmed exit verified",flush=True)
+    print("Actual product tray menu and confirmed exit verified",flush=True)
 
 
 def recovery_case(exe):
@@ -522,7 +523,124 @@ def service_portal_activation(image, port, env):
                 post(opened["hwnd"], 0x0010, 0, 0)
 
 
-def shell_case(exe):
+# Observe SHOW events on a dedicated message-pump thread before launching the
+# actual GUI executable. Console hosts can have a different PID from the EXE.
+# The isolated desktop test has no configured workloads; never log window titles.
+class StartupWindows:
+    classes = {"consolewindowclass", "cascadia_hosting_window_class"}
+    hosts = {"conhost.exe", "openconsole.exe", "windowsterminal.exe", "windowsterminalpreview.exe"}
+
+    def __init__(self):
+        self.events = []
+        self.unresolved = 0
+        self.ready = threading.Event()
+        self.stop = threading.Event()
+        self.error = None
+        self.thread = threading.Thread(target=self.run, name="startup-window-observer")
+        self.thread.start()
+        if not self.ready.wait(5) or self.error:
+            self.close()
+            raise RuntimeError("could not establish startup window observer")
+
+    def run(self):
+        callback_type = C.WINFUNCTYPE(None, W.HANDLE, W.DWORD, W.HWND,
+                                     W.LONG, W.LONG, W.DWORD, W.DWORD)
+        set_hook = bind(U, "SetWinEventHook", W.HANDLE, W.DWORD, W.DWORD,
+                        W.HMODULE, callback_type, W.DWORD, W.DWORD, W.DWORD)
+        unhook = bind(U, "UnhookWinEvent", W.BOOL, W.HANDLE)
+        peek = bind(U, "PeekMessageW", W.BOOL, C.POINTER(W.MSG), W.HWND,
+                    W.UINT, W.UINT, W.UINT)
+        dispatch = bind(U, "DispatchMessageW", W.LPARAM, C.POINTER(W.MSG))
+        get_pid = bind(U, "GetWindowThreadProcessId", W.DWORD, W.HWND, C.POINTER(W.DWORD))
+        ancestor = bind(U, "GetAncestor", W.HWND, W.HWND, W.UINT)
+        @callback_type
+        def shown(_hook, _event, hwnd, obj, child, _thread, stamp):
+            if not hwnd or obj != 0 or child != 0:
+                return
+            top = ancestor(hwnd, 2)  # GA_ROOT
+            if top and top != hwnd:
+                return
+            cls = C.create_unicode_buffer(256)
+            pid = W.DWORD()
+            if not top or not get_class(hwnd, cls, len(cls)) or not get_pid(hwnd, C.byref(pid)):
+                # Out-of-context delivery can race window destruction. Retain
+                # this limitation in the evidence instead of claiming detection.
+                self.unresolved += 1
+                return
+            self.events.append({"hwnd": int(hwnd), "pid": pid.value,
+                                "class": cls.value, "event_ms": stamp,
+                                "image": image_name(pid.value)})
+        hook = None
+        try:
+            hook = set_hook(0x8002, 0x8002, None, shown, 0, 0, 0)
+            require(hook, "SetWinEventHook failed")
+            self.ready.set()
+            message = W.MSG()
+            while True:
+                while peek(C.byref(message), None, 0, 0, 1):
+                    dispatch(C.byref(message))
+                if self.stop.wait(.005):
+                    break
+            while peek(C.byref(message), None, 0, 0, 1):
+                dispatch(C.byref(message))
+        except Exception as error:
+            self.error = error
+        finally:
+            if hook:
+                unhook(hook)
+            self.ready.set()
+
+    def close(self):
+        self.stop.set()
+        self.thread.join(5)
+        require(not self.thread.is_alive(), "startup observer did not stop")
+
+    def consoles(self):
+        return [e for e in self.events if e["class"].lower() in self.classes
+                or e["image"] in self.hosts]
+
+    def evidence(self):
+        return {"windows": self.events, "unresolved_events": self.unresolved}
+
+    def assert_quiet(self, pid=None):
+        require(not self.error, "startup observer failed")
+        # No other workload is launched during this isolated observation.
+        # A foreign console is still an inconclusive test, not proof the
+        # monitor created it. Evidence contains HWND, class, host PID/image.
+        require(not self.consoles(), "unexpected console on isolated startup desktop; inspect event evidence")
+        if pid is not None:
+            require(not any(e["pid"] == pid for e in self.events),
+                    "monitor showed a top-level window during startup")
+
+def verify_startup_observer():
+    # Both controls use the same short-lived ordinary console command. The
+    # flags are test fixtures only; the monitor launcher is not modified.
+    command = [str(Path(os.environ["SystemRoot"])/"System32"/"cmd.exe"),
+               "/d", "/c", "ping -n 2 127.0.0.1 >nul"]
+    for visible_console, flag in ((False, subprocess.CREATE_NO_WINDOW),
+                                  (True, subprocess.CREATE_NEW_CONSOLE)):
+        probe = StartupWindows()
+        control = None
+        try:
+            control = subprocess.Popen(command, creationflags=flag)
+            require(control.wait(timeout=10) == 0, "observer control failed")
+            if visible_console:
+                until(lambda: probe.consoles() or None, "observer missed positive console-window control", 5)
+        finally:
+            if control is not None and control.poll() is None:
+                control.terminate()
+                control.wait(timeout=10)
+            probe.close()
+            label = "positive" if visible_console else "negative"
+            (EVIDENCE / ("startup-window-"+label+"-control.json")).write_text(
+                json.dumps(probe.evidence(), indent=2), encoding="utf-8")
+        require(not probe.error, "startup observer failed")
+        if visible_console:
+            require(probe.consoles(), "observer missed positive console-window control")
+        else:
+            probe.assert_quiet()
+
+def shell_case(exe, saved_config=None, manual_open=False, mode=None):
     # Existing product already supplies shell launch. Do not substitute a fixture.
     root = desktop_root()
     require(not root.exists(), "refusing to alter a pre-existing default monitor directory")
@@ -543,11 +661,24 @@ def shell_case(exe):
     request.fMask = 0x140  # SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC
     request.lpVerb, request.lpFile, request.lpDirectory = "open", str(exe), str(exe.parent)
     request.nShow = 1
-    require(execute(C.byref(request)) and request.hProcess, "actual shell EXE launch failed")
+    request.lpParameters = mode
+    first_launch = saved_config is None
+    expect_dashboard = (mode == "--login-dashboard") if mode else manual_open
+    label = ("manual-opt-in" if manual_open else "manual-default") if mode is None else mode[2:]
+    if not first_launch:
+        root.mkdir(parents=True)
+        config_text = saved_config.replace("open_dashboard_on_launch = false",
+                                            "open_dashboard_on_launch = "+str(manual_open).lower())
+        (root / "config.toml").write_text(config_text, encoding="utf-8")
+    probe = StartupWindows()
+    if not execute(C.byref(request)) or not request.hProcess:
+        probe.close()
+        raise RuntimeError("actual shell EXE launch failed")
     owned_browser = None
     observed = {}
     summary = {"browser": expected_browser, "endpoint_ready": False,
-               "navigation_verified": False}
+               "navigation_verified": False, "mode": label,
+               "manual_open": manual_open, "expect_dashboard": expect_dashboard}
     try:
         pid = pid_of(request.hProcess)
         require(pid and session_id(pid) == session_id(os.getpid()), "unexpected launched EXE session")
@@ -571,13 +702,59 @@ def shell_case(exe):
         port = until(ready, "actual product endpoint not ready", 30)
         summary.update(endpoint_ready=True, endpoint_port=port)
         observe = browser_observer(expected_browser, port, before, observed, pid, summary)
-        owned_browser = until(observe, "default browser did not show actual product endpoint", 45)
-        summary.update(navigation_verified=True, browser_pid=owned_browser["pid"],
-                       browser_hwnd=owned_browser["hwnd"], fragment_absent=True)
-        print("Actual default-browser navigation matched shell-started EXE endpoint", flush=True)
+        config_text=(root/"config.toml").read_text(encoding="utf-8")
+        config=tomllib.loads(config_text)
+        require(config["open_dashboard_on_launch"] is manual_open, "unexpected cold-launch preference")
+        require(not config.get("process", []), "startup observation requires no managed workloads")
+        # No suppression flag: the real default startup must be quiet. Allow the
+        # readiness message to reach the tray before checking actual windows.
+        deadline=time.monotonic()+2
+        while time.monotonic()<deadline:
+            require(not windows(pid), "product showed a visible top-level window on startup")
+            time.sleep(.05)
+        # Stop observation before external UI inspection tools are invoked.
+        probe.close()
+        probe.assert_quiet(pid)
+        summary["no_console_observed"]=True
+        if not expect_dashboard:
+            require(not observe(), "browser navigated during tray-only startup")
+            require(not any(w["pid"] == e["pid"] and w["hwnd"] == e["hwnd"]
+                            for w in windows() for e in probe.events
+                            if e["image"] == expected_browser and before.get(e["hwnd"]) != e["pid"]),
+                    "new browser window shown during tray-only startup")
         def wait_exit():
             value = W.DWORD()
             return wait(request.hProcess, 15000) == 0 and exit_code(request.hProcess, C.byref(value)) and value.value == 0
+
+        if first_launch:
+            # Explicit second launch opens the existing owner without changing its state.
+            repeat_probe = StartupWindows()
+            try:
+                activation=subprocess.Popen([str(exe)])
+                require(activation.wait(timeout=15)==0, "repeat manual activation failed")
+                time.sleep(.25)
+            finally:
+                repeat_probe.close()
+                summary["repeat_window_events"] = repeat_probe.evidence()
+            repeat_probe.assert_quiet(activation.pid)
+        if first_launch or expect_dashboard:
+            owned_browser = until(observe, "default browser did not show actual product endpoint", 45)
+            summary.update(navigation_verified=True, browser_pid=owned_browser["pid"],
+                           browser_hwnd=owned_browser["hwnd"], fragment_absent=True)
+            print("Actual default-browser navigation matched shell-started EXE endpoint", flush=True)
+
+        # The full tray/Explorer/keyboard suite runs once. Other preference
+        # combinations exercise the real startup and normal API shutdown.
+        if not first_launch:
+            req = urllib.request.Request(f"http://127.0.0.1:{port}/api/quit", method="POST",
+                                         headers={"Authorization":"Bearer "+config["token"]})
+            with urllib.request.urlopen(req,timeout=4) as response:
+                require(response.status == 202 and json.load(response) is True,
+                        "startup matrix shutdown not accepted")
+            require(wait_exit(), "startup matrix monitor did not exit")
+            summary["shutdown_verified"] = True
+            return config_text
+
         def close_selector(window):
             chrome=observed[str(window["hwnd"])]["chrome"]
             closes=[e["id"] for e in chrome if e["type"]=="Button" and e["name"]=="Close" and e["id"]]
@@ -589,13 +766,16 @@ def shell_case(exe):
         product_tray_exit(pid,owned_browser,close_selector(owned_browser),
                           lambda:wait(request.hProcess,0)==258,wait_exit,observe_browser)
         summary["product_tray_exit_verified"] = True
+        return config_text
     finally:
+        probe.close()
+        summary["startup_window_events"] = probe.evidence()
         log = root / "monitor.log"
         if log.is_file():
             summary["product_reported_shell_failure"] = "automatic browser launch failed" in log.read_text(
                 encoding="utf-8", errors="replace")
         summary["observed_browser_windows"] = list(observed.values())
-        (EVIDENCE / "actual-shell-launch.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        (EVIDENCE / ("actual-shell-launch.json" if first_launch else "actual-shell-launch-"+label+".json")).write_text(json.dumps(summary, indent=2), encoding="utf-8")
         print("Shell launch observation (redacted):", json.dumps(summary, ensure_ascii=True), flush=True)
         # Close only a window created by this invocation with confirmed PID.
         if owned_browser and not summary.get("product_tray_exit_verified") and visible(owned_browser["hwnd"]) and before.get(owned_browser["hwnd"]) != owned_browser["pid"]:
@@ -615,7 +795,11 @@ def main():
     sys.stderr.reconfigure(encoding="utf-8", errors="backslashreplace")
     EVIDENCE.mkdir(exist_ok=True)
     exe=Path(sys.argv[1]).resolve()
-    shell_case(exe)
+    verify_startup_observer()
+    saved_config = shell_case(exe)
+    shell_case(exe, saved_config, manual_open=True)
+    shell_case(exe, saved_config, manual_open=True, mode="--login")
+    shell_case(exe, saved_config, manual_open=False, mode="--login-dashboard")
     recovery_case(exe)
 
 

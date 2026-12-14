@@ -1,8 +1,8 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>Process Monitor</title><link rel="icon" type="image/svg+xml" href="/process-monitor.svg"><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script></head>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>Process Monitor</title><link rel="icon" type="image/svg+xml" href="/process-monitor.svg"><link rel="stylesheet" href="/style.css"><script type="module" src="/app.js"></script></head>
 <body><main>
 <header class="app-header">
-  <div class="brand"><img class="brand-mark" src="/process-monitor.svg" alt="" width="44" height="44"><div><h1>Process Monitor</h1><p class="muted">Local Windows supervisor</p></div></div>
+  <div class="brand"><img class="brand-mark" src="/process-monitor.svg" alt="" width="36" height="36"><div><h1>Process Monitor</h1></div></div>
   <div class="session"><span id="connection" class="phase" data-state="neutral" role="status">Not connected</span><label class="theme-label" for="theme">Theme</label><select id="theme"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select><button id="logout" hidden>Lock</button></div>
 </header>
 <p id="message" role="status" hidden></p>
@@ -24,8 +24,8 @@
 </nav>
 <div class="content">
 <section id="process-panel" aria-labelledby="process-heading">
-  <div class="section-title"><div><h2 id="process-heading">Applications</h2><p class="muted">Manage the processes owned by this monitor.</p></div><button id="add-process" class="primary">Add application</button></div>
-  <div class="summary"><div><span>Running</span><strong id="running">—</strong></div><div><span>Configured</span><strong id="total">—</strong></div><div><span>Needs attention</span><strong id="attention">—</strong></div></div>
+  <div class="section-title"><div><h2 id="process-heading">Applications</h2></div><button id="add-process" class="primary">Add application</button></div>
+  <div class="summary" aria-label="Application status"><span><strong id="running">—</strong> running</span><span><strong id="total">—</strong> configured</span><span><strong id="attention">—</strong> need attention</span></div>
   <div id="processes"></div>
   <p class="muted note">Stop and restart forcibly terminate the complete owned process tree. Running indicates process existence, not application health.</p>
 </section>
@@ -49,11 +49,12 @@
   </section>
   <form id="settings-form" class="surface">
     <h3>Dashboard and logging</h3>
+    <label id="manual-launch-setting" class="check" hidden><input id="open-dashboard-on-launch" type="checkbox">Open dashboard on manual launch</label>
     <label for="port">Preferred dashboard port</label><input id="port" type="number" min="0" max="65535" required>
     <p id="port-status" class="muted" role="status"></p>
     <label class="check"><input id="debug" type="checkbox">Verbose diagnostics</label>
     <label for="terminal-retention">Terminal history budget (MiB)</label><input id="terminal-retention" type="number" min="16" max="1024" step="1" required>
-    <p class="muted note">The oldest inactive, unpinned sessions are reclaimed when space is needed. Each session retains at most 16 MiB. Port, diagnostic level and retention changes apply on the next monitor start.</p>
+    <p class="muted note">The oldest inactive, unpinned sessions are reclaimed when space is needed. Each session retains at most 16 MiB. Port, diagnostic level, retention and launch preference changes apply on the next monitor start.</p>
     <div class="form-actions"><span id="general-draft" class="muted" role="status"></span><button type="button" id="reload-settings">Discard / reload</button><button type="submit" class="primary">Save settings</button></div>
   </form>
   <section class="surface"><h3>Data location</h3><p id="config-location" class="path"></p></section>
@@ -88,20 +89,29 @@
   <div class="surface"><label for="terminal-history">Terminal session history</label><select id="terminal-history"></select><p id="history-status" class="muted note" role="status"></p><p class="muted note">Select a retained session, including history of removed applications. Original legacy log files are not changed.</p></div>
   <section id="legacy-section" class="surface" hidden><label for="legacy-history">Legacy original log files</label><select id="legacy-history"></select><p class="muted note">Original files are not included in terminal retention, changed or rendered as terminal history.</p><button id="legacy-download" type="button">Download original</button></section>
   <pre id="diagnostic-log" tabindex="0" aria-label="Recent log entries"></pre>
-  <div id="console-view" class="surface console-view" hidden>
-    <div class="section-title"><p id="console-status" class="muted" role="status">Not connected</p><div class="controls"><button id="console-follow" type="button" aria-pressed="true">Follow output</button><button id="console-download" type="button">Download transcript</button><button id="console-fullscreen" type="button">Full screen</button></div></div>
-    <div class="terminal-tools">
-      <form id="console-search-form" class="input-row"><input id="console-search" type="search" aria-label="Find in displayed terminal rows" placeholder="Find in displayed rows" maxlength="160"><button type="submit">Find next</button></form>
-      <div class="controls"><button id="console-zoom-out" type="button" aria-label="Decrease terminal text size">A−</button><button id="console-zoom-reset" type="button" aria-label="Reset terminal text size">100%</button><button id="console-zoom-in" type="button" aria-label="Increase terminal text size">A+</button></div>
-    </div>
-    <p id="console-search-status" class="muted note" role="status"></p>
-    <p id="console-process-state" class="muted note"></p>
-    <div id="console-terminal" role="region" aria-label="Read-only application terminal" tabindex="0"></div>
-    <p class="muted note">Read-only · 120 × 30 terminal · current or selected session · raw retained transcript download.</p>
-  </div>
+  <div id="history-console"></div>
 </section>
 <section id="about-panel" hidden aria-labelledby="about-heading">
   <h2 id="about-heading">About Process Monitor</h2>
   <section class="surface"><div class="about-brand"><img src="/process-monitor.svg" width="64" height="64" alt=""><div><h3>Process Monitor</h3><p id="about-version" class="muted">Version</p></div></div><p>Standalone local Windows process supervisor. MIT licensed.</p><details><summary>Process Monitor license</summary><pre id="about-license"></pre></details><details><summary>Third-party notices</summary><pre id="about-dependencies"></pre></details></section>
 </section>
-</div></div></main></body></html>
+</div></div></main>
+<template id="console-template">
+<div class="console-view" hidden>
+    <div class="terminal-header">
+      <p data-console="status" class="muted" role="status">Not connected</p>
+      <div class="controls"><button data-console="follow" type="button" aria-pressed="true">Follow output</button><button data-console="reconnect" type="button">Reconnect</button><button data-console="fullscreen" type="button">Full screen</button></div>
+      <details class="terminal-options" data-console="tools"><summary>Tools</summary>
+        <div class="terminal-tools">
+          <form data-console="search-form" class="input-row"><input data-console="search" type="search" aria-label="Find in displayed terminal rows" placeholder="Find in displayed rows" maxlength="160"><button type="submit">Find next</button></form>
+          <div class="controls"><button data-console="zoom-out" type="button" aria-label="Decrease terminal text size">A−</button><button data-console="zoom-reset" type="button" aria-label="Reset terminal text size">100%</button><button data-console="zoom-in" type="button" aria-label="Increase terminal text size">A+</button><button data-console="copy" type="button">Copy</button><button data-console="download" type="button">Download transcript</button></div>
+        </div>
+      </details>
+    </div>
+    <p data-console="search-status" class="muted note" role="status"></p>
+    <p data-console="process-state" class="muted note"></p>
+    <div data-console="terminal" role="region" aria-label="Read-only application terminal" tabindex="0"></div>
+
+  </div>
+</template>
+</body></html>

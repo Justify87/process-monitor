@@ -9,16 +9,14 @@ Manage your local tools from one simple browser dashboard.</p>
 <p align="center"><strong><a href="https://github.com/Justify87/process-monitor/releases">↓ Download for Windows</a></strong><br>
 <a href="#quick-start">Quick start</a> · <a href="#windows-service">Windows service</a> · <a href="#help">Help</a></p>
 
-![Real Process Monitor dashboard showing a running test application, live status and process controls](docs/images/dashboard.png)
-
-*Sentinel dashboard captured during automated Windows testing with a synthetic test application. Light, Dark and System appearance options are available.*
+The compact dashboard includes application controls, expandable live consoles and Light, Dark and System appearance options. Real dashboard captures are produced by [Windows validation](https://github.com/Justify87/process-monitor/actions/workflows/windows.yml) in the `desktop-ui-evidence` artifact.
 
 ## What it does
 
 Keep ComfyUI, local servers and other background applications in one place.
 
 - **One portable EXE** — no installer, separate runtime or manual configuration; just Windows and your installed browser.
-- **Application control** — start, stop and restart EXE, BAT and CMD applications in a native background pseudoconsole; open the read-only live Console to see current output and session history.
+- **Application control** — start, stop and restart EXE, BAT and CMD applications in a native background pseudoconsole; expand the read-only live Console directly in each application row; use Diagnostics for retained session history.
 - **Environment overrides** — optional process-local variables in desktop/foreground mode, without changing the monitor or other applications. Protected service mode rejects overrides; do not store credentials in application settings.
 - **Automatic recovery** — optionally restart applications after exit.
 - **System tray** — keep supervising when the browser is closed and launch at Windows sign-in if desired.
@@ -27,20 +25,11 @@ Keep ComfyUI, local servers and other background applications in one place.
 ## Quick start
 
 1. Open [Releases](https://github.com/Justify87/process-monitor/releases) and download the Windows x64 **.exe** under Assets from the newest release (including previews). No source archive is needed.
-2. Save the EXE in a permanent folder and double-click it. The dashboard opens in your browser; settings are created automatically.
+2. Save the EXE in a permanent folder and double-click it. Process Monitor starts in the system tray; settings are created automatically. Open the dashboard from the tray or double-click the running EXE again. Enable **Open dashboard on manual launch** in Settings if you prefer automatic browser opening.
 3. Click **Add application**. Enter a name, select the EXE or batch file and working directory, and add arguments if needed (one field per argument, EXE only).
 4. Click **Save application**, then **Start**.
 
-<details>
-<summary>Show the application editor</summary>
-
-![Application editor with file and folder selection, arguments and startup options](docs/images/add-application.png)
-
-*Sentinel application editor captured during automated Windows testing; use your own application paths and arguments.*
-
-</details>
-
-To reopen the dashboard, double-click the EXE again or use the tray icon. To edit or remove an application, stop it first. **Exit Process Monitor** in the tray shuts down the monitor and all its managed applications.
+To reopen the dashboard, double-click the running EXE again or use the tray icon. Use the labelled icon actions to restart, edit or remove an application; stop it before editing or removing it. **Exit Process Monitor** in the tray shuts down the monitor and all its managed applications.
 
 > [!NOTE]
 > Releases are previews; real workloads, GPU access and login/logout behavior still need validation on your PC. The EXE is unsigned, so Windows may show a SmartScreen warning. Only run trusted downloads; a SHA-256 checksum is provided.
@@ -58,7 +47,7 @@ To reopen the dashboard, double-click the EXE again or use the tray icon. To edi
 Normal desktop use does **not** require a service. Set one up only for unattended background workloads:
 
 1. Exit the monitor. Copy the trusted EXE into a dedicated folder in **Program Files**. The folder and EXE must be owned by Administrators or SYSTEM and protected from ordinary-user writes. Check **Properties → Security → Advanced** if setup reports an untrusted source.
-2. Double-click that copy, open **Windows Service** and select **Install with LocalService**. Alternatively, use **Use dedicated account** with an existing local non-administrator account if your workload needs specific resources. Confirm the native Windows prompts.
+2. Double-click that copy, open the dashboard from the tray, select **Windows Service** and select **Install with LocalService**. Alternatively, use **Use dedicated account** with an existing local non-administrator account if your workload needs specific resources. Confirm the native Windows prompts.
 3. Stop desktop-managed applications and disable duplicate startup. Click **Start service**. Read the port and token from the protected configuration using an administrator-elevated text editor. Its path is shown in the service panel (normally C:\Program Files\ProcessMonitor.Service\data\config.toml).
 4. Open http://127.0.0.1:8787 (or the configured port) and unlock the separate service dashboard with its token. Add applications manually; the service cannot display file pickers. Use administrator-protected local program paths, working directories and referenced files. Verify access under the selected account.
 5. Enable each application's **Start when monitor starts** option as needed. Back in the desktop **Windows Service** panel, choose **Automatic startup** to start the service at boot.
@@ -79,7 +68,7 @@ Desktop applications and credentials are not copied to the service. Setup starts
 
 Service updates require an administrator to stop the service and explicitly replace the protected executable without weakening permissions or overwriting data. If a service cannot start because its port is occupied, an administrator must select a free nonzero port in its configuration while stopped.
 
-**Limitations:** Stop and restart forcibly terminate the complete owned process tree. Running is process existence, not application health. Process Monitor is local-only, supervises applications it starts and is not a Task Manager or resource monitor. The read-only Console connects only while visible. Choose the latest session or a retained historical session, including history of removed applications. Search and copy displayed terminal rows, adjust text zoom, or download retained raw VT bytes. Application output can contain secrets: export only to trusted locations. History retains up to 16 MiB per session, 128 session records and 256 MiB total by default; change the total quota (16–1024 MiB) in Settings, effective after restarting Process Monitor. Older eligible sessions are pruned; active or pinned sessions are not. Existing process-*.log files remain separate original downloads outside automatic pruning. The transcript is a retained ConPTY UTF-8/VT prefix, not an exact log of stdout/stderr calls; incomplete capture or history is indicated. Applications requiring interactive terminal input are not supported. Input is never simulated; a workload waiting for input may remain blocked until you stop or restart it. A native pseudoconsole needs Windows 10 version 1809 or later; independent GUI windows explicitly opened by applications are not hidden.
+**Limitations:** Stop and restart forcibly terminate the complete owned process tree. Running is process existence, not application health. Process Monitor is local-only, supervises applications it starts and is not a Task Manager or resource monitor. The read-only Console connects only while visible. Up to three terminal viewers and one independent transcript export are available across the monitor. Closing another viewer frees its slot; an export does not require closing a console. Expand the latest session directly in Applications, or choose a retained historical session in Diagnostics, including history of removed applications. Expand **Tools** in the console to search and copy displayed rows, adjust text zoom or download retained raw VT bytes. Follow, reconnect and full screen are directly accessible. Application output can contain secrets: export only to trusted locations. History retains up to 16 MiB per session, 128 session records and 256 MiB total by default; change the total quota (16–1024 MiB) in Settings, effective after restarting Process Monitor. Older eligible sessions are pruned; active or pinned sessions are not. Existing process-*.log files remain separate original downloads outside automatic pruning. The transcript is a retained ConPTY UTF-8/VT prefix, not an exact log of stdout/stderr calls; incomplete capture or history is indicated. Applications requiring interactive terminal input are not supported. Input is never simulated; a workload waiting for input may remain blocked until you stop or restart it. A native pseudoconsole needs Windows 10 version 1809 or later; independent GUI windows explicitly opened by applications are not hidden.
 
 ## Development & license
 

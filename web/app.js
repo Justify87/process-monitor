@@ -1,3 +1,4 @@
+import {cloneConsole,createConsole} from '/console.js';
 'use strict';
 const $ = id => document.getElementById(id);
 // Presentation only: preference is browser-local, independent of supervisor settings/auth.
@@ -17,6 +18,7 @@ const glyphs={
   apps:'<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
   settings:'<path d="M3 6h4m4 0h10M3 12h10m4 0h4M3 18h3m4 0h11"/><circle cx="9" cy="6" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="8" cy="18" r="2"/>',
   service:'<rect x="3" y="3" width="18" height="8" rx="2"/><rect x="3" y="13" width="18" height="8" rx="2"/><path d="M7 7h.1M7 17h.1M11 7h6M11 17h6"/>',
+  chevron:'<path d="m9 6 6 6-6 6"/>',
   logs:'<path d="M6 3h8l4 4v14H6zM14 3v5h4M9 12h6M9 16h6"/>',
   info:'<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.1"/>',
   start:'<path d="m8 5 12 7-12 7z"/>',
@@ -53,7 +55,8 @@ for(const button of document.querySelectorAll('[data-service]')){
 }
 function connection(text,state){$('connection').textContent=text;$('connection').dataset.state=state;}
 const phases = {starting:'Starting',running:'Running', stopped:'Stopped', stopping:'Stopping', restart_wait:'Restart scheduled', exited:'Exited', failed:'Failed', unknown:'Unknown'};
-let token='', panel='process', base=null, editorId=null, selectedLog=null, selectedHistory=null;
+let token='', panel='process', base=null, editorId=null, selectedHistory=null;
+const applicationRows=new Map();
 let generalDirty=false, editorDirty=false, startupDirty=false, startupAvailable=false;
 let busy=false, generation=0, timer, refreshing=false, pickerPending=false, closing=false;
 const dirty=()=>generalDirty||editorDirty||startupDirty;
@@ -62,7 +65,7 @@ function notice(text,kind='info'){
   $('message').textContent=text;$('message').dataset.kind=kind;$('message').hidden=!text;
 }
 function remember(value){
-  if(token!==value)closeConsole();
+  if(token!==value)closeAllConsoles(true);
   token=value;try{if(value)sessionStorage.setItem('pm-token',value);else sessionStorage.removeItem('pm-token');}catch{}
 }
 class HttpError extends Error{constructor(status,text){super(text||'HTTP '+status);this.status=status;}}
@@ -72,12 +75,14 @@ async function request(path,method='GET',body,signal=AbortSignal.timeout(8000),c
   return res.json();
 }
 function connected(){
-  connection('Connected','connected');$('login').hidden=true;$('dashboard').hidden=false;$('logout').hidden=false;if(panel==='diagnostics'&&(selectedLog||selectedHistory))openConsole();
+  connection('Connected','connected');$('login').hidden=true;$('dashboard').hidden=false;$('logout').hidden=false;resumeConsoles();
 }
 function disconnected(error){
-  closeConsole();
+  // Keep the detached rows (and their expansion intent) across transient
+  // failures. No renderer or stream survives disconnection.
+  closeAllConsoles();
   connection('Disconnected','warning');
-  if(error?.status===401){remember('');$('login').hidden=false;$('separate-session').hidden=true;}
+  if(error?.status===401){remember('');applicationRows.clear();$('login').hidden=false;$('dashboard').hidden=true;$('separate-session').hidden=true;}
   $('processes').replaceChildren(el('p','Status unavailable. Reconnect or wait for the monitor.','empty'));
   for(const id of ['running','total','attention'])$(id).textContent='—';
 }
@@ -96,7 +101,7 @@ function clearDraft(){
   $('edit-processes').replaceChildren();reportDraft();
 }
 function showPanel(name){
-  if(name!=='diagnostics')closeConsole();
+  if(name!==panel)closeAllConsoles();
   panel=name;
   history.replaceState(null,'',location.pathname+(['settings','service','diagnostics','about'].includes(name)?'?view='+name:''));
   for(const p of ['process','editor','settings','service','diagnostics','about'])$(p+'-panel').hidden=p!==name;
@@ -126,33 +131,92 @@ async function exclusive(label,work){
   }
 }
 function uptime(s){return s==null?'—':Math.floor(s/3600)+'h '+Math.floor(s%3600/60)+'m '+s%60+'s';}
+// Each application owns a stable row, terminal DOM and stream controller.
+// Only observed fields change on status refresh, not the controls or terminal.
+function createApplicationRow(id){
+  const row=el('article',undefined,'process'),top=el('div',undefined,'process-row');
+  const info=el('div',undefined,'info'),title=el('div',undefined,'process-title'),controls=el('div',undefined,'controls');
+  const name=el('h3'),status=el('span'),metadata=el('p',undefined,'muted'),error=el('p',undefined,'error');
+  name.id='application-title-'+id;row.setAttribute('aria-labelledby',name.id);
+  title.append(name,status);info.append(title,metadata,error);
+  const root=el('div');root.hidden=true;root.id='application-console-'+id;
+  let viewer=null,terminalLabel='';
+  function close(){if(viewer){viewer.close();viewer=null;root.replaceChildren();}}
+  function open(){
+    if(!row.isConnected||root.hidden||panel!=='process'||!token||closing||document.hidden||$('dashboard').hidden||$('connection').dataset.state!=='connected')return;
+    if(!viewer){
+      const view=cloneConsole();view.hidden=false;view.classList.add('inline-console');
+      root.append(view);
+      viewer=createConsole(view,()=>({id,history:null}),()=>panel==='process'&&!closing&&!$('dashboard').hidden,consoleDependencies);
+      view.querySelector('[data-console=terminal]').setAttribute('aria-label',terminalLabel);
+    }
+    viewer.open();
+  }
+  const toggle=withIcon(el('button','Console','console-toggle'),'chevron');
+  toggle.setAttribute('aria-controls',root.id);toggle.setAttribute('aria-expanded','false');
+  toggle.onclick=()=>{
+    root.hidden=!root.hidden;toggle.setAttribute('aria-expanded',String(!root.hidden));
+    if(root.hidden)close();else open();
+  };
+  controls.append(toggle);
+  function actionButton(action,label,handler,cls='',iconOnly=false){
+    const button=withIcon(el('button',iconOnly?'':label,cls+(iconOnly?' icon-action':'')),action);
+    if(iconOnly)button.setAttribute('aria-label',label);
+    button.onclick=handler;button.title=label;controls.append(button);return button;
+  }
+  let primaryAction='start',secondaryAction='stop';
+  const power=actionButton('start','Start',()=>act(id,primaryAction),'primary');
+  const alternative=actionButton('stop','Stop',()=>act(id,secondaryAction),'',true);
+  function setPower(button,action,iconOnly){
+    if(button.dataset.action===action)return;
+    const label=action==='start'?'Start':'Stop';
+    button.dataset.action=action;
+    button.title=label;
+    button.replaceChildren(icon(action));
+    if(iconOnly)button.setAttribute('aria-label',label);
+    else button.append(document.createTextNode(label));
+  }
+  actionButton('restart','Restart',()=>act(id,'restart'),'',true);
+  const edit=actionButton('edit','Edit',()=>openEditor(id),'',true);
+  const remove=actionButton('remove','Remove',()=>removeApplication(id),'danger',true);
+  top.append(info,controls);row.append(top,root);
+  let phase=null;
+  function setText(node,value){if(node.textContent!==value)node.textContent=value;}
+  function update(p){
+    setText(name,p.name);
+    if(phase!==p.phase){
+      phase=p.phase;status.className='phase '+phase;
+      status.replaceChildren(icon(phaseIcons[phase]||'unknown'),document.createTextNode(phases[phase]||phase));
+    }
+    const pid='Root PID: '+(p.root_pid??'—')+' · Tree: '+(p.active_processes??'—');
+    setText(metadata,pid+' · Uptime: '+uptime(p.uptime_seconds)+' · Last exit: '+(p.last_exit??'—')+' · Auto-restart: '+(p.autorestart?'On ('+p.retries+'/5)':'Off'));
+    setText(error,p.error||'');error.hidden=!p.error;
+    const canStart=!['starting','running','stopping','unknown'].includes(phase);
+    const canStop=!['stopped','exited'].includes(phase);
+    primaryAction=canStop&&(!canStart||phase==='restart_wait')?'stop':'start';
+    secondaryAction=primaryAction==='start'?'stop':'start';
+    setPower(power,primaryAction,false);setPower(alternative,secondaryAction,true);
+    alternative.hidden=!(canStart&&canStop);
+    edit.disabled=remove.disabled=!p.editable;
+    edit.title=p.editable?'Edit':'Stop this application and cancel queued restarts first';
+    remove.title=p.editable?'Remove':'Stop this application and cancel queued restarts first';
+    terminalLabel=p.name+' — read-only application terminal';
+    if(viewer)root.querySelector('[data-console=terminal]').setAttribute('aria-label',terminalLabel);
+  }
+  return {row,root,toggle,open,close,update};
+}
 function render(items){
   $('running').textContent=items.filter(p=>p.phase==='running').length;
-  const selected=items.find(p=>p.id===selectedLog);
-  $('console-process-state').textContent=selected&&!selectedHistory?'Application: '+(phases[selected.phase]||selected.phase)+' · Root PID: '+(selected.root_pid??'—')+' · Tree: '+(selected.active_processes??'—'):selectedHistory?'Historical session · independent of current process state':'';
   $('total').textContent=items.length;
   $('attention').textContent=items.filter(p=>['failed','unknown','restart_wait'].includes(p.phase)).length;
-  const focusKey=document.activeElement?.dataset.controlKey;
+  const ids=new Set(items.map(p=>p.id));
+  for(const [id,record] of applicationRows){
+    if(!ids.has(id)){record.close();record.row.remove();applicationRows.delete(id);}
+  }
   const rows=items.map(p=>{
-    const row=el('article',undefined,'process'),info=el('div',undefined,'info'),title=el('div',undefined,'process-title'),controls=el('div',undefined,'controls');
-    const status=withIcon(el('span',phases[p.phase]||p.phase,'phase '+p.phase),phaseIcons[p.phase]||'unknown');
-    title.append(el('h3',p.name),status);
-    const recovery=el('span','Auto-restart: '+(p.autorestart?'On ('+p.retries+'/5)':'Off'),p.autorestart?'recovery':'');
-    const history=el('p','Last root exit: '+(p.last_exit??'—')+' · ','muted');history.append(recovery);
-    info.append(title,el('p','Root PID: '+(p.root_pid??'—')+' · Tree: '+(p.active_processes??'—')+' · Uptime: '+uptime(p.uptime_seconds),'muted'),history);
-    if(p.error)info.append(el('p',p.error,'error'));
-    function button(action,label,handler,disabled=false,cls=''){
-      const b=withIcon(el('button',label,cls),action);b.dataset.controlKey=p.id+':'+action;b.disabled=disabled;b.onclick=handler;
-      if(disabled&&['edit','remove'].includes(action))b.title='Stop this application and cancel queued restarts first';
-      controls.append(b);
-    }
-    button('start','Start',()=>act(p.id,'start'),['starting','running','stopping','unknown'].includes(p.phase),'primary');
-    button('stop','Stop',()=>act(p.id,'stop'),['stopped','exited'].includes(p.phase));
-    button('restart','Restart',()=>act(p.id,'restart'));
-    button('edit','Edit',()=>openEditor(p.id),!p.editable);
-    button('remove','Remove',()=>removeApplication(p.id),!p.editable,'danger');
-    button('logs','Console',()=>diagnostics(p.id));
-    row.append(info,controls);return row;
+    let record=applicationRows.get(p.id);
+    if(!record){record=createApplicationRow(p.id);applicationRows.set(p.id,record);}
+    record.update(p);return record.row;
   });
   if(!rows.length){
     const empty=el('div',undefined,'empty'),art=el('div',undefined,'empty-art');
@@ -160,8 +224,9 @@ function render(items){
     art.innerHTML='<svg viewBox="0 0 160 110" width="144" height="99" focusable="false"><path class="art-brackets" d="M32 44 49 28H111L128 44M32 66 49 82H111L128 66" fill="none" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/><rect class="art-core" x="68" y="43" width="24" height="24" rx="5" fill="none" stroke-width="2" stroke-dasharray="4 3"/></svg>';
     empty.append(art,el('h3','No applications yet'),el('p','Choose Add application to configure your first background application.','muted'));rows.push(empty);
   }
-  $('processes').replaceChildren(...rows);
-  if(focusKey&&!busy)Array.from($('processes').querySelectorAll('[data-control-key]')).find(b=>b.dataset.controlKey===focusKey)?.focus({preventScroll:true});
+  const container=$('processes');
+  for(const child of [...container.children])if(!rows.includes(child))child.remove();
+  for(let i=0;i<rows.length;i++)if(container.children[i]!==rows[i])container.insertBefore(rows[i],container.children[i]||null);
 }
 async function refresh(){
   if(!token||busy||closing)return;
@@ -191,7 +256,7 @@ $('login-form').onsubmit=e=>{e.preventDefault();const value=$('token').value.tri
 $('logout').onclick=()=>{
   if(busy||!mayLeave())return;
   generation++;clearTimeout(timer);remember('');clearDraft();showPanel('process');
-  $('processes').replaceChildren();$('diagnostic-log').textContent='';$('log-warning').hidden=true;
+  applicationRows.clear();$('processes').replaceChildren();$('diagnostic-log').textContent='';$('log-warning').hidden=true;
   $('login').hidden=false;$('dashboard').hidden=true;$('logout').hidden=true;$('separate-session').hidden=true;connection('Not connected','neutral');notice('');
 };
 function unquote(s){return s.length>=2&&s.startsWith('"')&&s.endsWith('"')?s.slice(1,-1):s;}
@@ -297,7 +362,7 @@ function readEditor(){
   if(/\.(bat|cmd)$/i.test(value.program)&&value.args.length)throw new Error('Batch files require an empty argument list.');
   return value;
 }
-const payload=(s,process=s.process,port=s.port,debug=s.debug,terminal_retention_mib=s.terminal_retention_mib)=>({instance:s.instance,revision:s.revision,port,debug,terminal_retention_mib,process});
+const payload=(s,process=s.process,port=s.port,debug=s.debug,terminal_retention_mib=s.terminal_retention_mib,open_dashboard_on_launch=s.open_dashboard_on_launch)=>({instance:s.instance,revision:s.revision,port,debug,terminal_retention_mib,open_dashboard_on_launch,process});
 async function openEditor(id=null){
   if(busy||!mayLeave())return;
   await exclusive('Loading application…',async()=>{
@@ -349,6 +414,8 @@ function renderStartup(s){
 function renderGeneral(s,startup,error){
   clearDraft();base=s;canQuit(s);
   $('port').value=s.port;$('port').min=s.can_quit?'0':'1';$('debug').checked=s.debug;$('terminal-retention').value=s.terminal_retention_mib;
+  $('manual-launch-setting').hidden=!s.desktop;
+  $('open-dashboard-on-launch').checked=!!s.open_dashboard_on_launch;
   $('config-location').textContent=s.config_path;
   portStatus(s);
   $('startup-settings').hidden=!s.desktop;
@@ -365,8 +432,8 @@ $('settings-form').oninput=()=>{generalDirty=true;reportDraft();};
 $('settings-form').onsubmit=e=>{
   e.preventDefault();
   exclusive('Saving preferences…',async()=>{
-    const s=await request('/api/settings','PUT',payload(base,base.process,Number($('port').value),$('debug').checked,Number($('terminal-retention').value)));
-    base=s;generalDirty=false;portStatus(s);notice('Settings saved. Port, diagnostic level and terminal retention apply after restart.','success');
+    const s=await request('/api/settings','PUT',payload(base,base.process,Number($('port').value),$('debug').checked,Number($('terminal-retention').value),$('open-dashboard-on-launch').checked));
+    base=s;generalDirty=false;portStatus(s);notice('Settings saved. Port, diagnostic level, terminal retention and launch preference apply after restart.','success');
   });
 };
 $('startup-enabled').onchange=()=>{
@@ -418,7 +485,7 @@ for(const button of document.querySelectorAll('[data-service]')){
     }catch(e){try{await loadService();}catch{}throw e;}
   });
 }
-async function loadView(name,id=null){
+async function loadView(name){
   if(name==='process'){clearDraft();showPanel(name);return;}
   if(name==='service'){await loadService();return;}
   const s=await request('/api/settings');
@@ -434,233 +501,54 @@ async function loadView(name,id=null){
     $('about-dependencies').textContent=info.dependencies;
     showPanel('about');
   }else if(name==='diagnostics'){
-    const entry=id?s.process.find(p=>p.id===id):null;
-    if(id&&!entry)throw new Error('Application no longer exists.');
-    const log=id?'':await request('/api/diagnostics');
-    closeConsole();clearDraft();selectedLog=id;selectedHistory=null;canQuit(s);
-    // A storage failure must not prevent a live console from opening.
+    const log=await request('/api/diagnostics');
+    closeConsole();clearDraft();selectedHistory=null;canQuit(s);
     try{await Promise.all([loadHistory(),loadLegacy()]);}catch(e){$('history-status').textContent='History unavailable: '+e.message;}
-    $('log-title').textContent=entry?entry.name+' — console':'Diagnostics';
-    $('log-location').textContent=entry?'Managed terminal sessions · read-only':s.log_path;
+    $('log-title').textContent='Diagnostics';$('log-location').textContent=s.log_path;
     $('open-data').hidden=!s.desktop;
-    $('diagnostic-log').textContent=log;$('diagnostic-log').hidden=!!entry;
-    $('console-view').hidden=!entry;
-    const refresh=$('refresh-log');refresh.replaceChildren(document.createTextNode(entry?'Reconnect console':'Refresh log'));withIcon(refresh,'restart');
-    showPanel('diagnostics');if(entry)openConsole();
+    $('diagnostic-log').textContent=log;$('diagnostic-log').hidden=false;
+    historyRoot.hidden=true;
+    $('refresh-log').hidden=$('copy-log').hidden=false;
+    showPanel('diagnostics');
   }
 }
-async function navigate(name,id=null,force=false){
+async function navigate(name,force=false){
   if(busy||(!force&&panel===name&&name!=='diagnostics')||!mayLeave())return;
-  await exclusive('Loading '+name+'…',async()=>{await loadView(name,id);notice('');});
+  await exclusive('Loading '+name+'…',async()=>{await loadView(name);notice('');});
 }
 
-// The terminal and its fetch are owned by the visible diagnostics view, not
-// by the app status timer. Abort on navigation, hidden tab, lock or shutdown.
-let consoleAssets, consoleSession=null, terminalFontSize=13;
-function closeConsole(){
-  const old=consoleSession;consoleSession=null;
-  if(old){old.controller.abort();old.term?.dispose();}
-  $('console-terminal').replaceChildren();
-  $('console-status').textContent='Not connected';
-  delete $('console-status').dataset.replayComplete;
-  delete $('console-status').dataset.renderedBytes;
-  $('console-search-status').textContent='';
-  $('console-search').value='';
-  $('console-process-state').textContent='';
-}
-function terminalAssets(){
-  if(!consoleAssets){
-    const css=el('link');css.rel='stylesheet';css.href='/xterm.css';
-    const ready=new Promise((resolve,reject)=>{css.onload=resolve;css.onerror=()=>reject(new Error('Terminal stylesheet unavailable'));});
-    document.head.append(css);
-    consoleAssets=Promise.all([import('/xterm.js'),ready]).catch(e=>{css.remove();consoleAssets=null;throw e;});
-  }
-  return consoleAssets;
-}
-function consoleVisible(){return panel==='diagnostics'&&!!(selectedLog||selectedHistory)&&!!token&&!closing&&!document.hidden&&!$('dashboard').hidden;}
-async function openConsole(){
-  if(!consoleVisible()||consoleSession)return;
-  const session={controller:new AbortController(),term:null,follow:true,id:selectedLog,history:selectedHistory,sessionId:null};
-  consoleSession=session;
-  const signal=session.controller.signal,active=()=>consoleSession===session&&!signal.aborted;
-  $('console-status').textContent='Loading terminal…';
-  $('console-follow').setAttribute('aria-pressed','true');
-  try{
-    await terminalAssets();
-    if(!active())return;
-    function newParser(){
-      session.term?.dispose();
-      $('console-terminal').replaceChildren();
-      const term=new globalThis.Terminal({cols:120,rows:30,scrollback:10000,disableStdin:true,
-        cursorBlink:false,fontFamily:'Consolas, ui-monospace, monospace',fontSize:terminalFontSize,
-        theme:{background:'#10131c',foreground:'#e4e6f0',cursor:'#a8aec4'},
-        linkHandler:{activate:()=>{},allowNonHttpProtocols:false}});
-      session.term=term;term.open($('console-terminal'));updateTerminalZoom();
-      term.parser.registerOscHandler(52,()=>true);
-      term.parser.registerOscHandler(8,()=>true);
-      term.onScroll(()=>{if(!session.writing&&session.follow&&term.buffer.active.viewportY<term.buffer.active.baseY){session.follow=false;$('console-follow').setAttribute('aria-pressed','false');}});
-      return term;
-    }
-    let term=newParser();
-    const endpoint=session.history?'/api/console/sessions/'+encodeURIComponent(session.history)+'/stream':'/api/processes/'+encodeURIComponent(session.id)+'/console';
-    const res=await fetch(endpoint,{
-      headers:{Authorization:'Bearer '+token},cache:'no-store',credentials:'omit',signal});
-    if(!active())return;
-    if(!res.ok||!res.body)throw new Error('Console unavailable (HTTP '+res.status+')');
-    // BYOB bounds individual reads even when Chromium has a large amount
-    // of locally available response data. The staging buffer, one read and
-    // incomplete frame together remain below the 1 MiB receive budget.
-    const READ_BYTES=256*1024, BATCH_BYTES=256*1024;
-    const reader=res.body.getReader({mode:'byob'});
-    let readBuffer=new ArrayBuffer(READ_BYTES);
-    let pending=new Uint8Array(0),offset=0n,partial=false,ended=false,statusText='';
-    let batch=new Uint8Array(BATCH_BYTES),batchLength=0,renderedOffset=0n;
-    let historical=!!session.history;
-    const statusNode=$('console-status');
-    function renderTerminalStatus(){
-      const restoring=!ended&&(statusText.startsWith('Ended')||statusText.startsWith('Historical snapshot'));
-      statusNode.textContent=statusText+(partial?' · partial display':'')+(restoring?' · restoring output':'');
-    }
-    const decoder=new TextDecoder('utf-8',{fatal:true});
-    const write=bytes=>new Promise(resolve=>{
-      const finish=()=>{signal.removeEventListener('abort',finish);resolve();};
-      signal.addEventListener('abort',finish,{once:true});term.write(bytes,finish);
-    });
-    async function flush(){
-      if(!batchLength||!active())return;
-      session.writing=true;
-      try{
-        await write(batch.subarray(0,batchLength));
-        if(!active())return;
-        renderedOffset+=BigInt(batchLength);
-        statusNode.dataset.renderedBytes=String(renderedOffset);
-        batchLength=0;
-        if(session.follow)term.scrollToBottom();
-      }finally{session.writing=false;}
-    }
-    try{
-      while(active()){
-        const {value,done}=await reader.read(new Uint8Array(readBuffer));
-        if(done||!active())break;
-        readBuffer=value.buffer;
-        if(pending.length+value.length>1048576)throw new Error('Terminal receive limit exceeded');
-        const joined=new Uint8Array(pending.length+value.length);joined.set(pending);joined.set(value,pending.length);pending=joined;
-        let pos=0;
-        while(active()&&pending.length-pos>=5){
-          const view=new DataView(pending.buffer,pending.byteOffset+pos),kind=view.getUint8(0),size=view.getUint32(1);
-          if(size>32763)throw new Error('Invalid terminal frame length');
-          if(pending.length-pos<5+size)break;
-          const payload=pending.subarray(pos+5,pos+5+size);pos+=5+size;
-          const data=new DataView(payload.buffer,payload.byteOffset,payload.byteLength);
-          // Control frames are ordering barriers: never carry staged output
-          // across a session, gap, status change or end.
-          if(kind!==2){await flush();if(!active())break;}
-          if(kind===1){
-            const id=decoder.decode(payload);if(!/^[a-f0-9]{64}$/.test(id))throw new Error('Invalid terminal session');
-            if(session.sessionId)term=newParser();
-            session.sessionId=id;session.lastSearch=null;$('console-search-status').textContent='';offset=0n;partial=false;ended=false;
-            renderedOffset=0n;statusNode.dataset.renderedBytes='0';
-            delete statusNode.dataset.replayComplete;
-            historical=!!session.history;
-          }else if(kind===2){
-            if(!session.sessionId||ended||size<=8||data.getBigUint64(0)!==offset)throw new Error('Terminal byte discontinuity');
-            const bytes=payload.subarray(8);
-            if(batchLength+bytes.length>BATCH_BYTES){await flush();if(!active())break;}
-            batch.set(bytes,batchLength);batchLength+=bytes.length;offset+=BigInt(bytes.length);
-          }else if(kind===3){
-            if(!session.sessionId||ended||size!==8||data.getBigUint64(0)<=offset)throw new Error('Invalid terminal gap');
-            offset=data.getBigUint64(0);renderedOffset=offset;term=newParser();session.lastSearch=null;$('console-search-status').textContent='';partial=true;
-            $('console-status').textContent='Partial output · missing bytes';
-          }else if(kind===4){
-            if(!session.sessionId||ended||size!==0)throw new Error('Invalid terminal end');
-            ended=true;statusNode.dataset.replayComplete='true';renderTerminalStatus();
-          }else if(kind===5){
-            statusText=decoder.decode(payload);
-            historical=!!session.history||statusText.startsWith('Ended')||statusText.startsWith('Historical snapshot');
-            renderTerminalStatus();
-          }else throw new Error('Unknown terminal frame');
-        }
-        pending=pending.slice(pos);
-        // Live and draining output is visible immediately. Finite restoration
-        // can amortize parser scheduling across consecutive transport reads.
-        if(!historical)await flush();
-      }
-      if(active()&&pending.length)throw new Error('Incomplete terminal frame');
-      await flush();
-    }finally{
-      // Release the server's viewer permit even on a malformed frame.
-      try{await reader.cancel();}catch{}
-      reader.releaseLock();
-    }
-    if(active()&&!ended)$('console-status').textContent='Disconnected · reconnect to resume';
-  }catch(e){
-    if(active()){
-      $('console-status').textContent='Console unavailable: '+(e.message||String(e));
-      session.controller.abort();
-    }
-  }
-}
-function updateTerminalZoom(){
-  $('console-zoom-reset').textContent=Math.round(terminalFontSize/13*100)+'%';
-  $('console-zoom-out').disabled=terminalFontSize<=10;
-  $('console-zoom-in').disabled=terminalFontSize>=24;
-  if(consoleSession?.term)consoleSession.term.options.fontSize=terminalFontSize;
-}
-function terminalZoom(delta){terminalFontSize=Math.max(10,Math.min(24,delta===0?13:terminalFontSize+delta));updateTerminalZoom();}
-$('console-zoom-out').onclick=()=>terminalZoom(-1);
-$('console-zoom-reset').onclick=()=>terminalZoom(0);
-$('console-zoom-in').onclick=()=>terminalZoom(1);
-$('console-search-form').onsubmit=e=>{
-  e.preventDefault();
-  const s=consoleSession,t=s?.term,q=$('console-search').value;
-  if(!t||!q){$('console-search-status').textContent='Enter text to find.';return;}
-  const buffer=t.buffer.active,after=s.lastSearch?.query===q?s.lastSearch.row+1:buffer.viewportY;
-  // Search only rendered buffer rows, not raw VT bytes. Map UTF-16 indices
-  // to terminal cells so wide and combined glyphs select the right columns.
-  for(let n=0;n<buffer.length;n++){
-    const row=(after+n)%buffer.length,line=buffer.getLine(row);
-    let text='',cols=[];
-    for(let x=0;x<t.cols;x++){
-      const cell=line?.getCell(x);if(!cell||cell.getWidth()===0)continue;
-      const chars=cell.getChars()||' ';
-      for(let k=0;k<chars.length;k++)cols.push({x,width:cell.getWidth()});
-      text+=chars;
-    }
-    const index=text.indexOf(q);
-    if(index<0)continue;
-    const start=cols[index].x,last=cols[index+q.length-1];
-    s.follow=false;$('console-follow').setAttribute('aria-pressed','false');
-    t.select(start,row,last.x+last.width-start);t.scrollToLine(row);
-    s.lastSearch={query:q,row};
-    $('console-search-status').textContent='Match in displayed row '+(row+1)+' · follow paused';
-    return;
-  }
-  $('console-search-status').textContent='No match in displayed terminal rows.';
-};
-$('console-follow').onclick=()=>{
-  const s=consoleSession;if(!s)return;
-  s.follow=!s.follow;$('console-follow').setAttribute('aria-pressed',String(s.follow));
-  if(s.follow)s.term?.scrollToBottom();
-};
-$('console-fullscreen').onclick=async()=>{
-  try{if(document.fullscreenElement)await document.exitFullscreen();else await $('console-view').requestFullscreen();}
-  catch(e){notice('Full screen unavailable: '+e.message,'error');}
-};
-document.addEventListener('fullscreenchange',()=>{$('console-fullscreen').textContent=document.fullscreenElement?'Exit full screen':'Full screen';});
 async function nativeDownload(endpoint,name){
   if(!confirm('Download the original raw file? Application output may contain passwords or other sensitive information.'))return;
   const res=await fetch(endpoint,{method:'POST',headers:{Authorization:'Bearer '+token},cache:'no-store',credentials:'omit'});
+  if(res.status===429)throw new Error('Another export is in progress. Finish it or retry after its grant expires.');
   if(!res.ok)throw new Error('Transcript unavailable (HTTP '+res.status+')');
   if(res.status===204){notice('No transcript yet.');return;}
   const {url}=await res.json();
   if(!/^\/api\/console\/grant\/[a-f0-9]{64}$/.test(url))throw new Error('Invalid download authorization');
   const a=el('a');a.href=url;a.download=name;a.click();
 }
-$('console-download').onclick=()=>exclusive('Preparing transcript…',async()=>{
-  const id=consoleSession?.sessionId;
-  if(!id){notice('No transcript yet.');return;}
-  await nativeDownload('/api/console/sessions/'+encodeURIComponent(id)+'/grant','terminal-'+id+'.vt');
-});
+
+const consoleDependencies={el,notice,exclusive,nativeDownload,getToken:()=>token};
+const historyRoot=cloneConsole();
+historyRoot.id='console-view';
+// Stable diagnostics selectors are retained for accessibility and existing tests.
+for(const node of historyRoot.querySelectorAll('[data-console]'))node.id='console-'+node.dataset.console;
+$('history-console').append(historyRoot);
+const historyViewer=createConsole(historyRoot,()=>({id:null,history:selectedHistory}),()=>panel==='diagnostics'&&!!selectedHistory&&!closing&&!$('dashboard').hidden&&$('connection').dataset.state==='connected',consoleDependencies);
+function closeConsole(){historyViewer.close();}
+function openConsole(){historyViewer.open();}
+function closeAllConsoles(collapse=false){
+  closeConsole();
+  for(const record of applicationRows.values()){
+    record.close();
+    if(collapse){record.root.hidden=true;record.toggle?.setAttribute('aria-expanded','false');}
+  }
+}
+function resumeConsoles(){
+  if($('connection').dataset.state!=='connected')return;
+  openConsole();
+  for(const record of applicationRows.values())record.open();
+}
 async function loadLegacy(){
   const select=$('legacy-history');select.replaceChildren();
   $('legacy-section').hidden=true;
@@ -678,9 +566,8 @@ async function loadHistory(){
   const [records,status]=await Promise.all([request('/api/console/sessions'),request('/api/console/status')]);
   $('history-status').textContent=(status.charged_bytes/1048576).toFixed(1)+' / '+(status.limit_bytes/1048576)+' MiB reserved or retained · '+status.records+' / '+status.record_limit+' sessions'+(status.over_budget?' · over budget':'')+(status.blocked_records?' · '+status.blocked_records+' blocked records':'')+(status.error?' · '+status.error:'');
   const select=$('terminal-history');select.replaceChildren();
-  const first=el('option',selectedLog?'Latest session':'Monitor log');first.value='';select.append(first);
+  const first=el('option','Monitor log');first.value='';select.append(first);
   for(const record of records){
-    if(selectedLog&&record.app_id!==selectedLog)continue;
     const option=el('option',record.app_name+' · '+new Date(record.started_ms).toLocaleString()+' · '+record.recording);
     option.value=record.id;select.append(option);
   }
@@ -688,29 +575,24 @@ async function loadHistory(){
 }
 $('terminal-history').onchange=()=>{
   closeConsole();selectedHistory=$('terminal-history').value||null;
-  $('diagnostic-log').hidden=!!(selectedLog||selectedHistory);
-  $('console-view').hidden=!(selectedLog||selectedHistory);
-  $('log-title').textContent=selectedHistory?'Terminal history':selectedLog?'Application console':'Diagnostics';
+  $('diagnostic-log').hidden=!!selectedHistory;
+  historyRoot.hidden=!selectedHistory;
+  $('refresh-log').hidden=$('copy-log').hidden=!!selectedHistory;
+  $('log-title').textContent=selectedHistory?'Terminal history':'Diagnostics';
+  historyViewer.processState(selectedHistory?'Historical session · independent of current process state':'');
   openConsole();
 };
-function copyConsole(){
-  const t=consoleSession?.term;if(!t)return '';
-  if(t.hasSelection())return t.getSelection();
-  const b=t.buffer.active,lines=[];
-  for(let i=0;i<b.length;i++)lines.push(b.getLine(i)?.translateToString(true)||'');
-  return lines.join('\n');
-}
-document.addEventListener('visibilitychange',()=>{if(document.hidden)closeConsole();else openConsole();});
-window.addEventListener('pagehide',closeConsole);
+document.addEventListener('visibilitychange',()=>{if(document.hidden)closeAllConsoles();else resumeConsoles();});
+window.addEventListener('pagehide',()=>closeAllConsoles());
 
-function diagnostics(id=null){return navigate('diagnostics',id,true);}
+function diagnostics(){return navigate('diagnostics',true);}
 $('show-processes').onclick=()=>navigate('process');$('show-settings').onclick=()=>navigate('settings');
-$('reload-settings').onclick=()=>navigate('settings',null,true);
-$('show-service').onclick=()=>navigate('service');$('refresh-service').onclick=()=>navigate('service',null,true);
+$('reload-settings').onclick=()=>navigate('settings',true);
+$('show-service').onclick=()=>navigate('service');$('refresh-service').onclick=()=>navigate('service',true);
 $('show-about').onclick=()=>navigate('about');
-$('show-diagnostics').onclick=()=>diagnostics();$('monitor-log').onclick=()=>diagnostics();$('refresh-log').onclick=()=>{if(selectedHistory){closeConsole();openConsole();}else diagnostics(selectedLog);};
+$('show-diagnostics').onclick=()=>diagnostics();$('monitor-log').onclick=()=>diagnostics();$('refresh-log').onclick=()=>diagnostics();
 $('open-data').onclick=()=>exclusive('Opening monitor data folder…',async()=>{await request('/api/diagnostics/open-data','POST');notice('Data folder opened.','success');});
-$('copy-log').onclick=()=>exclusive('Copying log…',async()=>{await navigator.clipboard.writeText((selectedLog||selectedHistory)?copyConsole():$('diagnostic-log').textContent);notice('Log copied.','success');});
+$('copy-log').onclick=()=>exclusive('Copying log…',async()=>{await navigator.clipboard.writeText($('diagnostic-log').textContent);notice('Log copied.','success');});
 $('quit').onclick=()=>{
   if(busy||!confirm('Exit Process Monitor and stop all managed applications?'+(dirty()?' Unsaved changes will be discarded.':'')))return;
   exclusive('Requesting shutdown…',async()=>{

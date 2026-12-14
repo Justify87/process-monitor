@@ -205,7 +205,7 @@ fn open(owner: &Owner, url: &str, panel: Option<&str>) {
     }
 }
 
-pub fn run(config: PathBuf, lock: File, open_on_start: bool, separate: bool) -> Result<()> {
+pub fn run(config: PathBuf, lock: File, launch_override: Option<bool>, separate: bool) -> Result<()> {
     let _apartment = Apartment::new()?;
     let owner = Owner::create()?;
     let (tx, mut rx) = watch::channel(false);
@@ -220,9 +220,9 @@ pub fn run(config: PathBuf, lock: File, open_on_start: bool, separate: bool) -> 
             let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
             runtime.block_on(crate::web::run(&config, worker_stop, async move {
                 if !*rx.borrow() { let _ = rx.changed().await; }
-            }, |url| {
+            }, |url, configured_launch| {
                 crate::config::record_url(&lock, url)?;
-                ready_tx.send(url.to_owned()).context("desktop owner exited")?;
+                ready_tx.send((url.to_owned(), launch_override.unwrap_or(configured_launch))).context("desktop owner exited")?;
                 ensure!(unsafe { PostMessageW(window as HWND, READY, 0, 0) } != 0, "notify desktop readiness");
                 Ok(())
             }, || { lock.set_len(0)?; Ok(()) }, Some(picker), crate::web::Mode::Desktop { separate }))
@@ -253,7 +253,7 @@ pub fn run(config: PathBuf, lock: File, open_on_start: bool, separate: bool) -> 
             match msg.message {
                 READY => {
                     match ready_rx.try_recv() {
-                        Ok(url) => {
+                        Ok((url, open_on_start)) => {
                             if open_on_start && !*tx.borrow() && !crate::desktop::browser_suppressed() { open(&owner, &url, None); }
                             endpoint = Some(url);
                         }
