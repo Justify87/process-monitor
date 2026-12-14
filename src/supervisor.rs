@@ -1,6 +1,6 @@
 //! Desktop supervisor STA and runtime ownership. No notification-area integration.
 use anyhow::{Result, ensure};
-use std::{cell::{Cell, RefCell}, fs::File, mem::zeroed, path::PathBuf, ptr::{null, null_mut}, thread};
+use std::{cell::{Cell, RefCell}, fs::File, mem::zeroed, os::windows::io::AsRawHandle, path::PathBuf, ptr::{null, null_mut}, thread};
 use tokio::sync::watch;
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
@@ -110,16 +110,22 @@ pub fn run(config: PathBuf, lock: File, separate: bool) -> Result<()> {
             msg.hwnd = owner.hwnd;
             msg.message = if pending == 1 { DONE } else { crate::picker::REQUEST };
             1
-        } else { unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } };
-        if status <= 0 {
-            if status < 0 { result = Err(std::io::Error::last_os_error().into()); }
-            break;
-        }
+        } else {
+            match crate::desktop::wait_for_input(&[worker.as_raw_handle()]) {
+                Ok(Some(_)) => break,
+                Ok(None) => {}
+                Err(error) => { result = Err(error); break; }
+            }
+            // PeekMessage also dispatches cross-thread sent notifications.
+            if unsafe { PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) } == 0 { continue; }
+            1
+        };
+        if status <= 0 || msg.message == WM_QUIT { break; }
         if msg.hwnd == owner.hwnd {
             match msg.message {
                 DONE => break,
                 crate::picker::REQUEST => {
-                    if let Ok(request) = picker_rx.try_recv() {
+                    if let Some(request) = picker_rx.take() {
                         crate::picker::handle(owner.hwnd, request, &tx);
                     }
                     continue;
