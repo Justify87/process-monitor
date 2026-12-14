@@ -676,6 +676,7 @@ def shell_case(exe, saved_config=None, manual_open=False, mode=None):
         probe.close()
         raise RuntimeError("actual shell EXE launch failed")
     owned_browser = None
+    supervisor_handle = None
     observed = {}
     summary = {"browser": expected_browser, "endpoint_ready": False,
                "navigation_verified": False, "mode": label,
@@ -703,6 +704,8 @@ def shell_case(exe, saved_config=None, manual_open=False, mode=None):
         port = until(ready, "actual product endpoint not ready", 30)
         supervisor_pid,_ = fixture_supervisor(root)
         require(supervisor_pid != pid and session_id(supervisor_pid)==session_id(pid), "desktop supervisor identity is not independent")
+        supervisor_handle = open_process(0x00100000 | 0x1000, False, supervisor_pid)
+        require(supervisor_handle, "cannot observe supervisor process exit")
         summary.update(endpoint_ready=True, endpoint_port=port, supervisor_pid=supervisor_pid)
         observe = browser_observer(expected_browser, port, before, observed, pid, summary)
         config_text=(root/"config.toml").read_text(encoding="utf-8")
@@ -727,8 +730,22 @@ def shell_case(exe, saved_config=None, manual_open=False, mode=None):
                             if e["image"] == expected_browser and before.get(e["hwnd"]) != e["pid"]),
                     "new browser window shown during tray-only startup")
         def wait_exit():
-            value = W.DWORD()
-            return wait(request.hProcess, 15000) == 0 and exit_code(request.hProcess, C.byref(value)) and value.value == 0
+            # No managed workloads in this fixture: both independently
+            # observed processes must exit cleanly, including after Explorer
+            # restart. Keep the original deadline, not two sequential waits.
+            tray_wait = wait(request.hProcess, 15000)
+            supervisor_wait = wait(supervisor_handle, 0)
+            def status(handle, outcome):
+                value = W.DWORD()
+                return value.value if outcome == 0 and exit_code(handle, C.byref(value)) else None
+            summary["exit_observation"] = {
+                "tray_wait": tray_wait, "tray_code": status(request.hProcess, tray_wait),
+                "supervisor_wait": supervisor_wait, "supervisor_code": status(supervisor_handle, supervisor_wait),
+            }
+            return (summary["exit_observation"]["tray_code"] == 0 and
+                    summary["exit_observation"]["supervisor_code"] == 0 and
+                    (root / "monitor.lock").read_bytes() == b"" and
+                    (root / "tray.lock").read_bytes() == b"")
 
         if first_launch:
             # Explicit second launch opens the existing owner without changing its state.
@@ -790,6 +807,8 @@ def shell_case(exe, saved_config=None, manual_open=False, mode=None):
             require(terminate(request.hProcess, 0), "shell-started product termination failed")
             require(wait(request.hProcess, 10000) == 0, "shell-started EXE did not exit")
         close_handle(request.hProcess)
+        if supervisor_handle:
+            close_handle(supervisor_handle)
         if root.exists():
             cleanup_desktop_supervisor(root)
             shutil.rmtree(root)
