@@ -419,3 +419,52 @@ pub fn run(config: PathBuf, launch_override: Option<bool>, separate: bool) -> Re
     let worker = watcher.join().map_err(|_| anyhow::anyhow!("tray lifecycle watcher panicked"))?;
     result.and(worker).and(unpublish.map_err(Into::into))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn native_message_wait_remains_responsive_during_control_request() {
+        use std::{io::{Read, Write}, net::TcpListener, os::windows::io::AsRawHandle, sync::mpsc, time::Duration};
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let token = crate::config::random_token().unwrap();
+        let url = format!("http://{}/#{token}", listener.local_addr().unwrap());
+        let (ready, accepted) = mpsc::channel();
+        let (release, hold) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0; 256];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = socket.read(&mut buf).unwrap();
+                assert!(n > 0 && request.len() < 4096);
+                request.extend_from_slice(&buf[..n]);
+            }
+            ready.send(()).unwrap();
+            // The real transport is outstanding until the test pumps a
+            // native message. This is a controlled dependency, not a sleep.
+            hold.recv_timeout(Duration::from_secs(4)).unwrap();
+            socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        });
+        let worker = start_control(&url, Control::Preferences).unwrap();
+        accepted.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(!worker.is_finished());
+        const TEST_WAKE: u32 = WM_APP + 20;
+        let mut msg: MSG = unsafe { zeroed() };
+        // Force creation of this thread's queue, then inject one known
+        // ordinary native message while the HTTP worker is still blocked.
+        unsafe {
+            PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
+            assert_ne!(PostThreadMessageW(GetCurrentThreadId(), TEST_WAKE, 0, 0), 0);
+        }
+        assert_eq!(crate::desktop::wait_for_input(&[worker.as_raw_handle()]).unwrap(), None);
+        assert_ne!(unsafe { PeekMessageW(&mut msg, null_mut(), TEST_WAKE, TEST_WAKE, PM_REMOVE) }, 0);
+        assert_eq!(msg.message, TEST_WAKE);
+        assert!(!worker.is_finished());
+        release.send(()).unwrap();
+        assert!(matches!(worker.join().unwrap().unwrap(), ControlReply::Preferences(None)));
+        server.join().unwrap();
+    }
+}
