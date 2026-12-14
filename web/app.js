@@ -463,6 +463,7 @@ function closeConsole(){
   $('console-terminal').replaceChildren();
   $('console-status').textContent='Not connected';
   delete $('console-status').dataset.replayComplete;
+  delete $('console-status').dataset.renderedBytes;
   $('console-search-status').textContent='';
   $('console-search').value='';
   $('console-process-state').textContent='';
@@ -506,8 +507,14 @@ async function openConsole(){
       headers:{Authorization:'Bearer '+token},cache:'no-store',credentials:'omit',signal});
     if(!active())return;
     if(!res.ok||!res.body)throw new Error('Console unavailable (HTTP '+res.status+')');
-    const reader=res.body.getReader();
+    // BYOB bounds individual reads even when Chromium has a large amount
+    // of locally available response data. The staging buffer, one read and
+    // incomplete frame together remain below the 1 MiB receive budget.
+    const READ_BYTES=256*1024, BATCH_BYTES=256*1024;
+    const reader=res.body.getReader({mode:'byob'});
     let pending=new Uint8Array(0),offset=0n,partial=false,ended=false,statusText='';
+    let batch=new Uint8Array(BATCH_BYTES),batchLength=0,renderedOffset=0n;
+    let historical=!!session.history;
     const statusNode=$('console-status');
     function renderTerminalStatus(){
       const restoring=!ended&&(statusText.startsWith('Ended')||statusText.startsWith('Historical snapshot'));
@@ -518,9 +525,21 @@ async function openConsole(){
       const finish=()=>{signal.removeEventListener('abort',finish);resolve();};
       signal.addEventListener('abort',finish,{once:true});term.write(bytes,finish);
     });
+    async function flush(){
+      if(!batchLength||!active())return;
+      session.writing=true;
+      try{
+        await write(batch.subarray(0,batchLength));
+        if(!active())return;
+        renderedOffset+=BigInt(batchLength);
+        statusNode.dataset.renderedBytes=String(renderedOffset);
+        batchLength=0;
+        if(session.follow)term.scrollToBottom();
+      }finally{session.writing=false;}
+    }
     try{
       while(active()){
-        const {value,done}=await reader.read();
+        const {value,done}=await reader.read(new Uint8Array(READ_BYTES));
         if(done||!active())break;
         if(pending.length+value.length>1048576)throw new Error('Terminal receive limit exceeded');
         const joined=new Uint8Array(pending.length+value.length);joined.set(pending);joined.set(value,pending.length);pending=joined;
@@ -531,31 +550,41 @@ async function openConsole(){
           if(pending.length-pos<5+size)break;
           const payload=pending.subarray(pos+5,pos+5+size);pos+=5+size;
           const data=new DataView(payload.buffer,payload.byteOffset,payload.byteLength);
+          // Control frames are ordering barriers: never carry staged output
+          // across a session, gap, status change or end.
+          if(kind!==2){await flush();if(!active())break;}
           if(kind===1){
             const id=decoder.decode(payload);if(!/^[a-f0-9]{64}$/.test(id))throw new Error('Invalid terminal session');
             if(session.sessionId)term=newParser();
             session.sessionId=id;session.lastSearch=null;$('console-search-status').textContent='';offset=0n;partial=false;ended=false;
+            renderedOffset=0n;statusNode.dataset.renderedBytes='0';
             delete statusNode.dataset.replayComplete;
+            historical=!!session.history;
           }else if(kind===2){
             if(!session.sessionId||ended||size<=8||data.getBigUint64(0)!==offset)throw new Error('Terminal byte discontinuity');
-            session.writing=true;
-            try{await write(payload.subarray(8));offset+=BigInt(size-8);}
-            finally{session.writing=false;}
+            const bytes=payload.subarray(8);
+            if(batchLength+bytes.length>BATCH_BYTES){await flush();if(!active())break;}
+            batch.set(bytes,batchLength);batchLength+=bytes.length;offset+=BigInt(bytes.length);
           }else if(kind===3){
             if(!session.sessionId||ended||size!==8||data.getBigUint64(0)<=offset)throw new Error('Invalid terminal gap');
-            offset=data.getBigUint64(0);term=newParser();session.lastSearch=null;$('console-search-status').textContent='';partial=true;
+            offset=data.getBigUint64(0);renderedOffset=offset;term=newParser();session.lastSearch=null;$('console-search-status').textContent='';partial=true;
             $('console-status').textContent='Partial output · missing bytes';
           }else if(kind===4){
             if(!session.sessionId||ended||size!==0)throw new Error('Invalid terminal end');
             ended=true;statusNode.dataset.replayComplete='true';renderTerminalStatus();
           }else if(kind===5){
-            statusText=decoder.decode(payload);renderTerminalStatus();
+            statusText=decoder.decode(payload);
+            historical=!!session.history||statusText.startsWith('Ended')||statusText.startsWith('Historical snapshot');
+            renderTerminalStatus();
           }else throw new Error('Unknown terminal frame');
-          if(active()&&session.follow)term.scrollToBottom();
         }
         pending=pending.slice(pos);
+        // Live and draining output is visible immediately. Finite restoration
+        // can amortize parser scheduling across consecutive transport reads.
+        if(!historical)await flush();
       }
       if(active()&&pending.length)throw new Error('Incomplete terminal frame');
+      await flush();
     }finally{
       // Release the server's viewer permit even on a malformed frame.
       try{await reader.cancel();}catch{}

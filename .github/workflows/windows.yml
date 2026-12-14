@@ -125,6 +125,7 @@ jobs:
             desktop-console-dark.png
             desktop-console-forced-colors.png
             terminal-replay-metrics.json
+            desktop-console-replay-failure.png
             desktop-service-untrusted.png
             desktop-service-trusted.png
             desktop-service-installed.png

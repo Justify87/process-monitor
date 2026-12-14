@@ -104,22 +104,33 @@ def measure_replay(page,browser,profiles,partial_id):
             start=time.monotonic()
             select.select_option(sid)
             peak=dict(before)
+            status=page.locator("#console-status")
             while True:
-                ready=(page.locator("#console-status").get_attribute("data-replay-complete")=="true"
-                       and rows.count() and ("🚀"+marker) in (rows.text_content(timeout=1000) or ""))
+                observed=status.evaluate("""e=>({status:e.textContent,complete:e.dataset.replayComplete==='true',
+                    renderedBytes:Number(e.dataset.renderedBytes||0)})""")
+                ready=(observed["complete"] and rows.count()
+                       and ("🚀"+marker) in (rows.text_content(timeout=1000) or ""))
                 current=sample()
                 for key in ("heap_bytes","working_set_bytes"):
                     peak[key]=max(peak[key],current[key])
                 elapsed=time.monotonic()-start
-                if ready:break
-                assert elapsed<budget,f"replay did not finish in {budget}s ({size} bytes)"
+                if ready and elapsed<=budget:break
+                if elapsed>=budget or observed["status"].startswith(("Console unavailable","Disconnected")):
+                    evidence=dict(cycle=cycle,bytes=size,seconds=elapsed,budget_seconds=budget,
+                        baseline=before,sampled_peak=peak,observed=observed,
+                        marker_visible=bool(ready),passed=False)
+                    results.append(evidence)
+                    print("Replay failure diagnostics:",json.dumps(evidence),flush=True)
+                    page.screenshot(path="desktop-console-replay-failure.png",full_page=True)
+                    raise AssertionError(f"replay {size} bytes failed within {budget}s: {observed}")
                 page.wait_for_timeout(25)
-            assert elapsed<=budget,f"replay {size} bytes took {elapsed:.3f}s (budget {budget}s)"
+            assert observed["renderedBytes"]==size, f"replay end offset differs from fixture size: {observed}"
             expect(page.locator("#console-status")).to_contain_text("Ended")
             # Red VT span includes the split scalar and exact terminal marker.
             expect(page.locator("#console-terminal .xterm-rows .xterm-fg-1").filter(has_text=marker)).to_be_visible()
             assert page.locator("#console-terminal .xterm").count()==1
-            results.append(dict(cycle=cycle,bytes=size,seconds=elapsed,budget_seconds=budget,baseline=before,sampled_peak=peak))
+            results.append(dict(cycle=cycle,bytes=size,seconds=elapsed,budget_seconds=budget,baseline=before,sampled_peak=peak,
+                                observed=observed,passed=True))
             select.select_option("")
             expect(page.locator("#console-terminal .xterm")).to_have_count(0)
             cdp.send("HeapProfiler.collectGarbage")
