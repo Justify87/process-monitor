@@ -253,7 +253,7 @@ pub(crate) fn wait_for_input(handles: &[windows_sys::Win32::Foundation::HANDLE])
     use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, UI::WindowsAndMessaging::{MsgWaitForMultipleObjectsEx, QS_ALLINPUT, MWMO_INPUTAVAILABLE}};
     let status = unsafe { MsgWaitForMultipleObjectsEx(handles.len() as u32, handles.as_ptr(), u32::MAX, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
     if status == WAIT_OBJECT_0 + handles.len() as u32 { Ok(None) }
-    else if status >= WAIT_OBJECT_0 && status < WAIT_OBJECT_0 + handles.len() as u32 { Ok(Some((status - WAIT_OBJECT_0) as usize)) }
+    else if (WAIT_OBJECT_0..WAIT_OBJECT_0 + handles.len() as u32).contains(&status) { Ok(Some((status - WAIT_OBJECT_0) as usize)) }
     else { Err(std::io::Error::last_os_error()).context("wait for native message or worker") }
 }
 
@@ -261,6 +261,7 @@ pub(crate) fn wait_for_input(handles: &[windows_sys::Win32::Foundation::HANDLE])
 /// queued messages. Completion handles remain the outer loop's authority.
 pub(crate) fn notify_window(hwnd: windows_sys::Win32::Foundation::HWND, message: u32, wp: usize) -> Result<()> {
     use windows_sys::Win32::UI::WindowsAndMessaging::{SendNotifyMessageW, PostMessageW};
+    ensure!(!hwnd.is_null(), "native notification has no owner window");
     if unsafe { SendNotifyMessageW(hwnd, message, wp, 0) } != 0 { return Ok(()); }
     if unsafe { PostMessageW(hwnd, message, wp, 0) } != 0 { return Ok(()); }
     Err(std::io::Error::last_os_error()).context("notify native window")
