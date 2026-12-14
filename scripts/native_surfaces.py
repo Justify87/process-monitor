@@ -297,6 +297,69 @@ def recovery_case(exe):
         require(process.wait(timeout=15)==0,"recovered monitor shutdown blocked by native modal")
         require(not visible(modal),"native confirmation survived owner exit")
         print("Actual native recovery and concurrent HTTP shutdown during native confirmation passed",flush=True)
+        # Reuse the recovered desktop: prove that the picker belongs to the
+        # detached supervisor, and that final workload cleanup closes its modal
+        # STA without waiting for user interaction or a tray process.
+        process=launch()
+        endpoint=until(ready,"second recovered desktop unavailable")
+        owner_pid,_=fixture_supervisor(root)
+        supervisor_handle=open_process(0x00100000 | 0x1000 | 1,False,owner_pid)
+        require(supervisor_handle,"cannot observe detached supervisor shutdown")
+        wait_owner=bind(K,"WaitForSingleObject",W.DWORD,W.HANDLE,W.DWORD)
+        owner_exit_code=bind(K,"GetExitCodeProcess",W.BOOL,W.HANDLE,C.POINTER(W.DWORD))
+        terminate_owner=bind(K,"TerminateProcess",W.BOOL,W.HANDLE,W.UINT)
+        picker_thread=None
+        try:
+            def api(path,method="GET",body=None,timeout=4):
+                headers={"Authorization":"Bearer "+current["token"]}
+                if body is not None: headers["Content-Type"]="application/json"
+                req=urllib.request.Request(endpoint+path,method=method,headers=headers,
+                    data=None if body is None else json.dumps(body).encode())
+                with urllib.request.urlopen(req,timeout=timeout) as response:
+                    return json.load(response)
+            settings=api("/api/settings")
+            payload={k:settings[k] for k in ("instance","revision","port","debug","terminal_retention_mib","open_dashboard_on_launch","stop_managed_on_exit","process")}
+            ping=Path(os.environ["SystemRoot"])/"System32"/"PING.EXE"
+            payload["process"]=[dict(id="native-detach",name="Native detached fixture",program=str(ping),
+                cwd=str(ping.parent),args=["-t","127.0.0.1"],autostart=False,autorestart=False)]
+            require(api("/api/settings","PUT",payload)["stop_managed_on_exit"] is False,"wrong detached fixture policy")
+            api("/api/processes/native-detach/start","POST")
+            def running():
+                row=next(e for e in api("/api/processes") if e["id"]=="native-detach")
+                return row if row["phase"]=="running" and row["root_pid"] else None
+            workload=until(running,"native detached fixture did not start")
+            require(api("/api/quit?stop_managed_on_exit=false","POST") is True,"detach rejected")
+            require(process.wait(timeout=15)==0 and wait_owner(supervisor_handle,0)==258,"detached supervisor not running")
+            require(running()["root_pid"]==workload["root_pid"],"detach replaced native workload")
+            outcome=[]
+            def picker_request():
+                try: outcome.append(api("/api/picker/file","POST",timeout=20))
+                except OSError as error: outcome.append(type(error).__name__)
+            picker_thread=threading.Thread(target=picker_request,daemon=True)
+            picker_thread.start()
+            def picker_window():
+                hwnd=find_window("#32770","Process Monitor - select application")
+                if hwnd and visible(hwnd):
+                    require(window_identity(hwnd)["pid"]==owner_pid,"picker not owned by detached supervisor")
+                    return hwnd
+                return None
+            picker=until(picker_window,"detached supervisor did not show actual native picker")
+            capture("detached-supervisor-picker",picker)
+            # Stop the last application while the actual picker is open.
+            api("/api/processes/native-detach/stop","POST")
+            require(wait_owner(supervisor_handle,15000)==0,"detached supervisor shutdown blocked by picker")
+            code=W.DWORD()
+            require(owner_exit_code(supervisor_handle,C.byref(code)) and code.value==0,"detached supervisor failed to exit cleanly")
+            require(not visible(picker) and (root/"monitor.lock").read_bytes()==b"","native picker or endpoint survived shutdown")
+            picker_thread.join(5)
+            require(not picker_thread.is_alive() and bool(outcome),"picker request did not complete on shutdown")
+            print("Actual detached picker and automatic shutdown after last workload verified",flush=True)
+        finally:
+            if wait_owner(supervisor_handle,0)==258:
+                require(terminate_owner(supervisor_handle,1),"cleanup of failed detached fixture failed")
+                require(wait_owner(supervisor_handle,10000)==0,"failed detached fixture still running")
+            close_handle(supervisor_handle)
+            if picker_thread is not None: picker_thread.join(5)
     finally:
         if process and process.poll() is None:
             process.kill();process.wait(timeout=10)
