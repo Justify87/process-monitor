@@ -14,7 +14,7 @@ import tomllib
 import urllib.request
 import urllib.parse
 from playwright.sync_api import sync_playwright, expect
-from smoke_test import wait, desktop_root, protected_object, command, service_state, latest_terminal_status
+from smoke_test import wait, desktop_root, protected_object, command, service_state, latest_terminal_status, fixture_supervisor, cleanup_desktop_supervisor, tray_attached
 from native_surfaces import choose_picker, service_consent, startup_choice, service_portal_activation
 
 exe=Path(sys.argv[1]).resolve()
@@ -184,6 +184,24 @@ def measure_replay(page,browser,profiles,partial_id):
         print("Terminal replay measurements:",json.dumps(data),flush=True)
         cdp.detach();browser_cdp.detach()
 
+def exit_monitor(page, proc):
+    # The current preference is fetched asynchronously before the confirm
+    # dialog. Keep Playwright's dispatcher running until the actual POST is
+    # accepted instead of blocking Python immediately in process.wait().
+    confirmations=[]
+    def confirm(dialog):
+        confirmations.append(dialog.type=="confirm" and dialog.message.startswith("Exit Process Monitor"))
+        dialog.accept()
+    page.once("dialog",confirm)
+    with page.expect_response(lambda response: response.request.method=="POST"
+            and urllib.parse.urlsplit(response.url).path=="/api/quit",timeout=10000) as accepted:
+        page.get_by_role("button",name="Exit monitor").click()
+    assert confirmations==[True], "expected the actual desktop exit confirmation"
+    assert accepted.value.status==202, f"desktop exit rejected (HTTP {accepted.value.status})"
+    assert accepted.value.json() is True
+    assert proc.wait(timeout=15)==0
+
+
 def main():
     sys.stdout.reconfigure(encoding="utf-8",errors="backslashreplace")
     sys.stderr.reconfigure(encoding="utf-8",errors="backslashreplace")
@@ -213,13 +231,14 @@ def main():
                     if response.status==200: return url
             except OSError: return None
         url=wait(ready)
-        owner_pid=int(lock.read_text(encoding="utf-8").splitlines()[1])
-        if owner_pid==contender.pid: proc,contender=contender,proc
-        assert owner_pid==proc.pid and contender.wait(timeout=10)==0, "concurrent activation failed"
+        owner_pid=fixture_supervisor(root)[0]
+        wait(lambda:tray_attached(root,proc.pid) or tray_attached(root,contender.pid))
+        if tray_attached(root,contender.pid): proc,contender=contender,proc
+        assert owner_pid not in (proc.pid,contender.pid) and contender.wait(timeout=10)==0, "concurrent activation failed"
         assert proc.poll() is None
         config=tomllib.loads(path.read_text(encoding="utf-8"))
         assert config["port"]==0 and len(config["token"])==64 and config.get("process",[])==[]
-        assert config["open_dashboard_on_launch"] is False
+        assert config["open_dashboard_on_launch"] is False and config["stop_managed_on_exit"] is False
         assert urllib.parse.urlsplit(url).port not in (0,8787)
         assert url.split("#")[1]!=config["token"],"browser token must not be persistent config token"
         # Second invocation must not replace the first monitor or its configuration.
@@ -302,17 +321,17 @@ def main():
             program=page.locator('[data-key="program"]')
             cwd=page.locator('[data-key="cwd"]')
             page.get_by_role("button",name="Browse application…").click()
-            choose_picker(proc.pid,"file",selected)
+            choose_picker(owner_pid,"file",selected)
             expect(program).to_have_value(str(selected))
             expect(cwd).to_have_value(str(appdir))
             page.get_by_role("button",name="Browse application…").click()
-            choose_picker(proc.pid,"file")
+            choose_picker(owner_pid,"file")
             expect(program).to_have_value(str(selected))
             page.get_by_role("button",name="Browse folder…").click()
-            choose_picker(proc.pid,"folder",workdir)
+            choose_picker(owner_pid,"folder",workdir)
             expect(cwd).to_have_value(str(workdir))
             page.get_by_role("button",name="Browse folder…").click()
-            choose_picker(proc.pid,"folder")
+            choose_picker(owner_pid,"folder")
             expect(cwd).to_have_value(str(workdir))
             cwd.fill("")
             page.locator('[data-key="program"]').fill(str(system/"PING.EXE"))
@@ -518,6 +537,8 @@ def main():
             page.locator("#debug").check()
             expect(page.locator("#open-dashboard-on-launch")).not_to_be_checked()
             page.locator("#open-dashboard-on-launch").check()
+            expect(page.locator("#stop-managed-on-exit")).not_to_be_checked()
+            page.locator("#stop-managed-on-exit").check()
             page.get_by_role("button",name="Save settings").click()
             expect(page.locator("#general-draft")).to_have_text("No unsaved changes")
             page.screenshot(path="desktop-general.png",full_page=True)
@@ -624,7 +645,7 @@ def main():
             page.get_by_role("button",name="Remove",exact=True).click()
             expect(page.locator("#total")).to_have_text("0",timeout=10000)
             persisted=tomllib.loads(path.read_text(encoding="utf-8"))
-            assert persisted.get("process",[])==[] and persisted["debug"] is True and persisted["open_dashboard_on_launch"] is True
+            assert persisted.get("process",[])==[] and persisted["debug"] is True and persisted["open_dashboard_on_launch"] is True and persisted["stop_managed_on_exit"] is True
             page.get_by_role("button",name="Diagnostics",exact=True).click()
             select=page.locator("#terminal-history")
             historic=select.locator("option").filter(has_text="Terminal fixture")
@@ -661,9 +682,7 @@ def main():
             page.set_viewport_size({"width":1100,"height":800})
             page.emulate_media(color_scheme="light")
             # Don't record the secret URL in screenshots or console output.
-            page.once("dialog",lambda dialog:dialog.accept())
-            page.get_by_role("button",name="Exit monitor").click()
-            assert proc.wait(timeout=15)==0
+            exit_monitor(page,proc)
             # A previously configured preferred port must not strand the desktop
             # when it is occupied, nor be silently rewritten during recovery.
             profiles,partial_id=seed_replay_profiles(root)
@@ -680,12 +699,11 @@ def main():
             page.get_by_role("button",name="Settings",exact=True).click()
             expect(page.locator("#port")).to_have_value("8787")
             expect(page.locator("#open-dashboard-on-launch")).to_be_checked()
+            expect(page.locator("#stop-managed-on-exit")).to_be_checked()
             expect(page.locator("#port-status")).to_contain_text("unavailable at startup")
             measure_replay(page,browser,profiles,partial_id)
             assert not errors,errors
-            page.once("dialog",lambda dialog:dialog.accept())
-            page.get_by_role("button",name="Exit monitor").click()
-            assert proc.wait(timeout=15)==0
+            exit_monitor(page,proc)
             # Keep the occupied-port fixture until the staging desktop has
             # bound a different port, leaving 8787 free for the actual service.
             # Actual service consent wiring needs a trusted operator-staged
@@ -775,6 +793,7 @@ def main():
                     service_page.get_by_role("button",name="Settings",exact=True).click()
                     expect(service_page.locator("#startup-settings")).to_be_hidden()
                     expect(service_page.locator("#manual-launch-setting")).to_be_hidden()
+                    expect(service_page.locator("#exit-policy-setting")).to_be_hidden()
                     expect(service_page.locator("#port")).to_have_value(str(service_config["port"]))
                     service_page.get_by_role("button",name="Windows Service",exact=True).click()
                     expect(service_page.locator("#service-controls")).to_be_hidden()
@@ -810,9 +829,7 @@ def main():
                     assert seeded["process"][0]["autostart"] and seeded["process"][0]["autorestart"]
                     # Exit only the old desktop. Exercise clean activation while
                     # the service stays live and continues owning its port.
-                    page.once("dialog",lambda dialog:dialog.accept())
-                    page.get_by_role("button",name="Exit monitor").click()
-                    assert proc.wait(timeout=15)==0
+                    exit_monitor(page,proc)
                     page.close()
                     saved=path.read_bytes()
                     activation=subprocess.Popen([str(image)],env=env)
@@ -831,7 +848,8 @@ def main():
                     proc=subprocess.Popen([str(image)],env=env)
                     startup_choice(proc.pid,"No","startup-separate-desktop")
                     separate_url=wait(ready)
-                    assert int(lock.read_text(encoding="utf-8").splitlines()[1])==proc.pid
+                    assert fixture_supervisor(root)[0]!=proc.pid
+                    wait(lambda:tray_attached(root,proc.pid))
                     assert urllib.parse.urlsplit(separate_url).port != service_config["port"]
                     page=browser.new_page(viewport={"width":1100,"height":800})
                     page.on("pageerror",lambda e: errors.append(str(e)))
@@ -856,14 +874,13 @@ def main():
                     wait(lambda:service_state()==1)
                 act(page.get_by_role("button",name="Remove service"),"service-remove","Yes")
                 expect(page.locator("#service-state")).to_have_text("Not installed")
-                page.once("dialog",lambda dialog:dialog.accept())
-                page.get_by_role("button",name="Exit monitor").click()
-                assert proc.wait(timeout=15)==0
+                exit_monitor(page,proc)
                 print("Browser-triggered native service consent, credential cancellation, installation and removal verified",flush=True)
             finally:
                 if activation is not None and activation.poll() is None:
                     activation.kill();activation.wait(timeout=10)
                 if proc.poll() is None: proc.kill();proc.wait(timeout=10)
+                cleanup_desktop_supervisor(root)
                 if product.exists():
                     if subprocess.run(["sc.exe","query","ProcessMonitor"],capture_output=True).returncode!=1060:
                         subprocess.run([str(image),"uninstall-service"],check=True,timeout=40)
@@ -875,6 +892,7 @@ def main():
         blocker.close()
         if contender.poll() is None: contender.kill(); contender.wait(timeout=10)
         if proc.poll() is None: proc.kill(); proc.wait(timeout=10)
+        cleanup_desktop_supervisor(root)
         if (root/"monitor.log").exists():
             print((root/"monitor.log").read_text(encoding="utf-8",errors="replace")[-2000:])
 

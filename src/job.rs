@@ -4,6 +4,7 @@ use crate::{config::ProcessConfig, terminal::{Output, Terminal}};
 use anyhow::{Result, Context, ensure};
 use std::{
     ffi::{OsStr, c_void},
+    fs::File,
     io,
     mem::{size_of, size_of_val, zeroed},
     os::windows::{ffi::OsStrExt, io::{AsRawHandle, FromRawHandle, OwnedHandle}},
@@ -11,9 +12,12 @@ use std::{
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
-    Foundation::HANDLE,
+    Foundation::{HANDLE, GENERIC_READ, GENERIC_WRITE, WAIT_OBJECT_0},
+    Security::SECURITY_ATTRIBUTES,
+    Storage::FileSystem::{CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING},
     System::{
         JobObjects::*,
+        Pipes::CreatePipe,
         SystemInformation::GetSystemDirectoryW,
         Threading::*,
     },
@@ -104,6 +108,90 @@ impl Drop for Attributes {
     fn drop(&mut self) { unsafe { DeleteProcThreadAttributeList(self.ptr); } }
 }
 
+fn kill_on_close_job() -> Result<OwnedHandle> {
+    let handle = owned(unsafe { CreateJobObjectW(null(), null()) }).context("create job")?;
+    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    unsafe {
+        check(SetInformationJobObject(handle.as_raw_handle(), JobObjectExtendedLimitInformation, (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast::<c_void>(), size_of_val(&limits) as u32)).context("set job limits")?;
+    }
+    Ok(handle)
+}
+
+/// A separately owned, atomically assigned native picker process. This
+/// job never has a managed application entry or pseudoconsole.
+pub(crate) struct PickerJob {
+    handle: OwnedHandle,
+    root: OwnedHandle,
+    thread: Option<OwnedHandle>,
+    pub pid: u32,
+}
+impl PickerJob {
+    pub fn launch(kind: &str) -> Result<(Self, File)> {
+        ensure!(matches!(kind, "file" | "folder"), "invalid native picker role");
+        let exe = std::env::current_exe().context("resolve native picker executable")?;
+        let command = format!("{} --native-picker {kind}", quote(exe.to_str().context("non-Unicode executable path")?));
+        let mut command = wide(OsStr::new(&command));
+        let exe = wide(exe.as_os_str());
+        let handle = kill_on_close_job()?;
+        let mut read = null_mut();
+        let mut write = null_mut();
+        // Non-inheritable by default; only the two explicit child endpoints
+        // are marked inheritable and included in HANDLE_LIST.
+        unsafe { check(CreatePipe(&mut read, &mut write, null(), 0))?; }
+        let read = owned(read)?;
+        let write = owned(write)?;
+        use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
+        unsafe { check(SetHandleInformation(write.as_raw_handle(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT))?; }
+        let sa = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: null_mut(), bInheritHandle: 1 };
+        let nul = owned(unsafe { CreateFileW(wide(OsStr::new("NUL")).as_ptr(), GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, null_mut()) })?;
+        let mut job_handles = [handle.as_raw_handle()];
+        let mut inherited = [write.as_raw_handle(), nul.as_raw_handle()];
+        let attrs = Attributes::new()?;
+        attrs.set_handles(JOB_LIST, &mut job_handles).context("assign native picker job atomically")?;
+        const HANDLE_LIST: usize = 0x0002_0002;
+        attrs.set_handles(HANDLE_LIST, &mut inherited).context("restrict native picker handle inheritance")?;
+        let mut startup: STARTUPINFOEXW = unsafe { zeroed() };
+        startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput = nul.as_raw_handle();
+        startup.StartupInfo.hStdOutput = write.as_raw_handle();
+        startup.StartupInfo.hStdError = nul.as_raw_handle();
+        startup.lpAttributeList = attrs.ptr;
+        let mut info: PROCESS_INFORMATION = unsafe { zeroed() };
+        unsafe { check(CreateProcessW(exe.as_ptr(), command.as_mut_ptr(), null(), null(), 1,
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_SUSPENDED, null(), null(),
+            &startup.StartupInfo, &mut info)) }.context("launch isolated native picker")?;
+        let root = owned(info.hProcess)?;
+        let thread = owned(info.hThread)?;
+        drop(write);
+        drop(nul);
+        Ok((Self { handle, root, thread: Some(thread), pid: info.dwProcessId }, File::from(read)))
+    }
+    /// Creation already assigned the job; resume only once the result reader
+    /// and cancellation observation are ready. No unowned running interval.
+    pub fn start(&mut self) -> Result<()> {
+        let thread = self.thread.take().context("native picker already started")?;
+        ensure!(unsafe { ResumeThread(thread.as_raw_handle()) } == 1,
+            "resume native picker: {}", io::Error::last_os_error());
+        Ok(())
+    }
+    pub fn process(&self) -> HANDLE { self.root.as_raw_handle() }
+    pub fn exit_code(&self) -> Result<u32> {
+        let mut code = 0;
+        unsafe { check(GetExitCodeProcess(self.process(), &mut code))?; }
+        Ok(code)
+    }
+    pub fn terminate(&self) -> Result<()> {
+        unsafe { check(TerminateJobObject(self.handle.as_raw_handle(), 1)) }.context("terminate native picker job")?;
+        ensure!(unsafe { WaitForSingleObject(self.process(), 5000) } == WAIT_OBJECT_0,
+            "native picker process termination was not observed");
+        Ok(())
+    }
+}
+
 pub struct Job {
     handle: OwnedHandle,
     root: OwnedHandle,
@@ -119,12 +207,7 @@ impl Job {
         let cwd = wide(p.cwd.as_os_str());
         let env = crate::environment::block(&p.env)?;
         let (env_ptr, env_flag) = env.as_ref().map_or((null(), 0), |block| (block.as_ptr().cast::<c_void>(), CREATE_UNICODE_ENVIRONMENT));
-        let handle = owned(unsafe { CreateJobObjectW(null(), null()) }).context("create job")?;
-        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        unsafe {
-            check(SetInformationJobObject(handle.as_raw_handle(), JobObjectExtendedLimitInformation, (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast::<c_void>(), size_of_val(&limits) as u32)).context("set job limits")?;
-        }
+        let handle = kill_on_close_job()?;
 
         let mut terminal = Terminal::new(history, &p.id, &p.name, updates)?;
         let mut job_handles = [handle.as_raw_handle()];
@@ -185,6 +268,18 @@ mod tests {
         assert_eq!(quote(r"C:\path\"), r#""C:\path\\""#);
         assert_eq!(quote("a\"b"), r#""a\"b""#);
         assert_eq!(quote(""), "\"\"");
+    }
+    #[test]
+    fn suspended_picker_is_atomically_assigned_and_can_be_cancelled_before_initialization() {
+        // The current executable is the test harness: never resume it.
+        // This is a real OS test of the production creation/termination path.
+        let (picker, _pipe) = PickerJob::launch("file").unwrap();
+        let mut assigned = 0;
+        unsafe { check(IsProcessInJob(picker.process(), picker.handle.as_raw_handle(), &mut assigned)).unwrap(); }
+        assert_ne!(assigned, 0);
+        assert_eq!(unsafe { WaitForSingleObject(picker.process(), 0) }, 258);
+        picker.terminate().unwrap();
+        assert_eq!(unsafe { WaitForSingleObject(picker.process(), 0) }, WAIT_OBJECT_0);
     }
     #[test]
     fn batch_descendant_remains_tracked_after_root_exits() {

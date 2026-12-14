@@ -11,6 +11,8 @@ pub struct Config {
     pub debug: bool,
     #[serde(default)]
     pub open_dashboard_on_launch: bool,
+    #[serde(default)]
+    pub stop_managed_on_exit: bool,
     #[serde(default = "default_terminal_retention")]
     pub terminal_retention_mib: u64,
     #[serde(default)]
@@ -43,12 +45,28 @@ pub fn random_token() -> Result<String> {
 }
 
 // Exclusive lock for a configuration directory, held for the life of the monitor.
-pub fn acquire(path: &Path) -> Result<std::fs::File> {
+pub fn acquire(path: &Path) -> Result<std::fs::File> { acquire_named(path, "monitor.lock") }
+
+pub fn acquire_tray(path: &Path) -> Result<std::fs::File> { acquire_named(path, "tray.lock") }
+
+/// Only consult this while acquisition is denied by the exclusive tray lock.
+/// A record denotes readiness, not independent ownership or process liveness.
+pub(crate) fn tray_published(path: &Path) -> bool {
+    use std::io::Read;
+    let Some(dir) = path.parent() else { return false; };
+    let Ok(file) = std::fs::File::open(dir.join("tray.lock")) else { return false; };
+    let mut record = String::new();
+    file.take(32).read_to_string(&mut record).is_ok()
+        && record.ends_with('\n')
+        && record.trim().parse::<u32>().is_ok_and(|pid| pid != 0)
+}
+
+fn acquire_named(path: &Path, name: &str) -> Result<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
     let dir = path.parent().context("missing configuration directory")?;
     std::fs::create_dir_all(dir).context("create configuration directory")?;
     let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
-        .share_mode(1).open(dir.join("monitor.lock"))
+        .share_mode(1).open(dir.join(name))
         .context("configuration is already in use or the directory is not writable")?;
     file.set_len(0)?;
     Ok(file)
@@ -58,7 +76,7 @@ fn default_terminal_retention() -> u64 { 256 }
 
 impl Config {
     pub fn initial() -> Result<Self> {
-        Ok(Self { port: 0, token: random_token()?, debug: false, open_dashboard_on_launch: false, terminal_retention_mib: default_terminal_retention(), process: vec![] })
+        Ok(Self { port: 0, token: random_token()?, debug: false, open_dashboard_on_launch: false, stop_managed_on_exit: false, terminal_retention_mib: default_terminal_retention(), process: vec![] })
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -183,7 +201,7 @@ pub fn service_listener_port(pid: u32) -> Result<u16> {
     unique_service_port(&loopback_listeners()?, pid)
 }
 
-fn read_owned_endpoint(path: &Path) -> Result<String> {
+pub(crate) fn read_owned_endpoint(path: &Path) -> Result<(String, std::os::windows::io::OwnedHandle)> {
     use std::{io::Read, os::windows::{fs::OpenOptionsExt, io::{AsRawHandle, FromRawHandle, OwnedHandle}}};
     use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     let dir = path.parent().context("missing configuration directory")?;
@@ -201,7 +219,7 @@ fn read_owned_endpoint(path: &Path) -> Result<String> {
         .context("invalid monitor endpoint")?;
     let port: u16 = port.parse()?;
     ensure!(port != 0 && token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()), "invalid monitor endpoint");
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | 0x00100000 /* SYNCHRONIZE */, 0, pid) };
     ensure!(!handle.is_null(), "monitor owner is no longer available");
     let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
     ensure!(process_creation(handle.as_raw_handle())? == created && listener_owned(port, pid)?,
@@ -213,16 +231,18 @@ fn read_owned_endpoint(path: &Path) -> Result<String> {
         Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) => {}
         Err(e) => return Err(e).context("verify monitor ownership"),
     }
-    Ok(url.to_owned())
+    Ok((url.to_owned(), handle))
 }
 
-pub fn existing_url(path: &Path) -> Result<String> {
+pub fn existing_url(path: &Path) -> Result<String> { existing_owner(path).map(|(url, _)| url) }
+
+pub fn existing_owner(path: &Path) -> Result<(String, std::os::windows::io::OwnedHandle)> {
     // Only on explicit repeat activation: bounded coordination with the initial
     // owner, not a background polling mechanism.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         match read_owned_endpoint(path) {
-            Ok(url) => return Ok(url),
+            Ok(owner) => return Ok(owner),
             Err(_) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(50)),
             Err(_) => anyhow::bail!("Monitor is starting, stopping, or its endpoint cannot be verified. Try opening it again."),
         }
@@ -273,6 +293,9 @@ cwd = 'C:\Apps'
         assert_eq!(c.port, 0);
         assert!(!c.open_dashboard_on_launch);
         assert!(!config().open_dashboard_on_launch);
+        assert!(!config().stop_managed_on_exit);
+        assert!(!c.stop_managed_on_exit);
+        c.stop_managed_on_exit = true;
         c.open_dashboard_on_launch = true;
         assert_ne!(c.token, Config::initial().unwrap().token);
         c.save(&path).unwrap();
@@ -283,6 +306,7 @@ cwd = 'C:\Apps'
         let loaded = Config::load(&path).unwrap();
         assert!(loaded.debug);
         assert!(loaded.open_dashboard_on_launch);
+        assert!(loaded.stop_managed_on_exit);
         assert_eq!(loaded.port, 12345);
         assert_eq!(loaded.token, c.token);
         c.port = 0;

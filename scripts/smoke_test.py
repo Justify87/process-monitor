@@ -124,6 +124,43 @@ def kill(pid):
     try: check(kernel.TerminateProcess(h, 1), "terminate failed")
     finally: kernel.CloseHandle(h)
 
+def fixture_supervisor(root):
+    """Read the disposable fixture's published supervisor identity."""
+    url, pid, created = (root / "monitor.lock").read_text(encoding="utf-8").splitlines()
+    check(url.startswith("http://127.0.0.1:") and int(created)>0, "invalid fixture supervisor record")
+    return int(pid), int(created)
+
+
+def cleanup_desktop_supervisor(root):
+    """Never terminate an unrelated PID; verify creation time on the same handle."""
+    try:
+        pid, created = fixture_supervisor(root)
+    except (OSError, ValueError):
+        return
+    handle = kernel.OpenProcess(0x100000 | 0x1000 | 1, False, pid)
+    if not handle:
+        return
+    try:
+        times = kernel.GetProcessTimes
+        times.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+        times.restype = wintypes.BOOL
+        values = [wintypes.FILETIME() for _ in range(4)]
+        check(times(handle, *(ctypes.byref(v) for v in values)), "query fixture supervisor identity")
+        actual = (values[0].dwHighDateTime << 32) | values[0].dwLowDateTime
+        if actual == created and kernel.WaitForSingleObject(handle, 0) == 258:
+            check(kernel.TerminateProcess(handle, 1), "terminate failed fixture supervisor")
+            check(kernel.WaitForSingleObject(handle, 10000) == 0, "fixture supervisor did not exit")
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def tray_attached(root, pid):
+    try:
+        return int((root / "tray.lock").read_text(encoding="utf-8").strip()) == pid
+    except (OSError, ValueError):
+        return False
+
+
 def desktop_root():
     # Resolve the disposable runner account's actual Windows known folder.
     shell = ctypes.WinDLL("shell32")
@@ -245,6 +282,8 @@ time.sleep(180)
             proc=launch_monitor()
             first=running("ping"); listener=running("listener"); wait(listener_ready)
             denied("/api/settings","GET",401,auth=False)
+            denied("/api/desktop/preferences","GET",404)
+            denied("/api/desktop/preferences","GET",401,auth=False)
             denied("/api/settings","GET",403,origin="http://example.org")
             denied("/api/settings","PUT",401,auth=False,body={})
             with urllib.request.urlopen(base+"/",timeout=3) as response: check(b"Process Monitor" in response.read(),"dashboard missing")
@@ -678,7 +717,7 @@ def protected_service_smoke(exe):
         if product.exists():shutil.rmtree(product)
         shutil.rmtree(staged)
 
-def measure_idle(proc, exe):
+def measure_idle(proc, exe, supervisor_pid):
     """Native process measurements, silent tray, no managed workload or browser."""
     import hashlib
     class Counters(ctypes.Structure):
@@ -692,16 +731,25 @@ def measure_idle(proc, exe):
     times=kernel.GetProcessTimes
     times.argtypes=[wintypes.HANDLE]+[ctypes.POINTER(wintypes.FILETIME)]*4
     times.restype=wintypes.BOOL
-    handle=kernel.OpenProcess(0x1000|0x0010,False,proc.pid)
-    if not handle:raise ctypes.WinError(ctypes.get_last_error())
+    handles = []
+    for pid in (proc.pid, supervisor_pid):
+        handle=kernel.OpenProcess(0x1000|0x0010,False,pid)
+        if not handle:
+            for opened in handles: kernel.CloseHandle(opened)
+            raise ctypes.WinError(ctypes.get_last_error())
+        handles.append(handle)
     def sample():
-        check(proc.poll() is None,"idle monitor exited")
-        c=Counters();c.cb=ctypes.sizeof(c)
-        if not query(handle,ctypes.byref(c),c.cb):raise ctypes.WinError(ctypes.get_last_error())
-        values=[wintypes.FILETIME() for _ in range(4)]
-        if not times(handle,*(ctypes.byref(v) for v in values)):raise ctypes.WinError(ctypes.get_last_error())
-        cpu=sum((v.dwHighDateTime<<32)|v.dwLowDateTime for v in values[2:])*1e-7
-        return dict(working_set_bytes=c.WorkingSetSize,private_bytes=c.PrivateUsage,cpu_seconds=cpu)
+        check(proc.poll() is None and alive(supervisor_pid),"idle monitor exited")
+        total = dict(working_set_bytes=0,private_bytes=0,cpu_seconds=0)
+        for handle in handles:
+            c=Counters();c.cb=ctypes.sizeof(c)
+            if not query(handle,ctypes.byref(c),c.cb):raise ctypes.WinError(ctypes.get_last_error())
+            values=[wintypes.FILETIME() for _ in range(4)]
+            if not times(handle,*(ctypes.byref(v) for v in values)):raise ctypes.WinError(ctypes.get_last_error())
+            total["working_set_bytes"] += c.WorkingSetSize
+            total["private_bytes"] += c.PrivateUsage
+            total["cpu_seconds"] += sum((v.dwHighDateTime<<32)|v.dwLowDateTime for v in values[2:])*1e-7
+        return total
     try:
         time.sleep(5)
         start=time.monotonic();before=sample()
@@ -711,14 +759,15 @@ def measure_idle(proc, exe):
         while (remaining:=deadline-time.monotonic())>0:
             time.sleep(remaining)
         after=sample();elapsed=time.monotonic()-start
-        result=dict(mode="silent native tray, zero configured applications, no launched browser",
+        result=dict(mode="silent native tray and supervisor (aggregate), zero configured applications, no launched browser",
             warmup_seconds=5,elapsed_seconds=elapsed,logical_processors=os.cpu_count(),
             cpu_one_core_percent=100*(after["cpu_seconds"]-before["cpu_seconds"])/elapsed,
             before=before,after=after,sha256=hashlib.sha256(exe.read_bytes()).hexdigest())
         check(elapsed>=60 and result["cpu_one_core_percent"]>=0,f"invalid idle measurement: {result}")
         (Path("target")/"idle-footprint.json").write_text(json.dumps(result,indent=2),encoding="utf-8")
         print("Native idle footprint:",json.dumps(result))
-    finally:kernel.CloseHandle(handle)
+    finally:
+        for handle in handles: kernel.CloseHandle(handle)
 
 def desktop_startup_smoke(exe):
     """Native registry state and stored command execution, not a real logon."""
@@ -746,7 +795,8 @@ def desktop_startup_smoke(exe):
         if not text.endswith("\n") or len(text.splitlines()) != 3:
             return None
         url, pid, created = text.splitlines()
-        check(int(pid) == proc.pid and int(created) > 0, "wrong published process identity")
+        check(int(pid) != proc.pid and int(created) > 0 and alive(int(pid)), "wrong published supervisor identity")
+        if not tray_attached(root, proc.pid): return None
         config = tomllib.loads((root / "config.toml").read_text(encoding="utf-8"))
         base = url.split("#")[0].rstrip("/")
         return base, config["token"]
@@ -761,6 +811,16 @@ def desktop_startup_smoke(exe):
         # The real login mode is silent without the CI browser opt-out.
         proc = subprocess.Popen([str(exe), "--login"], env=env)
         base, token = wait(endpoint)
+        def preferences():
+            request=urllib.request.Request(base+"/api/desktop/preferences",headers={"Authorization":"Bearer "+token})
+            with urllib.request.urlopen(request,timeout=4) as response:
+                return tomllib.loads(response.read().decode("utf-8"))
+        check(preferences()=={"open_dashboard_on_launch":False,"stop_managed_on_exit":False}, "unexpected desktop preferences")
+        try:
+            urllib.request.urlopen(base+"/api/desktop/preferences",timeout=4)
+            raise AssertionError("desktop preferences accessible without authorization")
+        except urllib.error.HTTPError as error:
+            check(error.code==401,"desktop preferences authorization failed")
         get = lambda: api(base, token, "/api/startup")
         update = lambda on, dash: api(base, token, "/api/startup", "PUT",
             {"enabled": on, "open_dashboard": dash})
@@ -780,14 +840,118 @@ def desktop_startup_smoke(exe):
         check(update(False, False)["state"] == "disabled" and registered() is None, "disable did not remove Run value")
         check(update(False, False)["state"] == "disabled", "disable is not idempotent")
         check(api(base,token,"/api/settings")["process"]==[],"idle measurement must have no applications")
-        measure_idle(proc,exe)
-        api(base, token, "/api/quit", "POST")
-        check(proc.wait(timeout=15) == 0, "stored command shutdown failed")
-        check((root / "monitor.lock").read_bytes() == b"", "stored command shutdown left endpoint published")
+        supervisor_pid, supervisor_created = fixture_supervisor(root)
+        measure_idle(proc,exe,supervisor_pid)
+        # Real two-process lifecycle: a Python root launches a child in the
+        # managed Job Object and emits continuing ConPTY output while detached.
+        workload = root / "lifecycle.py"
+        child_file = root / "lifecycle-child.pid"
+        detached_file = root / "lifecycle-detached"
+        workload.write_text("import os, pathlib, subprocess, sys, time\n"
+            "p = subprocess.Popen([str(pathlib.Path(os.environ['SystemRoot'])/'System32'/'PING.EXE'), '-t', '127.0.0.1'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "pathlib.Path(sys.argv[1]).write_text(str(p.pid), encoding='ascii')\n"
+            "detached = pathlib.Path(sys.argv[2])\n"
+            "while True:\n    print('LIFECYCLE_DETACHED' if detached.exists() else 'LIFECYCLE_ALIVE', flush=True)\n    time.sleep(0.25)\n", encoding="utf-8")
+        def update_policy(stop, entries=None):
+            settings=api(base,token,"/api/settings")
+            payload={k:settings[k] for k in ("instance","revision","port","debug","terminal_retention_mib","open_dashboard_on_launch","process")}
+            if entries is not None: payload["process"]=entries
+            payload["stop_managed_on_exit"]=stop
+            return api(base,token,"/api/settings","PUT",payload)
+        settings=api(base,token,"/api/settings")
+        check(settings["stop_managed_on_exit"] is False, "keep-running is not the default")
+        entry=dict(id="lifecycle",name="Lifecycle fixture",program=sys.executable,cwd=str(root),args=[str(workload),str(child_file),str(detached_file)],autostart=False,autorestart=False)
+        update_policy(False,[entry])
+        api(base,token,"/api/processes/lifecycle/start","POST")
+        def current():
+            return next(e for e in api(base,token,"/api/processes") if e["id"]=="lifecycle")
+        running=wait(lambda: (e if (e:=current())["phase"]=="running" and (e["active_processes"] or 0)>=2 else None))
+        pid=running["root_pid"]
+        child_pid=int(wait(lambda:child_file.read_text(encoding="ascii").strip()))
+        check(alive(pid) and alive(child_pid),"fixture tree not running")
+        def session():
+            return next((r for r in api(base,token,"/api/console/sessions") if r["app_id"]=="lifecycle"),None)
+        # Inventory exposes durable checkpoints (256 KiB), not the live
+        # recorded length. Export the recorded bytes through the real API.
+        def recorded():
+            request=urllib.request.Request(base+"/api/processes/lifecycle/console/download",
+                headers={"Authorization":"Bearer "+token})
+            with urllib.request.urlopen(request,timeout=4) as response:
+                return response.read()
+        before=wait(session)
+        initial=wait(lambda: (raw if b"LIFECYCLE_ALIVE" in (raw:=recorded()) else None))
+        check(b"LIFECYCLE_DETACHED" not in initial,"unexpected detached marker before exit")
+        check(api(base,token,"/api/quit?stop_managed_on_exit=false","POST") is True,"keep-running exit rejected")
+        check(proc.wait(timeout=15)==0,"tray did not exit")
+        check(alive(supervisor_pid) and alive(pid) and alive(child_pid),"keep-running exit killed owned processes")
+        check(fixture_supervisor(root)==(supervisor_pid,supervisor_created),"supervisor was replaced")
+        # Signal the fixture only after the tray has actually exited.
+        # The new marker proves capture AND recording continued detached,
+        # not merely that buffered pre-exit output eventually arrived.
+        detached_file.touch()
+        later=wait(lambda: (raw if b"LIFECYCLE_DETACHED" in (raw:=recorded()) else None))
+        check(len(later)>len(initial) and later.startswith(initial),"detached recording lost its original prefix")
+        check(session()["id"]==before["id"],"terminal session changed while tray was closed")
+        # Hold the exact existing tray ownership lock while the supervisor
+        # is still in confirmed detach, modelling the old tray's final
+        # teardown window. Reopening must wait for ownership, not exit after
+        # mistaking the old lock for an attached client.
+        kernel.CreateFileW.argtypes=[wintypes.LPCWSTR,wintypes.DWORD,wintypes.DWORD,ctypes.c_void_p,wintypes.DWORD,wintypes.DWORD,wintypes.HANDLE]
+        kernel.CreateFileW.restype=wintypes.HANDLE
+        tray_lock=kernel.CreateFileW(str(root/"tray.lock"),0xC0000000,1,None,3,0x80,None)
+        check(tray_lock and tray_lock!=ctypes.c_void_p(-1).value,"cannot hold existing tray lock for activation test")
+        try:
+            # Preserve the old published readiness as well as the lock.
+            # The supervisor's real detach event is the differentiator.
+            kernel.WriteFile.argtypes=[wintypes.HANDLE,ctypes.c_void_p,wintypes.DWORD,ctypes.POINTER(wintypes.DWORD),ctypes.c_void_p]
+            kernel.WriteFile.restype=wintypes.BOOL
+            old_record=f"{proc.pid}\n".encode("ascii")
+            buffer=ctypes.create_string_buffer(old_record)
+            written=wintypes.DWORD()
+            check(kernel.WriteFile(tray_lock,buffer,len(old_record),ctypes.byref(written),None) and written.value==len(old_record),
+                  "cannot reproduce departing tray's published record")
+            proc=subprocess.Popen([str(exe),"--login"],env=env)
+            try:
+                code=proc.wait(timeout=1)
+                raise AssertionError(f"activation exited during confirmed detach/held tray lock: {code}")
+            except subprocess.TimeoutExpired:
+                pass
+            check(alive(supervisor_pid) and alive(pid) and alive(child_pid),"activation contention interrupted the workload")
+        finally:
+            kernel.CloseHandle(tray_lock)
+        wait(endpoint)
+        check(current()["root_pid"]==pid and fixture_supervisor(root)==(supervisor_pid,supervisor_created),"reattachment restarted a workload")
+        # A forced tray-only exit is independent of the supervisor, too.
+        proc.kill();proc.wait(timeout=10)
+        check(alive(supervisor_pid) and alive(pid) and alive(child_pid),"forced tray exit killed a workload")
+        proc=subprocess.Popen([str(exe),"--login"],env=env)
+        wait(endpoint)
+        check(current()["root_pid"]==pid and session()["id"]==before["id"],"reattach after forced exit changed generation")
+        check(update_policy(True)["stop_managed_on_exit"] is True,"stop policy not persisted")
+        check(preferences()["stop_managed_on_exit"] is True,"desktop preferences did not reflect committed policy")
+        try:
+            api(base,token,"/api/quit?stop_managed_on_exit=false","POST")
+            raise AssertionError("stale confirmation changed lifecycle")
+        except urllib.error.HTTPError as error:
+            check(error.code==409,"stale confirmation did not fail closed")
+        # Keep a real live console response open while shutdown is requested.
+        # The accepted control reply must still be readable and the stream
+        # must not hold the native owner alive indefinitely.
+        request=urllib.request.Request(base+"/api/processes/lifecycle/console",headers={"Authorization":"Bearer "+token})
+        with urllib.request.urlopen(request,timeout=4) as feed:
+            terminal_data(feed,b"LIFECYCLE_DETACHED")
+            check(api(base,token,"/api/quit?stop_managed_on_exit=true","POST") is True,"shutdown acknowledgement missing")
+            feed.read()
+        check(proc.wait(timeout=15)==0,"stop-on-exit tray did not exit")
+        check(not alive(supervisor_pid) and not alive(pid) and not alive(child_pid),"stop-on-exit left an owned process")
+        check((root / "monitor.lock").read_bytes()==b"","shutdown left endpoint published")
+        check(tomllib.loads((root/"config.toml").read_text(encoding="utf-8"))["stop_managed_on_exit"] is True,"stop policy not saved to TOML")
+        print("Desktop lifecycle: same supervisor, root/child and terminal session; capture while detached, forced tray exit, reattach and optional stop verified")
         print("Native HKCU Run registration, exact stored command launch and removal passed (not actual logon)")
     finally:
         if proc and proc.poll() is None:
             proc.kill(); proc.wait(timeout=10)
+        cleanup_desktop_supervisor(root)
         value = registered()
         if value and value[0] in (f'"{exe}" --login', f'"{exe}" --login-dashboard'):
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE) as key:

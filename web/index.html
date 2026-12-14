@@ -49,6 +49,8 @@
   </section>
   <form id="settings-form" class="surface">
     <h3>Dashboard and logging</h3>
+    <label id="exit-policy-setting" class="check" hidden><input id="stop-managed-on-exit" type="checkbox">Stop managed applications when Process Monitor exits</label>
+    <p id="exit-policy-help" class="muted note" hidden>Off by default: applications and their console history remain supervised in the background. Reopen Process Monitor to manage them again. Applies immediately when saved.</p>
     <label id="manual-launch-setting" class="check" hidden><input id="open-dashboard-on-launch" type="checkbox">Open dashboard on manual launch</label>
     <label for="port">Preferred dashboard port</label><input id="port" type="number" min="0" max="65535" required>
     <p id="port-status" class="muted" role="status"></p>

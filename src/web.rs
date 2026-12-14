@@ -26,6 +26,7 @@ struct App {
     shutdown: tokio::sync::watch::Sender<bool>,
     mode: Mode,
     picker: Option<crate::picker::Client>,
+    desktop_exit: Option<crate::desktop_session::ExitEvent>,
 }
 struct SettingsState {
     config: Config,
@@ -43,6 +44,7 @@ struct Settings {
     active_port: u16,
     debug: bool,
     open_dashboard_on_launch: bool,
+    stop_managed_on_exit: bool,
     terminal_retention_mib: u64,
     process: Vec<ProcessConfig>,
     can_quit: bool,
@@ -61,6 +63,8 @@ struct SettingsUpdate {
     terminal_retention_mib: Option<u64>,
     #[serde(default)]
     open_dashboard_on_launch: Option<bool>,
+    #[serde(default)]
+    stop_managed_on_exit: Option<bool>,
     process: Vec<ProcessConfig>,
 }
 type Shared = Arc<App>;
@@ -144,7 +148,7 @@ async fn action(State(app): State<Shared>, RoutePath((id, action)): RoutePath<(S
 
 fn settings_view(app: &App, state: &SettingsState) -> Settings {
     Settings { instance: state.instance.clone(), revision: state.revision, port: state.config.port, config_path: app.config_path.clone(),
-        log_path: app.config_path.with_file_name("monitor.log"), active_port: app.active_port, debug: state.config.debug, open_dashboard_on_launch: state.config.open_dashboard_on_launch, terminal_retention_mib: state.config.terminal_retention_mib, process: state.config.process.clone(),
+        log_path: app.config_path.with_file_name("monitor.log"), active_port: app.active_port, debug: state.config.debug, open_dashboard_on_launch: state.config.open_dashboard_on_launch, stop_managed_on_exit: !app.mode.desktop() || state.config.stop_managed_on_exit, terminal_retention_mib: state.config.terminal_retention_mib, process: state.config.process.clone(),
         can_quit: app.mode.can_quit(), desktop: app.mode.desktop(), separate_desktop: app.mode.separate() }
 }
 
@@ -154,8 +158,9 @@ async fn get_settings(State(app): State<Shared>) -> Response {
     Json(settings_view(&app, state)).into_response()
 }
 
-fn apply_settings(state: &mut SettingsState, update: SettingsUpdate, path: &Path, history: &Arc<crate::history::History>, service: bool) -> Result<()> {
-    let candidate = Config { port: update.port, token: state.config.token.clone(), debug: update.debug, open_dashboard_on_launch: if service { state.config.open_dashboard_on_launch } else { update.open_dashboard_on_launch.unwrap_or(state.config.open_dashboard_on_launch) }, terminal_retention_mib: update.terminal_retention_mib.unwrap_or(state.config.terminal_retention_mib), process: update.process };
+fn apply_settings(state: &mut SettingsState, update: SettingsUpdate, path: &Path, history: &Arc<crate::history::History>, mode: Mode) -> Result<()> {
+    let service = mode == Mode::Service;
+    let candidate = Config { port: update.port, token: state.config.token.clone(), debug: update.debug, open_dashboard_on_launch: if service { state.config.open_dashboard_on_launch } else { update.open_dashboard_on_launch.unwrap_or(state.config.open_dashboard_on_launch) }, stop_managed_on_exit: if mode.desktop() { update.stop_managed_on_exit.unwrap_or(state.config.stop_managed_on_exit) } else { state.config.stop_managed_on_exit }, terminal_retention_mib: update.terminal_retention_mib.unwrap_or(state.config.terminal_retention_mib), process: update.process };
     candidate.validate()?;
     for p in &candidate.process {
         if !state.config.process.iter().any(|old| old.id == p.id) {
@@ -201,7 +206,7 @@ async fn save_settings(State(app): State<Shared>, Json(update): Json<SettingsUpd
         && std::net::TcpListener::bind(("127.0.0.1", update.port)).is_err() {
         return (StatusCode::BAD_REQUEST, "The selected port is already in use. Choose another.").into_response();
     }
-    if let Err(e) = apply_settings(state, update, &app.config_path, &app.history, app.mode == Mode::Service) {
+    if let Err(e) = apply_settings(state, update, &app.config_path, &app.history, app.mode) {
         return (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response();
     }
     Json(settings_view(&app, state)).into_response()
@@ -539,11 +544,20 @@ async fn choose_path(State(app): State<Shared>, RoutePath(kind): RoutePath<Strin
         "folder" => crate::picker::Kind::Folder,
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
-    // No manager lock is held during the native modal interaction.
-    match picker.pick(kind).await {
+    // No manager lock is held during native selection. Dropping the request
+    // signals the isolated host worker; shutdown independently verifies exit.
+    let mut stop = app.shutdown.subscribe();
+    let result = tokio::select! {
+        biased;
+        _ = async { if !*stop.borrow() { let _ = stop.changed().await; } } =>
+            return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        result = picker.pick(kind) => result,
+    };
+    match result {
         Ok(path) => Json(Selection { path }).into_response(),
         Err(crate::picker::Error::Busy) => (StatusCode::CONFLICT, "A native picker is already open.").into_response(),
         Err(crate::picker::Error::Unavailable) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Err(crate::picker::Error::HostLost(code)) => (StatusCode::BAD_GATEWAY, format!("Native picker host exited unexpectedly ({code}).")).into_response(),
         Err(crate::picker::Error::Native(e)) => (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(),
     }
 }
@@ -595,13 +609,64 @@ async fn set_startup(State(app): State<Shared>, Json(update): Json<StartupUpdate
     }
 }
 
-async fn quit(State(app): State<Shared>) -> Response {
-    if app.mode.can_quit() {
-        // Serialize the exit intent with API actions; no new work after it.
-        let Ok(_guard) = app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
-        app.shutdown.send_replace(true);
-        (StatusCode::ACCEPTED, Json(true)).into_response()
-    } else { (StatusCode::CONFLICT, "Stop the Windows service through Services.").into_response() }
+async fn desktop_preferences(State(app): State<Shared>) -> Response {
+    if !app.mode.desktop() { return StatusCode::NOT_FOUND.into_response(); }
+    let Ok(guard) = app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
+    let Some(state) = guard.as_ref() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
+    if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
+    crate::desktop_session::DesktopPreferences {
+        open_dashboard_on_launch: state.config.open_dashboard_on_launch,
+        stop_managed_on_exit: state.config.stop_managed_on_exit,
+    }.wire().into_response()
+}
+
+async fn report_browser_failure(State(app): State<Shared>) -> Response {
+    if app.desktop_exit.is_none() { return StatusCode::NOT_FOUND.into_response(); }
+    tracing::warn!("automatic browser launch failed");
+    StatusCode::ACCEPTED.into_response()
+}
+
+async fn attach_desktop(State(app): State<Shared>) -> Response {
+    let Some(event) = &app.desktop_exit else { return StatusCode::NOT_FOUND.into_response(); };
+    let Ok(_guard) = app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
+    if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
+    // Serialize reattachment with the quit decision and detached idle shutdown.
+    match event.reset() {
+        Ok(()) => (StatusCode::ACCEPTED, Json(true)).into_response(),
+        Err(error) => {
+            tracing::error!(%error, "could not reattach desktop tray");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct QuitPreference { stop_managed_on_exit: Option<bool> }
+
+async fn quit(State(app): State<Shared>, axum::extract::Query(expected): axum::extract::Query<QuitPreference>) -> Response {
+    if !app.mode.can_quit() {
+        return (StatusCode::CONFLICT, "Stop the Windows service through Services.").into_response();
+    }
+    // Serialize the saved preference, detach or stop decision, and API actions.
+    let Ok(mut guard) = app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
+    let Some(state) = guard.as_mut() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
+    if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
+    use crate::supervisor::{exit_decision, ExitDecision};
+    match exit_decision(app.mode.desktop(), state.config.stop_managed_on_exit,
+        expected.stop_managed_on_exit, state.entries.iter().any(|entry| !entry.editable())) {
+        ExitDecision::RejectStale => return (StatusCode::CONFLICT, "The saved exit preference changed. Reopen the exit confirmation.").into_response(),
+        ExitDecision::Detach => {
+            // Keep the original supervisor and every owned handle.
+            let Some(event) = &app.desktop_exit else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
+            if let Err(error) = event.signal() {
+                tracing::error!(%error, "could not detach desktop tray");
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+            tracing::info!("desktop tray detached; application supervision continues");
+        }
+        ExitDecision::Shutdown => { app.shutdown.send_replace(true); }
+    }
+    (StatusCode::ACCEPTED, Json(true)).into_response()
 }
 
 pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shutdown: impl Future<Output = ()>, ready: impl FnOnce(&str, bool) -> Result<()>, stopping: impl FnOnce() -> Result<()>, picker: Option<crate::picker::Client>, mode: Mode) -> Result<()> {
@@ -638,6 +703,7 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
     // The automatic browser credential expires with this monitor instance.
     let session_token = crate::config::random_token()?;
     let url = format!("http://{host}/#{session_token}");
+    let desktop_exit = if mode.desktop() { Some(crate::desktop_session::ExitEvent::create(&session_token)?) } else { None };
     let entries = config.process.iter().cloned().map(|p| {
         if mode.separate() { Entry::new_idle(p, history.clone()) }
         else { Entry::new(p, history.clone()).for_service(mode == Mode::Service) }
@@ -659,6 +725,7 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         shutdown: stop.clone(),
         mode,
         picker,
+        desktop_exit,
     });
     let router = Router::new()
         .route("/", get(index))
@@ -687,19 +754,36 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         .route("/api/service", get(service_view))
         .route("/api/service/{action}", post(service_action))
         .route("/api/startup", get(get_startup).put(set_startup))
+        .route("/api/desktop/preferences", get(desktop_preferences))
+        .route("/api/desktop/attach", post(attach_desktop))
+        .route("/api/desktop/browser-failure", post(report_browser_failure))
         .route("/api/quit", post(quit))
         .route("/api/processes/{id}/{action}", post(action))
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app.clone());
     // Serve on the existing runtime before publishing readiness or launching
     // the browser. Confirm an actual authenticated HTTP exchange over TCP.
-    let mut server = tokio::spawn(async move { axum::serve(listener, router).await });
+    let mut server_stop = stop.subscribe();
+    let mut server = tokio::spawn(async move {
+        axum::serve(listener, router).with_graceful_shutdown(async move {
+            if !*server_stop.borrow() { let _ = server_stop.changed().await; }
+        }).await
+    });
+    let mut server_finished = false;
+    let mut detach_observation_failed = false;
     if let Err(error) = confirm_ready(&app).await.and_then(|_| {
         anyhow::ensure!(!*stop.borrow(), "shutdown requested during startup");
         ready(&url, open_dashboard_on_launch)
     }) {
+        stop.send_replace(true);
         server.abort();
         let _ = server.await;
+        if let Some(picker) = &app.picker {
+            if !matches!(tokio::time::timeout(Duration::from_secs(8), picker.shutdown()).await, Ok(Ok(()))) {
+                tracing::error!("native picker cleanup failed during startup; terminating supervisor with failure");
+                std::process::exit(1);
+            }
+        }
         return Err(error);
     }
     tracing::info!(host = %app.host, "dashboard ready");
@@ -711,7 +795,10 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
             biased;
             _ = &mut shutdown => break Ok(()),
             _ = async { if !*quit_rx.borrow() { let _ = quit_rx.changed().await; } } => break Ok(()),
-            result = &mut server => break result.context("HTTP task").and_then(|r| r.context("HTTP server")),
+            result = &mut server => {
+                server_finished = true;
+                break result.context("HTTP task").and_then(|r| r.context("HTTP server"));
+            },
             _ = interval.tick() => {
                 if let Ok(mut grants) = app.grants.lock() { grants.retain(|_, g| g.expires > std::time::Instant::now()); }
                 let mut guard = match app.state.lock() {
@@ -720,19 +807,78 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
                 };
                 if let Some(state) = guard.as_mut() {
                     if !*stop.borrow() { for e in state.entries.iter_mut() { e.tick(); } }
+                    // A detached supervisor is no longer needed once all
+                    // applications and queued restarts have finished.
+                    // Failure to observe a notification is not consent to stop.
+                    // Keep the original owner available until an explicit exit.
+                    if let Some(event) = &app.desktop_exit {
+                        match event.signaled() {
+                            Ok(signaled) => {
+                                detach_observation_failed = false;
+                                if signaled && state.entries.iter().all(Entry::editable) { stop.send_replace(true); }
+                            }
+                            Err(error) if !detach_observation_failed => {
+                                tracing::error!(%error, "desktop detach observation failed; keeping supervisor available");
+                                detach_observation_failed = true;
+                            }
+                            Err(_) => {}
+                        }
+                    }
                 }
             }
         }
     };
     // Close the action gate before removing state or terminating owned jobs.
     stop.send_replace(true);
-    server.abort();
     if let Ok(mut grants) = app.grants.lock() { grants.clear(); }
     // Existing accepted connections may finish, but the action gate stays closed.
     let mut entries = app.state.lock().unwrap_or_else(|e| e.into_inner()).take().map(|s| s.entries).unwrap_or_default();
     tracing::info!("monitor stopping");
     let status_result = stopping();
-    let cleanup = shutdown_entries(&mut entries).await;
+    // Existing control responses can finish; console feeds and picker
+    // requests observe the same stop signal. An unresponsive HTTP peer must
+    // not extend the native workload shutdown deadline.
+    let drain = async {
+        if server_finished { return Ok(()); }
+        match tokio::time::timeout(Duration::from_secs(2), &mut server).await {
+            Ok(result) => result.context("HTTP task").and_then(|r| r.context("HTTP server")),
+            Err(_) => {
+                tracing::warn!("HTTP shutdown drain deadline exceeded; closing remaining connections");
+                server.abort();
+                let _ = server.await;
+                Ok(())
+            }
+        }
+    };
+    let picker_cleanup = async {
+        if let Some(picker) = &app.picker {
+            tokio::time::timeout(Duration::from_secs(8), picker.shutdown()).await
+                .context("native picker shutdown deadline exceeded")??;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let workloads = async {
+        let result = shutdown_entries(&mut entries).await;
+        tracing::info!(success = result.is_ok(), "workload shutdown completed");
+        result
+    };
+    let http = async {
+        let result = drain.await;
+        tracing::info!(success = result.is_ok(), "HTTP shutdown drain completed");
+        result
+    };
+    let picker = async {
+        let result = picker_cleanup.await;
+        tracing::info!(success = result.is_ok(), "native picker shutdown completed");
+        result
+    };
+    let (cleanup, http_result, picker_result) = tokio::join!(workloads, http, picker);
+    tracing::info!(workloads = cleanup.is_ok(), http = http_result.is_ok(),
+        picker = picker_result.is_ok(), "supervisor shutdown stages completed");
+    if let Err(error) = picker_result {
+        tracing::error!(%error, "native picker shutdown failed; terminating supervisor with failure");
+        std::process::exit(1);
+    }
     if let Err(error) = cleanup {
         // A noncancelable native fault is a failed shutdown, not a successful
         // detached worker. Keep the generation owners and directory lock
@@ -742,7 +888,7 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         std::process::exit(1);
     }
     drop(entries);
-    result.and(status_result)
+    result.and(status_result).and(http_result)
 }
 
 async fn confirm_ready(app: &App) -> Result<()> {
