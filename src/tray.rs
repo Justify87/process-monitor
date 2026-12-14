@@ -279,14 +279,15 @@ fn activate(config: &std::path::Path, separate: bool) -> Result<Option<Activatio
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut window = None;
     let mut started = false;
+    let mut last_error = None;
     loop {
         let candidate = match crate::config::acquire(config) {
             Ok(lock) => {
                 // Recovery is the initial user's modal interaction, before
                 // any tray window or background workload is created.
+                ensure!(!started, "background supervisor stopped during activation; open Process Monitor again");
                 if !crate::desktop::recover_config(config)? { return Ok(None); }
                 if window.is_none() { window = Some(TrayWindow::create()?); }
-                ensure!(!started, "background supervisor stopped during activation; open Process Monitor again");
                 drop(lock);
                 let mut command = Command::new(std::env::current_exe()?);
                 command.arg("--desktop-supervisor");
@@ -302,7 +303,10 @@ fn activate(config: &std::path::Path, separate: bool) -> Result<Option<Activatio
                     }
                 }
             }
-            Err(error) if crate::is_locked(&error) => crate::config::read_owned_endpoint(config).ok(),
+            Err(error) if crate::is_locked(&error) => match crate::config::read_owned_endpoint(config) {
+                Ok(owner) => Some(owner),
+                Err(error) => { last_error = Some(error); None }
+            },
             Err(error) => return Err(error),
         };
         if let Some((endpoint, process)) = candidate {
@@ -310,21 +314,30 @@ fn activate(config: &std::path::Path, separate: bool) -> Result<Option<Activatio
                 Ok(OwnerPreferences::Other) => return Ok(Some(Activation::ExistingForeground(endpoint))),
                 Ok(OwnerPreferences::Desktop(preferences)) => {
                     if window.is_none() { window = Some(TrayWindow::create()?); }
-                    if let Ok(event) = ExitWaiter::open(&endpoint) {
-                        // Attach is idempotent and serialized against quit and
-                        // idle shutdown by the supervisor's existing lock.
-                        if request_attach(&endpoint).unwrap_or(false) {
-                            return Ok(Some(Activation::Desktop {
-                                endpoint, process, cold: started, owner: window.take().expect("native tray created"),
-                                preferences, event,
-                            }));
+                    match ExitWaiter::open(&endpoint) {
+                        Ok(event) => {
+                            // Attach is idempotent and serialized against quit and
+                            // idle shutdown by the supervisor's existing lock.
+                            match request_attach(&endpoint) {
+                                Ok(true) => return Ok(Some(Activation::Desktop {
+                                    endpoint, process, cold: started, owner: window.take().expect("native tray created"),
+                                    preferences, event,
+                                })),
+                                Ok(false) => {}
+                                Err(error) => last_error = Some(error),
+                            }
                         }
+                        Err(error) => last_error = Some(error),
                     }
                 }
-                Ok(OwnerPreferences::Stopping) | Err(_) => {}
+                Ok(OwnerPreferences::Stopping) => {}
+                Err(error) => last_error = Some(error),
             }
         }
-        ensure!(Instant::now() < deadline, "Process Monitor is starting or stopping; try opening it again.");
+        if Instant::now() >= deadline {
+            let context = "Process Monitor is starting or stopping; try opening it again.";
+            return Err(last_error.unwrap_or_else(|| anyhow::anyhow!("activation deadline exceeded")).context(context));
+        }
         thread::sleep(Duration::from_millis(50));
     }
 }
