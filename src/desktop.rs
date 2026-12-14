@@ -246,3 +246,22 @@ impl Apartment {
 impl Drop for Apartment {
     fn drop(&mut self) { unsafe { windows_sys::Win32::System::Com::CoUninitialize(); } }
 }
+
+/// Native completion waits use the actual thread handles as well as messages.
+/// No timer, polling, or reliance on a successfully queued wakeup.
+pub(crate) fn wait_for_input(handles: &[windows_sys::Win32::Foundation::HANDLE]) -> Result<Option<usize>> {
+    use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, UI::WindowsAndMessaging::{MsgWaitForMultipleObjectsEx, QS_ALLINPUT, MWMO_INPUTAVAILABLE}};
+    let status = unsafe { MsgWaitForMultipleObjectsEx(handles.len() as u32, handles.as_ptr(), u32::MAX, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
+    if status == WAIT_OBJECT_0 + handles.len() as u32 { Ok(None) }
+    else if status >= WAIT_OBJECT_0 && status < WAIT_OBJECT_0 + handles.len() as u32 { Ok(Some((status - WAIT_OBJECT_0) as usize)) }
+    else { Err(std::io::Error::last_os_error()).context("wait for native message or worker") }
+}
+
+/// Cross-thread native modal loops process sent notifications as well as
+/// queued messages. Completion handles remain the outer loop's authority.
+pub(crate) fn notify_window(hwnd: windows_sys::Win32::Foundation::HWND, message: u32, wp: usize) -> Result<()> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SendNotifyMessageW, PostMessageW};
+    if unsafe { SendNotifyMessageW(hwnd, message, wp, 0) } != 0 { return Ok(()); }
+    if unsafe { PostMessageW(hwnd, message, wp, 0) } != 0 { return Ok(()); }
+    Err(std::io::Error::last_os_error()).context("notify native window")
+}
