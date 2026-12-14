@@ -189,7 +189,7 @@ pub fn service_listener_port(pid: u32) -> Result<u16> {
     unique_service_port(&loopback_listeners()?, pid)
 }
 
-fn read_owned_endpoint(path: &Path) -> Result<(String, std::os::windows::io::OwnedHandle)> {
+pub(crate) fn read_owned_endpoint(path: &Path) -> Result<(String, std::os::windows::io::OwnedHandle)> {
     use std::{io::Read, os::windows::{fs::OpenOptionsExt, io::{AsRawHandle, FromRawHandle, OwnedHandle}}};
     use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     let dir = path.parent().context("missing configuration directory")?;
