@@ -12,7 +12,8 @@ function terminalAssets(){
 export function cloneConsole(){return document.getElementById('console-template').content.firstElementChild.cloneNode(true);}
 export function createConsole(root,selection,visible,{el,notice,exclusive,nativeDownload,getToken}){
   const node=role=>root.querySelector('[data-console="'+role+'"]');
-  let consoleSession=null,terminalFontSize=13;
+  const defaultFontSize=root.classList.contains('inline-console')?11:13;
+  let consoleSession=null,terminalFontSize=defaultFontSize;
   function closeConsole(){
     const old=consoleSession;consoleSession=null;
     if(old){old.controller?.abort();old.term?.dispose();}
@@ -161,12 +162,12 @@ export function createConsole(root,selection,visible,{el,notice,exclusive,native
     }
   }
   function updateTerminalZoom(){
-    node('zoom-reset').textContent=Math.round(terminalFontSize/13*100)+'%';
+    node('zoom-reset').textContent=Math.round(terminalFontSize/defaultFontSize*100)+'%';
     node('zoom-out').disabled=terminalFontSize<=10;
     node('zoom-in').disabled=terminalFontSize>=24;
     if(consoleSession?.term)consoleSession.term.options.fontSize=terminalFontSize;
   }
-  function terminalZoom(delta){terminalFontSize=Math.max(10,Math.min(24,delta===0?13:terminalFontSize+delta));updateTerminalZoom();}
+  function terminalZoom(delta){terminalFontSize=Math.max(10,Math.min(24,delta===0?defaultFontSize:terminalFontSize+delta));updateTerminalZoom();}
   node('zoom-out').onclick=()=>terminalZoom(-1);
   node('zoom-reset').onclick=()=>terminalZoom(0);
   node('zoom-in').onclick=()=>terminalZoom(1);

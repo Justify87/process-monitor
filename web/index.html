@@ -98,15 +98,20 @@
 </div></div></main>
 <template id="console-template">
 <div class="console-view" hidden>
-    <div class="section-title"><p data-console="status" class="muted" role="status">Not connected</p><div class="controls"><button data-console="follow" type="button" aria-pressed="true">Follow output</button><button data-console="reconnect" type="button">Reconnect</button><button data-console="copy" type="button">Copy</button><button data-console="download" type="button">Download transcript</button><button data-console="fullscreen" type="button">Full screen</button></div></div>
-    <div class="terminal-tools">
-      <form data-console="search-form" class="input-row"><input data-console="search" type="search" aria-label="Find in displayed terminal rows" placeholder="Find in displayed rows" maxlength="160"><button type="submit">Find next</button></form>
-      <div class="controls"><button data-console="zoom-out" type="button" aria-label="Decrease terminal text size">A−</button><button data-console="zoom-reset" type="button" aria-label="Reset terminal text size">100%</button><button data-console="zoom-in" type="button" aria-label="Increase terminal text size">A+</button></div>
+    <div class="terminal-header">
+      <p data-console="status" class="muted" role="status">Not connected</p>
+      <div class="controls"><button data-console="follow" type="button" aria-pressed="true">Follow output</button><button data-console="reconnect" type="button">Reconnect</button><button data-console="fullscreen" type="button">Full screen</button></div>
+      <details class="terminal-options" data-console="tools"><summary>Tools</summary>
+        <div class="terminal-tools">
+          <form data-console="search-form" class="input-row"><input data-console="search" type="search" aria-label="Find in displayed terminal rows" placeholder="Find in displayed rows" maxlength="160"><button type="submit">Find next</button></form>
+          <div class="controls"><button data-console="zoom-out" type="button" aria-label="Decrease terminal text size">A−</button><button data-console="zoom-reset" type="button" aria-label="Reset terminal text size">100%</button><button data-console="zoom-in" type="button" aria-label="Increase terminal text size">A+</button><button data-console="copy" type="button">Copy</button><button data-console="download" type="button">Download transcript</button></div>
+        </div>
+      </details>
     </div>
     <p data-console="search-status" class="muted note" role="status"></p>
     <p data-console="process-state" class="muted note"></p>
     <div data-console="terminal" role="region" aria-label="Read-only application terminal" tabindex="0"></div>
-    <p class="muted note">Read-only · 120 × 30 · up to three viewers and one independent export.</p>
+
   </div>
 </template>
 </body></html>

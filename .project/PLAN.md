@@ -4,7 +4,7 @@ Scope: owner means the monitor EXE itself, not managed workloads. Preserve the e
 
 - M01 / F01,F03: observe native cold shell launch before readiness, positive control, fresh and saved opt-in config, repeat activation; investigate actual failure before changing product launch. Verify packaged GUI binary and actual startup.
 - M02 / F02,F04,F08,F09,R01,R04: three viewer permits and one independent export permit, no redundant grant cap; explicit connection state and lazy native module. Preserve security, transcript semantics and control capacity.
-- M03 / F05,F06,F07: single coherent terminal viewport, preserve expansion across navigation, compact action layout, exercise browser behavior.
+- M03 / F05,F06,F07,R05–R07: compact font with adjustable zoom, fixed VT geometry, xterm-owned scrolling, native Tools disclosure; reuse detached rows across temporary disconnect, clear on auth change; exercise browser behavior.
 - M04 / F10: replace obsolete README screenshots with actual validated captures.
 - M05: review, run existing Windows validation, remove plan before frozen Ready candidate, verify acceptance. No merge or release without explicit authorization.
 

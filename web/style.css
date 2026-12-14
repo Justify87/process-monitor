@@ -52,7 +52,7 @@ input[type=checkbox]{min-height:0;width:18px;height:18px;margin:0;flex:0 0 18px;
 label:not(.check){display:block;font-weight:600;margin:8px 0 4px}
 .check{display:flex;align-items:center;gap:8px;margin:8px 0;font-weight:400;min-height:24px}
 .input-row{flex-wrap:nowrap;align-items:stretch;gap:8px}.input-row input{flex:1}.input-row button{flex:0 0 auto}
-.surface,.process,.summary>div,pre,.empty{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-panel);padding:12px;min-width:0}
+.surface,.process,pre,.empty{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-panel);padding:12px;min-width:0}
 .surface{margin-bottom:12px}.surface h3{margin-bottom:8px}
 #login{max-width:640px;margin:20px auto}
 #login h2{margin-bottom:10px}
@@ -136,7 +136,12 @@ details{margin-top:12px}summary{cursor:pointer;font-weight:600;min-height:24px}
 .env-row input{min-width:0;width:100%;}
 @media(max-width:600px){.env-row{grid-template-columns:1fr;}.env-row button{justify-self:start;}}
 
- .terminal-tools{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-bottom:8px;min-width:0}
+ .terminal-header{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-bottom:6px;min-width:0}
+.terminal-header>p{flex:1 1 180px;min-width:0}
+.terminal-options{margin:0;min-width:0;max-width:100%}
+.terminal-options>summary{padding:5px 8px;border:1px solid var(--control-border);border-radius:var(--radius-control);min-height:32px;background:var(--surface)}
+.terminal-options[open]{flex:1 1 100%}
+.terminal-tools{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:6px;min-width:0}
 .terminal-tools form{flex:1 1 240px;min-width:0}
 .terminal-tools form button{white-space:nowrap}
 
@@ -146,7 +151,6 @@ details{margin-top:12px}summary{cursor:pointer;font-weight:600;min-height:24px}
 /* Keep a single vertical scrolling authority (xterm), with horizontal overflow for the fixed 120-column grid. */
 .inline-console{border-top:1px solid var(--border);padding:8px 10px;}
 .console-view .note{margin-top:4px}
-.console-view .section-title{gap:6px;margin-bottom:6px}
 .console-view .controls{gap:4px}
 #history-console .console-view{padding:10px;border:1px solid var(--border);border-radius:var(--radius-panel);background:var(--surface)}
 #terminal-retention{max-width:130px}

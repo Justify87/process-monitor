@@ -78,9 +78,11 @@ function connected(){
   connection('Connected','connected');$('login').hidden=true;$('dashboard').hidden=false;$('logout').hidden=false;resumeConsoles();
 }
 function disconnected(error){
-  closeAllConsoles(true);applicationRows.clear();
+  // Keep the detached rows (and their expansion intent) across transient
+  // failures. No renderer or stream survives disconnection.
+  closeAllConsoles();
   connection('Disconnected','warning');
-  if(error?.status===401){remember('');$('login').hidden=false;$('separate-session').hidden=true;}
+  if(error?.status===401){remember('');applicationRows.clear();$('login').hidden=false;$('dashboard').hidden=true;$('separate-session').hidden=true;}
   $('processes').replaceChildren(el('p','Status unavailable. Reconnect or wait for the monitor.','empty'));
   for(const id of ['running','total','attention'])$(id).textContent='—';
 }
@@ -138,16 +140,15 @@ function createApplicationRow(id){
   name.id='application-title-'+id;row.setAttribute('aria-labelledby',name.id);
   title.append(name,status);info.append(title,metadata,error);
   const root=el('div');root.hidden=true;root.id='application-console-'+id;
-  let viewer=null,processState='',terminalLabel='';
+  let viewer=null,terminalLabel='';
   function close(){if(viewer){viewer.close();viewer=null;root.replaceChildren();}}
   function open(){
-    if(root.hidden||panel!=='process'||!token||closing||document.hidden||$('dashboard').hidden)return;
+    if(!row.isConnected||root.hidden||panel!=='process'||!token||closing||document.hidden||$('dashboard').hidden||$('connection').dataset.state!=='connected')return;
     if(!viewer){
       const view=cloneConsole();view.hidden=false;view.classList.add('inline-console');
       root.append(view);
       viewer=createConsole(view,()=>({id,history:null}),()=>panel==='process'&&!closing&&!$('dashboard').hidden,consoleDependencies);
       view.querySelector('[data-console=terminal]').setAttribute('aria-label',terminalLabel);
-      viewer.processState(processState);
     }
     viewer.open();
   }
@@ -200,8 +201,7 @@ function createApplicationRow(id){
     edit.title=p.editable?'Edit':'Stop this application and cancel queued restarts first';
     remove.title=p.editable?'Remove':'Stop this application and cancel queued restarts first';
     terminalLabel=p.name+' — read-only application terminal';
-    processState=(phases[phase]||phase)+' · '+pid;
-    if(viewer){root.querySelector('[data-console=terminal]').setAttribute('aria-label',terminalLabel);viewer.processState(processState);}
+    if(viewer)root.querySelector('[data-console=terminal]').setAttribute('aria-label',terminalLabel);
   }
   return {row,root,toggle,open,close,update};
 }
@@ -534,7 +534,7 @@ historyRoot.id='console-view';
 // Stable diagnostics selectors are retained for accessibility and existing tests.
 for(const node of historyRoot.querySelectorAll('[data-console]'))node.id='console-'+node.dataset.console;
 $('history-console').append(historyRoot);
-const historyViewer=createConsole(historyRoot,()=>({id:null,history:selectedHistory}),()=>panel==='diagnostics'&&!!selectedHistory&&!closing&&!$('dashboard').hidden,consoleDependencies);
+const historyViewer=createConsole(historyRoot,()=>({id:null,history:selectedHistory}),()=>panel==='diagnostics'&&!!selectedHistory&&!closing&&!$('dashboard').hidden&&$('connection').dataset.state==='connected',consoleDependencies);
 function closeConsole(){historyViewer.close();}
 function openConsole(){historyViewer.open();}
 function closeAllConsoles(collapse=false){
@@ -545,6 +545,7 @@ function closeAllConsoles(collapse=false){
   }
 }
 function resumeConsoles(){
+  if($('connection').dataset.state!=='connected')return;
   openConsole();
   for(const record of applicationRows.values())record.open();
 }
