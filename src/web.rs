@@ -600,6 +600,17 @@ async fn set_startup(State(app): State<Shared>, Json(update): Json<StartupUpdate
     }
 }
 
+async fn desktop_preferences(State(app): State<Shared>) -> Response {
+    if !app.mode.desktop() { return StatusCode::NOT_FOUND.into_response(); }
+    let Ok(guard) = app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
+    let Some(state) = guard.as_ref() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
+    if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
+    crate::desktop_session::DesktopPreferences {
+        open_dashboard_on_launch: state.config.open_dashboard_on_launch,
+        stop_managed_on_exit: state.config.stop_managed_on_exit,
+    }.wire().into_response()
+}
+
 async fn report_browser_failure(State(app): State<Shared>) -> Response {
     if app.desktop_exit.is_none() { return StatusCode::NOT_FOUND.into_response(); }
     tracing::warn!("automatic browser launch failed");
@@ -631,21 +642,20 @@ async fn quit(State(app): State<Shared>, axum::extract::Query(expected): axum::e
     let Ok(mut guard) = app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
     let Some(state) = guard.as_mut() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
     if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
-    let stop = !app.mode.desktop() || state.config.stop_managed_on_exit;
-    if expected.stop_managed_on_exit.is_some_and(|expected| expected != stop) {
-        return (StatusCode::CONFLICT, "The saved exit preference changed. Reopen the exit confirmation.").into_response();
-    }
-    if !stop && state.entries.iter().any(|entry| !entry.editable()) {
-        // Keep the original supervisor and every owned handle. No adoption,
-        // relaunch or second process manager is involved.
-        let Some(event) = &app.desktop_exit else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
-        if let Err(error) = event.signal() {
-            tracing::error!(%error, "could not detach desktop tray");
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    use crate::supervisor::{exit_decision, ExitDecision};
+    match exit_decision(app.mode.desktop(), state.config.stop_managed_on_exit,
+        expected.stop_managed_on_exit, state.entries.iter().any(|entry| !entry.editable())) {
+        ExitDecision::RejectStale => return (StatusCode::CONFLICT, "The saved exit preference changed. Reopen the exit confirmation.").into_response(),
+        ExitDecision::Detach => {
+            // Keep the original supervisor and every owned handle.
+            let Some(event) = &app.desktop_exit else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
+            if let Err(error) = event.signal() {
+                tracing::error!(%error, "could not detach desktop tray");
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+            tracing::info!("desktop tray detached; application supervision continues");
         }
-        tracing::info!("desktop tray detached; application supervision continues");
-    } else {
-        app.shutdown.send_replace(true);
+        ExitDecision::Shutdown => { app.shutdown.send_replace(true); }
     }
     (StatusCode::ACCEPTED, Json(true)).into_response()
 }
@@ -735,6 +745,7 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         .route("/api/service", get(service_view))
         .route("/api/service/{action}", post(service_action))
         .route("/api/startup", get(get_startup).put(set_startup))
+        .route("/api/desktop/preferences", get(desktop_preferences))
         .route("/api/desktop/attach", post(attach_desktop))
         .route("/api/desktop/browser-failure", post(report_browser_failure))
         .route("/api/quit", post(quit))
@@ -772,8 +783,13 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
                     if !*stop.borrow() { for e in state.entries.iter_mut() { e.tick(); } }
                     // A detached supervisor is no longer needed once all
                     // applications and queued restarts have finished.
-                    if app.desktop_exit.as_ref().is_some_and(|event| event.signaled().unwrap_or(false))
-                        && state.entries.iter().all(Entry::editable) { stop.send_replace(true); }
+                    if let Some(event) = &app.desktop_exit {
+                        match event.signaled() {
+                            Ok(true) if state.entries.iter().all(Entry::editable) => { stop.send_replace(true); }
+                            Ok(_) => {}
+                            Err(error) => break Err(error.context("observe confirmed desktop detach")),
+                        }
+                    }
                 }
             }
         }
