@@ -49,6 +49,18 @@ pub fn acquire(path: &Path) -> Result<std::fs::File> { acquire_named(path, "moni
 
 pub fn acquire_tray(path: &Path) -> Result<std::fs::File> { acquire_named(path, "tray.lock") }
 
+/// Only consult this while acquisition is denied by the exclusive tray lock.
+/// A record denotes readiness, not independent ownership or process liveness.
+pub(crate) fn tray_published(path: &Path) -> bool {
+    use std::io::Read;
+    let Some(dir) = path.parent() else { return false; };
+    let Ok(file) = std::fs::File::open(dir.join("tray.lock")) else { return false; };
+    let mut record = String::new();
+    file.take(32).read_to_string(&mut record).is_ok()
+        && record.ends_with('\n')
+        && record.trim().parse::<u32>().is_ok_and(|pid| pid != 0)
+}
+
 fn acquire_named(path: &Path, name: &str) -> Result<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
     let dir = path.parent().context("missing configuration directory")?;
