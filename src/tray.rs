@@ -36,7 +36,12 @@ fn cancel_modal(hwnd: HWND) {
             if !popup.is_null() && popup != hwnd && GetWindow(popup, GW_OWNER) == hwnd {
                 let button = GetDlgItem(popup, id);
                 if !button.is_null() {
-                    PostMessageW(popup, WM_COMMAND, id as WPARAM, button as LPARAM);
+                    // If the posted queue is unavailable, the same-thread
+                    // native modal owner can process its safe cancel button
+                    // synchronously; never invoke the destructive button.
+                    if PostMessageW(popup, WM_COMMAND, id as WPARAM, button as LPARAM) == 0 {
+                        SendMessageW(popup, WM_COMMAND, id as WPARAM, button as LPARAM);
+                    }
                 }
             }
         }
@@ -252,44 +257,70 @@ fn acquire_activation(config: &std::path::Path, launch_override: Option<bool>) -
     }
 }
 
-fn activate(config: &std::path::Path, separate: bool) -> Result<Option<(String, std::os::windows::io::OwnedHandle, bool, TrayWindow)>> {
+enum Activation {
+    Desktop {
+        endpoint: String,
+        process: std::os::windows::io::OwnedHandle,
+        cold: bool,
+        owner: TrayWindow,
+        preferences: crate::desktop_session::DesktopPreferences,
+        event: crate::desktop_session::ExitWaiter,
+    },
+    ExistingForeground(String),
+}
+
+/// Establish attachment before publishing tray readiness. A supervisor that
+/// wins the shutdown race must release its real lock before a new one starts.
+fn activate(config: &std::path::Path, separate: bool) -> Result<Option<Activation>> {
     use std::{process::{Command, Stdio}, time::{Duration, Instant}};
-    use crate::desktop_session::{owner_preferences, OwnerPreferences};
+    use crate::desktop_session::{owner_preferences, request_attach, ExitWaiter, OwnerPreferences};
     let deadline = Instant::now() + Duration::from_secs(5);
+    let mut window = None;
+    let mut started = false;
     loop {
-        match crate::config::acquire(config) {
+        let candidate = match crate::config::acquire(config) {
             Ok(lock) => {
                 // Recovery is the initial user's modal interaction, before
                 // any tray window or background workload is created.
                 if !crate::desktop::recover_config(config)? { return Ok(None); }
-                let owner = TrayWindow::create()?;
+                if window.is_none() { window = Some(TrayWindow::create()?); }
+                ensure!(!started, "background supervisor stopped during activation; open Process Monitor again");
                 drop(lock);
                 let mut command = Command::new(std::env::current_exe()?);
                 command.arg("--desktop-supervisor");
                 if separate { command.arg("--separate"); }
                 let mut child = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
                     .spawn().context("start background supervisor")?;
-                return match crate::config::existing_owner(config) {
-                    Ok((endpoint, handle)) => Ok(Some((endpoint, handle, true, owner))),
+                started = true;
+                match crate::config::existing_owner(config) {
+                    Ok((endpoint, handle)) => Some((endpoint, handle)),
                     Err(error) => {
                         let _ = child.try_wait();
-                        Err(error.context("background supervisor did not publish readiness"))
-                    }
-                };
-            }
-            Err(error) if crate::is_locked(&error) => {
-                if let Ok((endpoint, handle)) = crate::config::read_owned_endpoint(config) {
-                    match owner_preferences(&endpoint) {
-                        Ok(OwnerPreferences::Desktop(_) | OwnerPreferences::Other) =>
-                            return Ok(Some((endpoint, handle, false, TrayWindow::create()?))),
-                        // A disappearing listener is not proof of a free
-                        // owner. Recheck the exclusive lock until the bounded
-                        // activation deadline, then return an actionable error.
-                        Ok(OwnerPreferences::Stopping) | Err(_) => {},
+                        return Err(error.context("background supervisor did not publish readiness"));
                     }
                 }
             }
+            Err(error) if crate::is_locked(&error) => crate::config::read_owned_endpoint(config).ok(),
             Err(error) => return Err(error),
+        };
+        if let Some((endpoint, process)) = candidate {
+            match owner_preferences(&endpoint) {
+                Ok(OwnerPreferences::Other) => return Ok(Some(Activation::ExistingForeground(endpoint))),
+                Ok(OwnerPreferences::Desktop(preferences)) => {
+                    if window.is_none() { window = Some(TrayWindow::create()?); }
+                    if let Ok(event) = ExitWaiter::open(&endpoint) {
+                        // Attach is idempotent and serialized against quit and
+                        // idle shutdown by the supervisor's existing lock.
+                        if request_attach(&endpoint).unwrap_or(false) {
+                            return Ok(Some(Activation::Desktop {
+                                endpoint, process, cold: started, owner: window.take().expect("native tray created"),
+                                preferences, event,
+                            }));
+                        }
+                    }
+                }
+                Ok(OwnerPreferences::Stopping) | Err(_) => {}
+            }
         }
         ensure!(Instant::now() < deadline, "Process Monitor is starting or stopping; try opening it again.");
         thread::sleep(Duration::from_millis(50));
@@ -301,17 +332,19 @@ fn activate(config: &std::path::Path, separate: bool) -> Result<Option<(String, 
 pub fn run(config: PathBuf, launch_override: Option<bool>, separate: bool) -> Result<()> {
     use std::{os::windows::io::AsRawHandle, sync::Arc};
     use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::{WaitForMultipleObjects, GetExitCodeProcess}};
-    use crate::desktop_session::{ExitEvent, ExitWaiter};
+    use crate::desktop_session::ExitEvent;
     let Some(tray_lock) = acquire_activation(&config, launch_override)? else { return Ok(()); };
     let _apartment = crate::desktop::Apartment::new()?;
-    let Some((endpoint, process, cold, owner)) = activate(&config, separate)? else { return Ok(()); };
-    let Some(preferences) = crate::desktop_session::preferences(&endpoint)? else {
-        if launch_override != Some(false) && !crate::desktop::browser_suppressed() { crate::desktop::open_browser(&endpoint)?; }
-        return Ok(());
+    let (endpoint, process, cold, owner, preferences, event) = match activate(&config, separate)? {
+        Some(Activation::Desktop { endpoint, process, cold, owner, preferences, event }) =>
+            (endpoint, process, cold, owner, preferences, Arc::new(event)),
+        Some(Activation::ExistingForeground(endpoint)) => {
+            if launch_override != Some(false) && !crate::desktop::browser_suppressed() { crate::desktop::open_browser(&endpoint)?; }
+            return Ok(());
+        }
+        None => return Ok(()),
     };
-    let event = Arc::new(ExitWaiter::open(&endpoint)?);
     let cancel = Arc::new(ExitEvent::anonymous()?);
-    crate::desktop_session::request_attach(&endpoint)?;
     // The verified process handle is also waitable; a crashed supervisor
     // must not leave a stale tray. No periodic IPC or PID-based adoption.
     let watcher_event = event.clone();
