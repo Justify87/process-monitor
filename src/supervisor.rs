@@ -66,9 +66,14 @@ impl Drop for SupervisorWindow {
 }
 
 // Wake the STA even when the runtime worker unwinds; no second owner or poller.
-struct RuntimeDone(usize);
+struct RuntimeDone { window: usize, stop: watch::Sender<bool> }
 impl Drop for RuntimeDone {
-    fn drop(&mut self) { unsafe { PostMessageW(self.0 as HWND, DONE, 0, 0); } }
+    fn drop(&mut self) {
+        self.stop.send_replace(true);
+        if let Err(error) = crate::desktop::notify_window(self.window as HWND, DONE, 0) {
+            tracing::error!(%error, "could not notify supervisor STA of runtime completion");
+        }
+    }
 }
 
 pub fn run(config: PathBuf, lock: File, separate: bool) -> Result<()> {
@@ -83,7 +88,7 @@ pub fn run(config: PathBuf, lock: File, separate: bool) -> Result<()> {
     let worker_stop = tx.clone();
     let (picker, picker_rx) = crate::picker::channel(window);
     let worker = thread::Builder::new().name("monitor-runtime".into()).spawn(move || {
-        let _done = RuntimeDone(window);
+        let _done = RuntimeDone { window, stop: worker_stop.clone() };
         let result = (|| -> Result<()> {
             let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
             runtime.block_on(crate::web::run(&config, worker_stop, async move {
@@ -115,10 +120,7 @@ pub fn run(config: PathBuf, lock: File, separate: bool) -> Result<()> {
                 DONE => break,
                 crate::picker::REQUEST => {
                     if let Ok(request) = picker_rx.try_recv() {
-                        // Drop the watch read guard before entering COM's modal pump;
-                        // shutdown must be able to publish while the dialog is open.
-                        let stopping = *tx.borrow();
-                        crate::picker::handle(owner.hwnd, request, stopping);
+                        crate::picker::handle(owner.hwnd, request, &tx);
                     }
                     continue;
                 }
