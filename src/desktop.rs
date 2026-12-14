@@ -195,7 +195,7 @@ pub fn attach_cli_console() {
 
 pub fn recover_config(path: &Path) -> Result<bool> {
     use std::io::Write;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_YESNOCANCEL, MB_ICONWARNING, MB_DEFBUTTON3, IDYES, IDNO};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_YESNOCANCEL, MB_ICONWARNING, MB_DEFBUTTON3, IDYES, IDNO, IDCANCEL};
     let original = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
@@ -216,7 +216,8 @@ pub fn recover_config(path: &Path) -> Result<bool> {
         ensure!(result as isize > 32, "open configuration folder failed; no data was changed");
         return Ok(false);
     }
-    if answer != IDYES { return Ok(false); }
+    if answer == IDCANCEL { return Ok(false); }
+    ensure!(answer == IDYES, "configuration recovery dialog failed: {}", std::io::Error::last_os_error());
     // Exclusive owner; do not overwrite if an external editor changed the
     // input after the user saw the recovery decision.
     ensure!(std::fs::read(path)? == original, "configuration changed during recovery; start again");
@@ -230,4 +231,38 @@ pub fn recover_config(path: &Path) -> Result<bool> {
     ensure!(std::fs::read(path)? == original, "configuration changed during recovery; start again");
     crate::config::Config::initial()?.save(path).context("create replacement configuration; backup retained")?;
     Ok(true)
+}
+
+/// Per-thread native COM apartment; no role-specific state is shared.
+pub(crate) struct Apartment;
+impl Apartment {
+    pub(crate) fn new() -> Result<Self> {
+        use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        let hr = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+        anyhow::ensure!(hr >= 0, "initialize native desktop COM ({hr:#x})");
+        Ok(Self)
+    }
+}
+impl Drop for Apartment {
+    fn drop(&mut self) { unsafe { windows_sys::Win32::System::Com::CoUninitialize(); } }
+}
+
+/// Native completion waits use the actual thread handles as well as messages.
+/// No timer, polling, or reliance on a successfully queued wakeup.
+pub(crate) fn wait_for_input(handles: &[windows_sys::Win32::Foundation::HANDLE]) -> Result<Option<usize>> {
+    use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, UI::WindowsAndMessaging::{MsgWaitForMultipleObjectsEx, QS_ALLINPUT, MWMO_INPUTAVAILABLE}};
+    let status = unsafe { MsgWaitForMultipleObjectsEx(handles.len() as u32, handles.as_ptr(), u32::MAX, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
+    if status == WAIT_OBJECT_0 + handles.len() as u32 { Ok(None) }
+    else if (WAIT_OBJECT_0..WAIT_OBJECT_0 + handles.len() as u32).contains(&status) { Ok(Some((status - WAIT_OBJECT_0) as usize)) }
+    else { Err(std::io::Error::last_os_error()).context("wait for native message or worker") }
+}
+
+/// Cross-thread native modal loops process sent notifications as well as
+/// queued messages. Completion handles remain the outer loop's authority.
+pub(crate) fn notify_window(hwnd: windows_sys::Win32::Foundation::HWND, message: u32, wp: usize) -> Result<()> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SendNotifyMessageW, PostMessageW};
+    ensure!(!hwnd.is_null(), "native notification has no owner window");
+    if unsafe { SendNotifyMessageW(hwnd, message, wp, 0) } != 0 { return Ok(()); }
+    if unsafe { PostMessageW(hwnd, message, wp, 0) } != 0 { return Ok(()); }
+    Err(std::io::Error::last_os_error()).context("notify native window")
 }

@@ -25,6 +25,8 @@ mod service;
 #[cfg(windows)]
 mod tray;
 #[cfg(windows)]
+mod supervisor;
+#[cfg(windows)]
 mod startup;
 #[cfg(windows)]
 mod picker;
@@ -38,6 +40,14 @@ mod service_account;
 #[cfg(windows)]
 fn main() {
     let args: Vec<_> = std::env::args_os().collect();
+    if args.get(1).is_some_and(|arg| arg == "--native-picker") {
+        let result = if args.len() == 3 {
+            args[2].to_str().and_then(picker::Kind::parse)
+                .ok_or_else(|| anyhow::anyhow!("invalid native picker role")).and_then(picker::host)
+        } else { Err(anyhow::anyhow!("invalid native picker arguments")) };
+        if result.is_err() { std::process::exit(1); }
+        return;
+    }
     if args.len() == 3 && args[1] == "--service-admin" {
         let result = args[2].to_str().and_then(service::AdminAction::parse)
             .ok_or_else(|| anyhow::anyhow!("Unknown native service operation")).and_then(service::admin);
@@ -54,7 +64,7 @@ fn main() {
             let path = desktop::default_config()?;
             let lock = config::acquire(&path)?;
             diagnostics::initialize(&path)?;
-            tray::supervise(path, lock, separate)
+            supervisor::run(path, lock, separate)
         })();
         if let Err(e) = result { tracing::error!(error = %e, "desktop supervisor failed"); std::process::exit(1); }
         return;

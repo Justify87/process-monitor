@@ -282,6 +282,8 @@ time.sleep(180)
             proc=launch_monitor()
             first=running("ping"); listener=running("listener"); wait(listener_ready)
             denied("/api/settings","GET",401,auth=False)
+            denied("/api/desktop/preferences","GET",404)
+            denied("/api/desktop/preferences","GET",401,auth=False)
             denied("/api/settings","GET",403,origin="http://example.org")
             denied("/api/settings","PUT",401,auth=False,body={})
             with urllib.request.urlopen(base+"/",timeout=3) as response: check(b"Process Monitor" in response.read(),"dashboard missing")
@@ -809,6 +811,16 @@ def desktop_startup_smoke(exe):
         # The real login mode is silent without the CI browser opt-out.
         proc = subprocess.Popen([str(exe), "--login"], env=env)
         base, token = wait(endpoint)
+        def preferences():
+            request=urllib.request.Request(base+"/api/desktop/preferences",headers={"Authorization":"Bearer "+token})
+            with urllib.request.urlopen(request,timeout=4) as response:
+                return tomllib.loads(response.read().decode("utf-8"))
+        check(preferences()=={"open_dashboard_on_launch":False,"stop_managed_on_exit":False}, "unexpected desktop preferences")
+        try:
+            urllib.request.urlopen(base+"/api/desktop/preferences",timeout=4)
+            raise AssertionError("desktop preferences accessible without authorization")
+        except urllib.error.HTTPError as error:
+            check(error.code==401,"desktop preferences authorization failed")
         get = lambda: api(base, token, "/api/startup")
         update = lambda on, dash: api(base, token, "/api/startup", "PUT",
             {"enabled": on, "open_dashboard": dash})
@@ -834,10 +846,12 @@ def desktop_startup_smoke(exe):
         # managed Job Object and emits continuing ConPTY output while detached.
         workload = root / "lifecycle.py"
         child_file = root / "lifecycle-child.pid"
+        detached_file = root / "lifecycle-detached"
         workload.write_text("import os, pathlib, subprocess, sys, time\n"
             "p = subprocess.Popen([str(pathlib.Path(os.environ['SystemRoot'])/'System32'/'PING.EXE'), '-t', '127.0.0.1'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
             "pathlib.Path(sys.argv[1]).write_text(str(p.pid), encoding='ascii')\n"
-            "while True:\n    print('LIFECYCLE_ALIVE', flush=True)\n    time.sleep(0.25)\n", encoding="utf-8")
+            "detached = pathlib.Path(sys.argv[2])\n"
+            "while True:\n    print('LIFECYCLE_DETACHED' if detached.exists() else 'LIFECYCLE_ALIVE', flush=True)\n    time.sleep(0.25)\n", encoding="utf-8")
         def update_policy(stop, entries=None):
             settings=api(base,token,"/api/settings")
             payload={k:settings[k] for k in ("instance","revision","port","debug","terminal_retention_mib","open_dashboard_on_launch","process")}
@@ -846,7 +860,7 @@ def desktop_startup_smoke(exe):
             return api(base,token,"/api/settings","PUT",payload)
         settings=api(base,token,"/api/settings")
         check(settings["stop_managed_on_exit"] is False, "keep-running is not the default")
-        entry=dict(id="lifecycle",name="Lifecycle fixture",program=sys.executable,cwd=str(root),args=[str(workload),str(child_file)],autostart=False,autorestart=False)
+        entry=dict(id="lifecycle",name="Lifecycle fixture",program=sys.executable,cwd=str(root),args=[str(workload),str(child_file),str(detached_file)],autostart=False,autorestart=False)
         update_policy(False,[entry])
         api(base,token,"/api/processes/lifecycle/start","POST")
         def current():
@@ -857,14 +871,54 @@ def desktop_startup_smoke(exe):
         check(alive(pid) and alive(child_pid),"fixture tree not running")
         def session():
             return next((r for r in api(base,token,"/api/console/sessions") if r["app_id"]=="lifecycle"),None)
-        before=wait(lambda: (s if (s:=session()) and s["committed"]>0 else None))
+        # Inventory exposes durable checkpoints (256 KiB), not the live
+        # recorded length. Export the recorded bytes through the real API.
+        def recorded():
+            request=urllib.request.Request(base+"/api/processes/lifecycle/console/download",
+                headers={"Authorization":"Bearer "+token})
+            with urllib.request.urlopen(request,timeout=4) as response:
+                return response.read()
+        before=wait(session)
+        initial=wait(lambda: (raw if b"LIFECYCLE_ALIVE" in (raw:=recorded()) else None))
+        check(b"LIFECYCLE_DETACHED" not in initial,"unexpected detached marker before exit")
         check(api(base,token,"/api/quit?stop_managed_on_exit=false","POST") is True,"keep-running exit rejected")
         check(proc.wait(timeout=15)==0,"tray did not exit")
         check(alive(supervisor_pid) and alive(pid) and alive(child_pid),"keep-running exit killed owned processes")
         check(fixture_supervisor(root)==(supervisor_pid,supervisor_created),"supervisor was replaced")
-        later=wait(lambda: (s if (s:=session()) and s["committed"]>before["committed"] else None))
-        check(later["id"]==before["id"],"terminal session changed while tray was closed")
-        proc=subprocess.Popen([str(exe),"--login"],env=env)
+        # Signal the fixture only after the tray has actually exited.
+        # The new marker proves capture AND recording continued detached,
+        # not merely that buffered pre-exit output eventually arrived.
+        detached_file.touch()
+        later=wait(lambda: (raw if b"LIFECYCLE_DETACHED" in (raw:=recorded()) else None))
+        check(len(later)>len(initial) and later.startswith(initial),"detached recording lost its original prefix")
+        check(session()["id"]==before["id"],"terminal session changed while tray was closed")
+        # Hold the exact existing tray ownership lock while the supervisor
+        # is still in confirmed detach, modelling the old tray's final
+        # teardown window. Reopening must wait for ownership, not exit after
+        # mistaking the old lock for an attached client.
+        kernel.CreateFileW.argtypes=[wintypes.LPCWSTR,wintypes.DWORD,wintypes.DWORD,ctypes.c_void_p,wintypes.DWORD,wintypes.DWORD,wintypes.HANDLE]
+        kernel.CreateFileW.restype=wintypes.HANDLE
+        tray_lock=kernel.CreateFileW(str(root/"tray.lock"),0xC0000000,1,None,3,0x80,None)
+        check(tray_lock and tray_lock!=ctypes.c_void_p(-1).value,"cannot hold existing tray lock for activation test")
+        try:
+            # Preserve the old published readiness as well as the lock.
+            # The supervisor's real detach event is the differentiator.
+            kernel.WriteFile.argtypes=[wintypes.HANDLE,ctypes.c_void_p,wintypes.DWORD,ctypes.POINTER(wintypes.DWORD),ctypes.c_void_p]
+            kernel.WriteFile.restype=wintypes.BOOL
+            old_record=f"{proc.pid}\n".encode("ascii")
+            buffer=ctypes.create_string_buffer(old_record)
+            written=wintypes.DWORD()
+            check(kernel.WriteFile(tray_lock,buffer,len(old_record),ctypes.byref(written),None) and written.value==len(old_record),
+                  "cannot reproduce departing tray's published record")
+            proc=subprocess.Popen([str(exe),"--login"],env=env)
+            try:
+                code=proc.wait(timeout=1)
+                raise AssertionError(f"activation exited during confirmed detach/held tray lock: {code}")
+            except subprocess.TimeoutExpired:
+                pass
+            check(alive(supervisor_pid) and alive(pid) and alive(child_pid),"activation contention interrupted the workload")
+        finally:
+            kernel.CloseHandle(tray_lock)
         wait(endpoint)
         check(current()["root_pid"]==pid and fixture_supervisor(root)==(supervisor_pid,supervisor_created),"reattachment restarted a workload")
         # A forced tray-only exit is independent of the supervisor, too.
@@ -874,12 +928,20 @@ def desktop_startup_smoke(exe):
         wait(endpoint)
         check(current()["root_pid"]==pid and session()["id"]==before["id"],"reattach after forced exit changed generation")
         check(update_policy(True)["stop_managed_on_exit"] is True,"stop policy not persisted")
+        check(preferences()["stop_managed_on_exit"] is True,"desktop preferences did not reflect committed policy")
         try:
             api(base,token,"/api/quit?stop_managed_on_exit=false","POST")
             raise AssertionError("stale confirmation changed lifecycle")
         except urllib.error.HTTPError as error:
             check(error.code==409,"stale confirmation did not fail closed")
-        api(base,token,"/api/quit?stop_managed_on_exit=true","POST")
+        # Keep a real live console response open while shutdown is requested.
+        # The accepted control reply must still be readable and the stream
+        # must not hold the native owner alive indefinitely.
+        request=urllib.request.Request(base+"/api/processes/lifecycle/console",headers={"Authorization":"Bearer "+token})
+        with urllib.request.urlopen(request,timeout=4) as feed:
+            terminal_data(feed,b"LIFECYCLE_DETACHED")
+            check(api(base,token,"/api/quit?stop_managed_on_exit=true","POST") is True,"shutdown acknowledgement missing")
+            feed.read()
         check(proc.wait(timeout=15)==0,"stop-on-exit tray did not exit")
         check(not alive(supervisor_pid) and not alive(pid) and not alive(child_pid),"stop-on-exit left an owned process")
         check((root / "monitor.lock").read_bytes()==b"","shutdown left endpoint published")
