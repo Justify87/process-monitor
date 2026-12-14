@@ -109,10 +109,10 @@ fn run_host(kind: Kind, cancel: &Event, shutdown: &Event) -> (Outcome, Result<()
             return (Err(Error::Unavailable), Ok(()));
         }
     }
-    let (job, pipe) = match crate::job::PickerJob::launch(kind.argument()) {
+    let (mut job, pipe) = match crate::job::PickerJob::launch(kind.argument()) {
         Ok(value) => value, Err(error) => return (Err(Error::Native(error)), Ok(())),
     };
-    tracing::info!(pid = job.pid, "native picker host started");
+    tracing::info!(pid = job.pid, "native picker host created in private job");
     // Drain while the child runs, not after waiting for its exit. The buffer
     // is bounded independently of the pipe's implementation-defined size.
     let reader = match std::thread::Builder::new().name("picker-result".into()).spawn(move || {
@@ -131,15 +131,22 @@ fn run_host(kind: Kind, cancel: &Event, shutdown: &Event) -> (Outcome, Result<()
             return (Err(Error::Native(error.into())), cleanup);
         }
     };
-    let handles = [cancel.raw(), shutdown.raw(), job.process()];
-    let wait = unsafe { WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, u32::MAX) };
-    let (result, cleanup) = if wait == WAIT_OBJECT_0 + 2 {
-        (job.exit_code().map_err(Error::Native), Ok(()))
-    } else {
-        let error = if wait == WAIT_OBJECT_0 || wait == WAIT_OBJECT_0 + 1 { Error::Unavailable }
-            else { Error::Native(std::io::Error::last_os_error().into()) };
-        (Err(error), job.terminate())
-    };
+    let result = (|| -> std::result::Result<u32, Error> {
+        // Already assigned atomically, but no COM or Rust startup executed.
+        // A cancellation during creation stops it without opening a window.
+        for event in [cancel, shutdown] {
+            if unsafe { WaitForSingleObject(event.raw(), 0) } != 258 { return Err(Error::Unavailable); }
+        }
+        job.start().map_err(Error::Native)?;
+        tracing::info!(pid = job.pid, "native picker host started");
+        let handles = [cancel.raw(), shutdown.raw(), job.process()];
+        match unsafe { WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, u32::MAX) } {
+            wait if wait == WAIT_OBJECT_0 + 2 => job.exit_code().map_err(Error::Native),
+            wait if wait == WAIT_OBJECT_0 || wait == WAIT_OBJECT_0 + 1 => Err(Error::Unavailable),
+            _ => Err(Error::Native(std::io::Error::last_os_error().into())),
+        }
+    })();
+    let cleanup = if result.is_err() { job.terminate() } else { Ok(()) };
     // Closing the dedicated job also terminates any remaining descendants.
     // The host clears inheritance of its result pipe before initializing COM.
     drop(job);
@@ -346,6 +353,15 @@ mod tests {
         }
         assert!(decode(&encode(Ok(Some("relative.exe".into())))).is_err());
         assert!(decode(&encode(Ok(Some("x".repeat(MAX_PAYLOAD + 1))))).is_err());
+    }
+    #[test]
+    fn cancellation_before_launch_is_not_a_user_selection() {
+        let cancel = Event::new().unwrap();
+        let shutdown = Event::new().unwrap();
+        cancel.signal().unwrap();
+        let (outcome, cleanup) = run_host(Kind::File, &cancel, &shutdown);
+        assert!(matches!(outcome, Err(Error::Unavailable)));
+        assert!(cleanup.is_ok());
     }
     #[tokio::test]
     async fn admission_and_shutdown_are_distinct_from_user_cancel() {

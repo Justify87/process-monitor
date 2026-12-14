@@ -427,12 +427,20 @@ def recovery_case(exe):
             require(running()["root_pid"]==workload["root_pid"],"detach replaced native workload")
             baseline=process_resources(supervisor_handle)
             saved=config.read_bytes()
-            def start_picker():
+            def start_picker(wait_for_admission=False):
                 result=[]
                 def picker_request():
-                    try: result.append(("reply",api("/api/picker/file","POST",timeout=20)))
-                    except urllib.error.HTTPError as error: result.append(("status",error.code))
-                    except OSError as error: result.append(("transport",type(error).__name__))
+                    deadline=time.monotonic()+5
+                    while True:
+                        try: result.append(("reply",api("/api/picker/file","POST",timeout=20)))
+                        except urllib.error.HTTPError as error:
+                            # Admission remains held until cancelled host cleanup.
+                            if wait_for_admission and error.code==409 and time.monotonic()<deadline:
+                                time.sleep(.05)
+                                continue
+                            result.append(("status",error.code))
+                        except OSError as error: result.append(("transport",type(error).__name__))
+                        return
                 worker=threading.Thread(target=picker_request,daemon=True)
                 worker.start()
                 return worker,result
@@ -481,7 +489,7 @@ def recovery_case(exe):
 
             # A third actual picker cannot depend on a cooperative COM
             # message loop: suspend the exact dialog-owning thread.
-            picker_thread,outcome=start_picker()
+            picker_thread,outcome=start_picker(wait_for_admission=True)
             picker=until(picker_window,"replacement native picker unavailable")
             picker_handle=retained_picker(picker,owner_pid)
             capture("detached-supervisor-picker",picker)
@@ -559,13 +567,12 @@ def recovery_case(exe):
         # publish configuration, tokens, arbitrary paths or workload output.
         if (root/"monitor.log").is_file():
             lines=(root/"monitor.log").read_text(encoding="utf-8",errors="replace").splitlines()
-            markers=("native picker host started","native picker host exited",
+            markers=("native picker host created","native picker host started","native picker host exited",
                      "native picker shutdown completed","workload shutdown completed",
                      "HTTP shutdown drain completed","supervisor shutdown stages completed",
                      "supervisor runtime exited","monitor stopping","native picker cleanup failed")
             (EVIDENCE/"picker-shutdown-stages.txt").write_text(
-                "
-".join(line for line in lines if any(marker in line for marker in markers)),
+                "\n".join(line for line in lines if any(marker in line for marker in markers)),
                 encoding="utf-8")
         shutil.rmtree(root)
 

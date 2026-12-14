@@ -123,6 +123,7 @@ fn kill_on_close_job() -> Result<OwnedHandle> {
 pub(crate) struct PickerJob {
     handle: OwnedHandle,
     root: OwnedHandle,
+    thread: Option<OwnedHandle>,
     pub pid: u32,
 }
 impl PickerJob {
@@ -161,13 +162,21 @@ impl PickerJob {
         startup.lpAttributeList = attrs.ptr;
         let mut info: PROCESS_INFORMATION = unsafe { zeroed() };
         unsafe { check(CreateProcessW(exe.as_ptr(), command.as_mut_ptr(), null(), null(), 1,
-            EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW, null(), null(),
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_SUSPENDED, null(), null(),
             &startup.StartupInfo, &mut info)) }.context("launch isolated native picker")?;
         let root = owned(info.hProcess)?;
-        let _thread = owned(info.hThread)?;
+        let thread = owned(info.hThread)?;
         drop(write);
         drop(nul);
-        Ok((Self { handle, root, pid: info.dwProcessId }, File::from(read)))
+        Ok((Self { handle, root, thread: Some(thread), pid: info.dwProcessId }, File::from(read)))
+    }
+    /// Creation already assigned the job; resume only once the result reader
+    /// and cancellation observation are ready. No unowned running interval.
+    pub fn start(&mut self) -> Result<()> {
+        let thread = self.thread.take().context("native picker already started")?;
+        ensure!(unsafe { ResumeThread(thread.as_raw_handle()) } == 1,
+            "resume native picker: {}", io::Error::last_os_error());
+        Ok(())
     }
     pub fn process(&self) -> HANDLE { self.root.as_raw_handle() }
     pub fn exit_code(&self) -> Result<u32> {
@@ -259,6 +268,18 @@ mod tests {
         assert_eq!(quote(r"C:\path\"), r#""C:\path\\""#);
         assert_eq!(quote("a\"b"), r#""a\"b""#);
         assert_eq!(quote(""), "\"\"");
+    }
+    #[test]
+    fn suspended_picker_is_atomically_assigned_and_can_be_cancelled_before_initialization() {
+        // The current executable is the test harness: never resume it.
+        // This is a real OS test of the production creation/termination path.
+        let (picker, _pipe) = PickerJob::launch("file").unwrap();
+        let mut assigned = 0;
+        unsafe { check(IsProcessInJob(picker.process(), picker.handle.as_raw_handle(), &mut assigned)).unwrap(); }
+        assert_ne!(assigned, 0);
+        assert_eq!(unsafe { WaitForSingleObject(picker.process(), 0) }, 258);
+        picker.terminate().unwrap();
+        assert_eq!(unsafe { WaitForSingleObject(picker.process(), 0) }, WAIT_OBJECT_0);
     }
     #[test]
     fn batch_descendant_remains_tracked_after_root_exits() {
