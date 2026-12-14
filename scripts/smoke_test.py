@@ -901,6 +901,15 @@ def desktop_startup_smoke(exe):
         tray_lock=kernel.CreateFileW(str(root/"tray.lock"),0xC0000000,1,None,3,0x80,None)
         check(tray_lock and tray_lock!=ctypes.c_void_p(-1).value,"cannot hold existing tray lock for activation test")
         try:
+            # Preserve the old published readiness as well as the lock.
+            # The supervisor's real detach event is the differentiator.
+            kernel.WriteFile.argtypes=[wintypes.HANDLE,ctypes.c_void_p,wintypes.DWORD,ctypes.POINTER(wintypes.DWORD),ctypes.c_void_p]
+            kernel.WriteFile.restype=wintypes.BOOL
+            old_record=f"{proc.pid}\n".encode("ascii")
+            buffer=ctypes.create_string_buffer(old_record)
+            written=wintypes.DWORD()
+            check(kernel.WriteFile(tray_lock,buffer,len(old_record),ctypes.byref(written),None) and written.value==len(old_record),
+                  "cannot reproduce departing tray's published record")
             proc=subprocess.Popen([str(exe),"--login"],env=env)
             try:
                 code=proc.wait(timeout=1)
