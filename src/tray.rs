@@ -203,8 +203,8 @@ fn open(owner: &Owner, url: &str, panel: Option<&str>) {
         Some(panel) => url.replacen("/#", &format!("/?view={panel}#"), 1),
         None => url.to_owned(),
     };
-    if let Err(e) = crate::desktop::open_browser(&target) {
-        tracing::warn!(error = %e, "automatic browser launch failed");
+    if crate::desktop::open_browser(&target).is_err() {
+        let _ = crate::desktop_session::report_browser_failure(url);
         owner.error("Windows could not open the default browser. Process Monitor is still running. Check the browser association and use Open dashboard again from the tray.");
     }
 }

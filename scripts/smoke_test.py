@@ -851,7 +851,7 @@ def desktop_startup_smoke(exe):
         api(base,token,"/api/processes/lifecycle/start","POST")
         def current():
             return next(e for e in api(base,token,"/api/processes") if e["id"]=="lifecycle")
-        running=wait(lambda: (e if (e:=current())["phase"]=="running" and e["active_processes"]>=2 else None))
+        running=wait(lambda: (e if (e:=current())["phase"]=="running" and (e["active_processes"] or 0)>=2 else None))
         pid=running["root_pid"]
         child_pid=int(wait(lambda:child_file.read_text(encoding="ascii").strip()))
         check(alive(pid) and alive(child_pid),"fixture tree not running")

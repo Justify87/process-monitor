@@ -600,6 +600,12 @@ async fn set_startup(State(app): State<Shared>, Json(update): Json<StartupUpdate
     }
 }
 
+async fn report_browser_failure(State(app): State<Shared>) -> Response {
+    if app.desktop_exit.is_none() { return StatusCode::NOT_FOUND.into_response(); }
+    tracing::warn!("automatic browser launch failed");
+    StatusCode::ACCEPTED.into_response()
+}
+
 async fn attach_desktop(State(app): State<Shared>) -> Response {
     let Some(event) = &app.desktop_exit else { return StatusCode::NOT_FOUND.into_response(); };
     let Ok(_guard) = app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
@@ -730,6 +736,7 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         .route("/api/service/{action}", post(service_action))
         .route("/api/startup", get(get_startup).put(set_startup))
         .route("/api/desktop/attach", post(attach_desktop))
+        .route("/api/desktop/browser-failure", post(report_browser_failure))
         .route("/api/quit", post(quit))
         .route("/api/processes/{id}/{action}", post(action))
         .layer(middleware::from_fn_with_state(app.clone(), guard))

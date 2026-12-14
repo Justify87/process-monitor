@@ -71,6 +71,8 @@ pub fn request_exit(url: &str, stop: bool) -> Result<()> {
 
 pub fn request_attach(url: &str) -> Result<()> { post(url, "/api/desktop/attach") }
 
+pub fn report_browser_failure(url: &str) -> Result<()> { post(url, "/api/desktop/browser-failure") }
+
 fn post(url: &str, path: &str) -> Result<()> {
     let (host, token) = endpoint(url)?;
     let address = host.parse().context("invalid desktop address")?;
