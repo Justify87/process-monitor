@@ -91,22 +91,27 @@ fn contiguous(need: &[String], args: &[String]) -> bool {
 fn exe_config(p: &crate::config::ProcessConfig) -> bool {
     p.program.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"))
 }
-// Use both launch and confirmed profile keys to serialize identical entries.
-// A Windows-wide mutex is deliberately not taken: separate account contexts
-// must not gain control over each other's workloads.
-pub fn keys(p: &crate::config::ProcessConfig) -> Vec<String> {
-    let mut keys = vec![format!("launch:{:?}", (path_key(&p.program), path_key(&p.cwd), &p.args, &p.env))];
-    if let Some(profile) = &p.detection.profile {
-        keys.push(format!("identity:{:?}", (path_key(&profile.executable), &profile.arguments)));
+fn identity(p: &crate::config::ProcessConfig) -> Option<(&Path, &[String], bool)> {
+    if let Some(profile)=&p.detection.profile {
+        Some((&profile.executable,&profile.arguments,false))
     } else if exe_config(p) {
-        keys.push(format!("identity:{:?}", (path_key(&p.program), &p.args)));
-    }
-    keys
+        Some((&p.program,&p.args,true))
+    } else { None }
 }
+// Serialize overlapping launch identities within this supervisor. Keep the
+// reservation through the entire owned generation, including teardown.
 pub fn conflicts(a: &crate::config::ProcessConfig, b: &crate::config::ProcessConfig) -> bool {
     if !a.detection.prevent_duplicates && !b.detection.prevent_duplicates { return false; }
-    let b = keys(b);
-    keys(a).iter().any(|k| b.contains(k))
+    if same_path(&a.program,&b.program) && same_path(&a.cwd,&b.cwd)
+        && a.args.len()==b.args.len() && contiguous(&a.args,&b.args) { return true; }
+    let (Some((ap,aa,ae)),Some((bp,ba,be)))=(identity(a),identity(b)) else { return false; };
+    if !same_path(ap,bp) { return false; }
+    match (ae,be) {
+        (true,true)=>aa.len()==ba.len() && contiguous(aa,ba),
+        (true,false)=>contiguous(ba,aa),
+        (false,true)=>contiguous(aa,ba),
+        (false,false)=>contiguous(aa,ba)||contiguous(ba,aa),
+    }
 }
 static LEASES: std::sync::Mutex<Vec<(u64,crate::config::ProcessConfig)>> = std::sync::Mutex::new(Vec::new());
 static NEXT_LEASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -165,7 +170,14 @@ pub fn evaluate(p: &crate::config::ProcessConfig, rows: &[Process]) -> Report {
                 if interpreter(path) && !args.iter().any(|a| Path::new(a).is_absolute()) {
                     possible.push(row.pid);
                 } else { found.push(row.pid); }
-            }
+            } else if interpreter(path) && args.iter().any(|a| {
+                let pa=Path::new(a);
+                script_argument(a) && actual.iter().any(|b| {
+                    let pb=Path::new(b);
+                    script_argument(b) && (!pa.is_absolute() || !pb.is_absolute())
+                        && pa.file_name().zip(pb.file_name()).is_some_and(|(x,y)|x.eq_ignore_ascii_case(y))
+                })
+            }) { possible.push(row.pid); }
         } else { possible.push(row.pid); }
     }
     if !found.is_empty() { Report::new(Outcome::External, found) }
@@ -325,6 +337,9 @@ fn creation_matches(s: &str, filetime: u64) -> bool {
     let ticks = ((u64::from(ft.dwHighDateTime)<<32)|u64::from(ft.dwLowDateTime)) as i128 + i128::from(us)*10 - sign*i128::from(off)*600_000_000;
     (ticks-i128::from(filetime)).abs() < if us == 0 { 10_000 } else { 10 }
 }
+fn script_argument(a: &str) -> bool {
+    Path::new(a).extension().and_then(|s|s.to_str()).is_some_and(|e|matches!(e.to_ascii_lowercase().as_str(),"py"|"pyw"|"js"|"mjs"|"cjs"|"jar"|"ps1"|"bat"|"cmd"|"dll"|"rb"|"php"))
+}
 pub fn suggested(row: &Process, managed: bool) -> Option<Candidate> {
     let exe = row.executable.clone()?;
     let args = row.arguments.as_ref()?;
@@ -335,7 +350,7 @@ pub fn suggested(row: &Process, managed: bool) -> Option<Candidate> {
         if let Some(module)=args.get(i+1).filter(|s| !s.is_empty() && s.chars().all(|c|c.is_ascii_alphanumeric()||"._-".contains(c))) { selector=vec!["-m".into(),module.clone()]; }
     }
     if selector.is_empty() {
-        if let Some(arg)=args.iter().find(|a| Path::new(a).extension().and_then(|s|s.to_str()).is_some_and(|e|matches!(e.to_ascii_lowercase().as_str(),"py"|"pyw"|"js"|"mjs"|"cjs"|"jar"|"ps1"|"bat"|"cmd"|"dll"|"rb"|"php"))) {
+        if let Some(arg)=args.iter().find(|a| script_argument(a)) {
             selector.push(arg.clone());
         }
     }
@@ -347,6 +362,36 @@ pub fn suggested(row: &Process, managed: bool) -> Option<Candidate> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn config(id: &str, script: &str) -> crate::config::ProcessConfig {
+        crate::config::ProcessConfig { id:id.into(), name:id.into(), program:r"C:\Apps\start.cmd".into(), cwd:r"C:\Apps".into(), args:vec![], autostart:false, autorestart:false, env:Default::default(), detection:Detection { prevent_duplicates:true, profile:Some(Profile { executable:r"C:\Python\python.exe".into(), arguments:vec![script.into()] }) } }
+    }
+    fn row(pid: u32, script: &str) -> Process {
+        Process { pid, created:1, executable:Some(r"C:\Python\python.exe".into()), name:"python.exe".into(), same_user:Some(true), arguments:Some(vec![script.into(),"--port".into(),"1234".into()]) }
+    }
+    #[test] fn distinct_scripts_and_uncertain_relative_paths() {
+        let p=config("test",r"C:\Apps\A\main.py");
+        let a=row(101,r"C:\Apps\A\main.py");
+        let b=row(102,r"C:\Apps\B\main.py");
+        assert_eq!(evaluate(&p,&[b.clone()]).outcome,Outcome::Clear);
+        let report=evaluate(&p,&[a,b]); assert_eq!(report.outcome,Outcome::External); assert_eq!(report.pids,vec![101]);
+        assert_eq!(evaluate(&p,&[row(103,"main.py")]).outcome,Outcome::Ambiguous);
+        let mut unknown=row(104,r"C:\Apps\A\main.py"); unknown.arguments=None;
+        assert_eq!(evaluate(&p,&[unknown]).outcome,Outcome::Ambiguous);
+        let mut foreign=row(105,r"C:\Apps\A\main.py"); foreign.same_user=Some(false);
+        assert_eq!(evaluate(&p,&[foreign]).outcome,Outcome::Clear);
+    }
+    #[test] fn overlapping_profiles_reserve_generation() {
+        let a=config("reserve-a",r"C:\Apps\reservation-test.py");
+        let mut b=a.clone(); b.id="reserve-b".into(); b.program=r"C:\Apps\other.cmd".into();
+        b.detection.profile.as_mut().unwrap().arguments.extend(["--port".into(),"1234".into()]);
+        let first=Lease::acquire(&a).unwrap();
+        assert!(Lease::acquire(&b).is_none());
+        b.detection.prevent_duplicates=false;
+        let second=Lease::acquire(&b).unwrap();
+        drop(second); drop(first);
+        b.detection.prevent_duplicates=true;
+        assert!(Lease::acquire(&b).is_some());
+    }
     #[test] fn exact_tokens_not_substrings() {
         assert!(contiguous(&["main.py".into()], &["-s".into(),"main.py".into(),"--port".into()]));
         assert!(!contiguous(&["main.py".into()], &["other-main.py".into()]));

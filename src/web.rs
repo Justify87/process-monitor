@@ -158,6 +158,7 @@ async fn check_instances(State(app): State<Shared>, RoutePath(id): RoutePath<Str
     if *app.shutdown.borrow() || state.revision!=revision { return (StatusCode::CONFLICT,"Settings changed; check again.").into_response(); }
     let Some(e)=state.entries.iter_mut().find(|e|e.id()==id) else { return StatusCode::NOT_FOUND.into_response(); };
     e.observe();
+    if !e.detection_editable() { return (StatusCode::CONFLICT,"Wait for the application transition to finish.").into_response(); }
     let report=if let Some(mut rows)=rows {
         rows.retain(|row|!e.owns(row));
         crate::discovery::evaluate(&config,&rows)
@@ -180,11 +181,14 @@ async fn detection_candidates(State(app): State<Shared>, RoutePath(id): RoutePat
     if *app.shutdown.borrow() || state.revision!=revision { return (StatusCode::CONFLICT,"Settings changed; check again.").into_response(); }
     let Some(e)=state.entries.iter_mut().find(|e|e.id()==id) else { return StatusCode::NOT_FOUND.into_response(); };
     e.observe();
+    if !e.detection_editable() { return (StatusCode::CONFLICT,"Wait for the application transition to finish.").into_response(); }
     let mut candidates=rows.iter().filter(|row|row.pid!=std::process::id()).filter_map(|row| {
         // Revalidate live identity before presenting a suggestion.
         let (_,created,_)=crate::discovery::live(row.pid)?;
         if created!=row.created { return None; }
-        crate::discovery::suggested(row,e.owns(row))
+        let managed=e.owns(row);
+        if app.mode==Mode::Service && !managed { return None; }
+        crate::discovery::suggested(row,managed)
     }).collect::<Vec<_>>();
     candidates.sort_by_key(|c|(!c.managed,c.profile.executable.clone(),c.pid));
     Json(candidates).into_response()
@@ -230,7 +234,9 @@ fn apply_settings(state: &mut SettingsState, update: SettingsUpdate, path: &Path
     }
     for entry in &mut state.entries {
         entry.observe();
-        if !candidate.process.iter().any(|p| entry.same_workload(p)) {
+        if let Some(p)=candidate.process.iter().find(|p|entry.same_workload(p)) {
+            anyhow::ensure!(p==entry.config() || entry.detection_editable(), "Wait until {} finishes starting or stopping before changing detection.",entry.id());
+        } else {
             anyhow::ensure!(entry.editable(), "Stop {} before changing or removing it.", entry.id());
         }
     }

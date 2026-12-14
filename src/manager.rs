@@ -97,6 +97,7 @@ impl Entry {
     pub fn update_detection(&mut self, config: ProcessConfig) {
         // Never mutate the launch contract of an owned generation.
         self.config=config;
+        if self.error.as_deref()==self.detection.as_ref().map(Report::message) { self.error=None; }
         self.detection=None;
         if let Some(lease)=&self.lease { lease.update(&self.config); }
     }
@@ -107,6 +108,7 @@ impl Entry {
         if self.detection.as_ref().is_some_and(|old|old.blocked()) && self.error.as_deref()==self.detection.as_ref().map(Report::message) { self.error=None; }
         self.detection=Some(report);
     }
+    pub fn detection_editable(&self) -> bool { self.worker.is_none() && self.pending.is_none() && !self.stopping }
     pub fn editable(&self) -> bool { !self.has_job() && self.pending.is_none() }
     pub fn new_idle(config: ProcessConfig, history: Arc<crate::history::History>) -> Self {
         let mut entry = Self::new(config, history);
