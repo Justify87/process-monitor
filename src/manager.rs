@@ -49,6 +49,10 @@ pub struct Snapshot {
     retries: u8,
     editable: bool,
     detection: Option<Report>,
+    protection_enabled: bool,
+    profile_configured: bool,
+    batch_launcher: bool,
+    pub duplicate_config: bool,
 }
 
 pub struct Entry {
@@ -99,7 +103,10 @@ impl Entry {
     pub fn owns(&self, row: &discovery::Process) -> bool {
         self.job.as_ref().is_some_and(|j|j.owns(row.pid,row.created))
     }
-    pub fn set_detection(&mut self, report: Report) { self.detection=Some(report); }
+    pub fn set_detection(&mut self, report: Report) {
+        if self.detection.as_ref().is_some_and(|old|old.blocked()) && self.error.as_deref()==self.detection.as_ref().map(Report::message) { self.error=None; }
+        self.detection=Some(report);
+    }
     pub fn editable(&self) -> bool { !self.has_job() && self.pending.is_none() }
     pub fn new_idle(config: ProcessConfig, history: Arc<crate::history::History>) -> Self {
         let mut entry = Self::new(config, history);
@@ -368,7 +375,7 @@ impl Entry {
             root_pid:self.pid, active_processes:self.active,
             uptime_seconds:self.started.map(|s| s.elapsed().as_secs()),
             last_exit:self.exit, error:self.observation_error.clone().or_else(|| self.error.clone()), autorestart:self.config.autorestart,
-            retries:self.retries, editable:self.editable(), detection:self.detection.clone(),
+            retries:self.retries, editable:self.editable(), detection:self.detection.clone(), protection_enabled:self.config.detection.prevent_duplicates, profile_configured:self.config.detection.profile.is_some(), batch_launcher:self.config.program.extension().is_some_and(|e|e.eq_ignore_ascii_case("bat")||e.eq_ignore_ascii_case("cmd")), duplicate_config:false,
         }
     }
 }

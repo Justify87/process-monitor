@@ -34,6 +34,14 @@ To reopen the dashboard, double-click the running EXE again or use the tray icon
 > [!NOTE]
 > Releases are previews; real workloads, GPU access and login/logout behavior still need validation on your PC. The EXE is unsigned, so Windows may show a SmartScreen warning. Only run trusted downloads; a SHA-256 checksum is provided.
 
+## Duplicate instance protection
+
+Your original EXE, BAT or CMD remains the launch file. Process Monitor keeps complete ownership of the trees it starts, including batch children after the launcher exits. It never adopts or terminates an externally started process.
+
+- **Prevent duplicate instances** is on by default. Direct EXE launches match the executable path and complete argument list. For a batch launcher, start the application normally, open **Instance protection**, choose **Learn from running application**, select its actual long-lived process (not an updater or shell), review the suggested executable and required argument tokens, and save. You can also learn from an externally running application or enter the profile manually.
+- **Check instances** performs an on-demand Windows process check. A known or possible duplicate blocks a protected launch, including automatic recovery. The status shows the last check time; there is no continuous external scanner. To run multiple instances intentionally, disable protection for that entry.
+- Until a batch profile is confirmed, child identity is unconfigured; existing batch launchers can still be started. Learning a relative script or module can leave ambiguity because the external working directory is unavailable. A missing interpreter/script or changes after an update may require relearning. Discovery is limited to the monitor's Windows account and session; service and desktop instances do not share ownership. No cross-account, arbitrary-launcher or simultaneous external-start guarantee is made.
+
 ## Automatic startup
 
 | When should my applications start? | Setting |

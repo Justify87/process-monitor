@@ -130,7 +130,11 @@ async fn list(State(app): State<Shared>) -> Response {
         Ok(mut guard) => {
             let Some(state) = guard.as_mut() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
             for e in state.entries.iter_mut() { e.observe(); }
-            Json(state.entries.iter().map(Entry::snapshot).collect::<Vec<_>>()).into_response()
+            Json(state.entries.iter().map(|e| {
+                let mut snapshot=e.snapshot();
+                snapshot.duplicate_config=state.entries.iter().any(|other|e.id()!=other.id() && crate::discovery::conflicts(e.config(),other.config()));
+                snapshot
+            }).collect::<Vec<_>>()).into_response()
         }
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "manager unavailable").into_response(),
     }
@@ -147,7 +151,7 @@ async fn check_instances(State(app): State<Shared>, RoutePath(id): RoutePath<Str
         (e.config().clone(),state.revision)
     };
     let rows=if crate::discovery::needs_scan(&config) {
-        tokio::task::spawn_blocking(crate::discovery::bounded_snapshot).await.ok().and_then(Result::ok)
+        tokio::task::spawn_blocking(crate::discovery::bounded_snapshot).await.ok().and_then(|result|result.ok())
     } else { Some(Vec::new()) };
     let Ok(mut guard)=app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
     let Some(state)=guard.as_mut() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };

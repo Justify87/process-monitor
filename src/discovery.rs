@@ -135,7 +135,10 @@ pub fn evaluate(p: &crate::config::ProcessConfig, rows: &[Process]) -> Report {
     } else if exe_config(p) {
         (&p.program, &p.args, true)
     } else {
-        return Report::new(Outcome::Unconfigured, vec![]);
+        // Narrow launcher-only evidence. Do not interpret shell syntax or
+        // claim that an exited launcher proves its children are absent.
+        let possible=rows.iter().filter(|row|row.same_user==Some(true) && row.executable.as_ref().and_then(|p|p.file_name()).is_some_and(|n|n.eq_ignore_ascii_case("cmd.exe")) && row.arguments.as_ref().is_some_and(|args|args.iter().any(|a|same_path(Path::new(a),&p.program)))).map(|row|row.pid).collect::<Vec<_>>();
+        return if possible.is_empty() { Report::new(Outcome::Unconfigured, vec![]) } else { Report::new(Outcome::Ambiguous, possible) };
     };
     let mut found = Vec::new();
     let mut possible = Vec::new();
@@ -174,10 +177,10 @@ fn interpreter(path: &Path) -> bool {
     ["python","node","java","cmd","powershell","pwsh","ruby","php","dotnet"].iter().any(|n|name.starts_with(n))
 }
 pub fn needs_scan(p: &crate::config::ProcessConfig) -> bool {
-    p.detection.prevent_duplicates && (exe_config(p) || p.detection.profile.is_some())
+    p.detection.prevent_duplicates
 }
 pub fn check(p: &crate::config::ProcessConfig) -> Report {
-    if !p.detection.prevent_duplicates || (!exe_config(p) && p.detection.profile.is_none()) {
+    if !p.detection.prevent_duplicates {
         return evaluate(p, &[]);
     }
     match bounded_snapshot() {
