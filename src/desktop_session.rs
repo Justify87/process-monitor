@@ -42,12 +42,14 @@ impl ExitEvent {
         ensure!(unsafe { ResetEvent(self.raw()) } != 0, "reset desktop exit: {}", std::io::Error::last_os_error());
         Ok(())
     }
-    pub fn signaled(&self) -> Result<bool> {
-        match unsafe { WaitForSingleObject(self.raw(), 0) } {
-            WAIT_OBJECT_0 => Ok(true),
-            WAIT_TIMEOUT => Ok(false),
-            _ => Err(std::io::Error::last_os_error()).context("read desktop exit event"),
-        }
+    pub fn signaled(&self) -> Result<bool> { event_signaled(self.raw()) }
+}
+
+fn event_signaled(handle: HANDLE) -> Result<bool> {
+    match unsafe { WaitForSingleObject(handle, 0) } {
+        WAIT_OBJECT_0 => Ok(true),
+        WAIT_TIMEOUT => Ok(false),
+        _ => Err(std::io::Error::last_os_error()).context("read desktop exit event"),
     }
 }
 
@@ -61,6 +63,7 @@ impl ExitWaiter {
         Ok(Self(event.0))
     }
     pub fn raw(&self) -> HANDLE { self.0.as_raw_handle() }
+    pub fn signaled(&self) -> Result<bool> { event_signaled(self.raw()) }
 }
 
 #[derive(serde::Deserialize)]
@@ -96,11 +99,22 @@ pub fn report_browser_failure(url: &str) -> Result<()> { post(url, "/api/desktop
 /// Only these two small booleans are needed by the native client. The
 /// endpoint is authenticated and the response is fixed-length, not streamed.
 pub fn preferences(url: &str) -> Result<Option<DesktopPreferences>> {
+    match owner_preferences(url)? {
+        OwnerPreferences::Desktop(value) => Ok(Some(value)),
+        OwnerPreferences::Other => Ok(None),
+        OwnerPreferences::Stopping => anyhow::bail!("Desktop supervisor is stopping. Try opening Process Monitor again."),
+    }
+}
+
+pub enum OwnerPreferences { Desktop(DesktopPreferences), Other, Stopping }
+
+pub fn owner_preferences(url: &str) -> Result<OwnerPreferences> {
     let (status, body) = request(url, "GET", "/api/desktop/preferences", true)?;
     match status {
-        200 => Ok(Some(toml::from_str(std::str::from_utf8(&body)?)
+        200 => Ok(OwnerPreferences::Desktop(toml::from_str(std::str::from_utf8(&body)?)
             .context("invalid desktop preferences response")?)),
-        404 => Ok(None), // authenticated non-desktop owner
+        404 => Ok(OwnerPreferences::Other),
+        503 => Ok(OwnerPreferences::Stopping),
         _ => anyhow::bail!("Desktop preferences unavailable (HTTP {status}). Try opening Process Monitor again."),
     }
 }
