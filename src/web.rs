@@ -544,8 +544,16 @@ async fn choose_path(State(app): State<Shared>, RoutePath(kind): RoutePath<Strin
         "folder" => crate::picker::Kind::Folder,
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
-    // No manager lock is held during the native modal interaction.
-    match picker.pick(kind).await {
+    // No manager lock is held during the native modal interaction. Dropping
+    // the request on shutdown publishes cancellation before waking its STA.
+    let mut stop = app.shutdown.subscribe();
+    let result = tokio::select! {
+        biased;
+        _ = async { if !*stop.borrow() { let _ = stop.changed().await; } } =>
+            return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        result = picker.pick(kind) => result,
+    };
+    match result {
         Ok(path) => Json(Selection { path }).into_response(),
         Err(crate::picker::Error::Busy) => (StatusCode::CONFLICT, "A native picker is already open.").into_response(),
         Err(crate::picker::Error::Unavailable) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
@@ -754,7 +762,13 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         .with_state(app.clone());
     // Serve on the existing runtime before publishing readiness or launching
     // the browser. Confirm an actual authenticated HTTP exchange over TCP.
-    let mut server = tokio::spawn(async move { axum::serve(listener, router).await });
+    let mut server_stop = stop.subscribe();
+    let mut server = tokio::spawn(async move {
+        axum::serve(listener, router).with_graceful_shutdown(async move {
+            if !*server_stop.borrow() { let _ = server_stop.changed().await; }
+        }).await
+    });
+    let mut server_finished = false;
     if let Err(error) = confirm_ready(&app).await.and_then(|_| {
         anyhow::ensure!(!*stop.borrow(), "shutdown requested during startup");
         ready(&url, open_dashboard_on_launch)
@@ -772,7 +786,10 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
             biased;
             _ = &mut shutdown => break Ok(()),
             _ = async { if !*quit_rx.borrow() { let _ = quit_rx.changed().await; } } => break Ok(()),
-            result = &mut server => break result.context("HTTP task").and_then(|r| r.context("HTTP server")),
+            result = &mut server => {
+                server_finished = true;
+                break result.context("HTTP task").and_then(|r| r.context("HTTP server"));
+            },
             _ = interval.tick() => {
                 if let Ok(mut grants) = app.grants.lock() { grants.retain(|_, g| g.expires > std::time::Instant::now()); }
                 let mut guard = match app.state.lock() {
@@ -793,13 +810,27 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
     };
     // Close the action gate before removing state or terminating owned jobs.
     stop.send_replace(true);
-    server.abort();
     if let Ok(mut grants) = app.grants.lock() { grants.clear(); }
     // Existing accepted connections may finish, but the action gate stays closed.
     let mut entries = app.state.lock().unwrap_or_else(|e| e.into_inner()).take().map(|s| s.entries).unwrap_or_default();
     tracing::info!("monitor stopping");
     let status_result = stopping();
-    let cleanup = shutdown_entries(&mut entries).await;
+    // Existing control responses can finish; console feeds and picker
+    // requests observe the same stop signal. An unresponsive HTTP peer must
+    // not extend the native workload shutdown deadline.
+    let drain = async {
+        if server_finished { return Ok(()); }
+        match tokio::time::timeout(Duration::from_secs(2), &mut server).await {
+            Ok(result) => result.context("HTTP task").and_then(|r| r.context("HTTP server")),
+            Err(_) => {
+                tracing::warn!("HTTP shutdown drain deadline exceeded; closing remaining connections");
+                server.abort();
+                let _ = server.await;
+                Ok(())
+            }
+        }
+    };
+    let (cleanup, http_result) = tokio::join!(shutdown_entries(&mut entries), drain);
     if let Err(error) = cleanup {
         // A noncancelable native fault is a failed shutdown, not a successful
         // detached worker. Keep the generation owners and directory lock
@@ -809,7 +840,7 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         std::process::exit(1);
     }
     drop(entries);
-    result.and(status_result)
+    result.and(status_result).and(http_result)
 }
 
 async fn confirm_ready(app: &App) -> Result<()> {
