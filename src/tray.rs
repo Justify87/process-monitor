@@ -179,27 +179,43 @@ impl Drop for TrayWindow {
     }
 }
 
-fn open(owner: &TrayWindow, url: &str, panel: Option<&str>) {
+// Native UI stays on the STA; only a bounded control request runs off it.
+// A single on-demand worker suffices. No async runtime or permanent pool.
+enum Control { Preferences, Quit(bool), BrowserFailure }
+enum ControlReply { Preferences(Option<crate::desktop_session::DesktopPreferences>), Quit, BrowserFailure }
+type ControlTask = thread::JoinHandle<Result<ControlReply>>;
+
+fn start_control(endpoint: &str, action: Control) -> Result<ControlTask> {
+    let endpoint = endpoint.to_owned();
+    thread::Builder::new().name("tray-control".into()).spawn(move || {
+        use crate::desktop_session;
+        match action {
+            Control::Preferences => desktop_session::preferences(&endpoint).map(ControlReply::Preferences),
+            Control::Quit(stop) => desktop_session::request_exit(&endpoint, stop).map(|_| ControlReply::Quit),
+            Control::BrowserFailure => {
+                let _ = desktop_session::report_browser_failure(&endpoint);
+                Ok(ControlReply::BrowserFailure)
+            }
+        }
+    }).context("start tray control request")
+}
+
+fn request_control(owner: &TrayWindow, endpoint: &str, action: Control, task: &mut Option<ControlTask>) {
+    if task.is_some() { return; }
+    match start_control(endpoint, action) {
+        Ok(worker) => *task = Some(worker),
+        Err(error) => owner.error(&format!("Could not start Process Monitor request: {error:#}")),
+    }
+}
+
+fn open(owner: &TrayWindow, url: &str, panel: Option<&str>, task: &mut Option<ControlTask>) {
     let target = match panel {
         Some(panel) => url.replacen("/#", &format!("/?view={panel}#"), 1),
         None => url.to_owned(),
     };
     if crate::desktop::open_browser(&target).is_err() {
-        let _ = crate::desktop_session::report_browser_failure(url);
+        request_control(owner, url, Control::BrowserFailure, task);
         owner.error("Windows could not open the default browser. Process Monitor is still running. Check the browser association and use Open dashboard again from the tray.");
-    }
-}
-
-fn request_exit(owner: &TrayWindow, endpoint: &str) {
-    match crate::desktop_session::preferences(endpoint) {
-        Ok(Some(preferences)) if owner.confirm_exit(preferences.stop_managed_on_exit) => {
-            if let Err(e) = crate::desktop_session::request_exit(endpoint, preferences.stop_managed_on_exit) {
-                owner.error(&format!("Could not exit Process Monitor: {e:#}"));
-            }
-        }
-        Ok(Some(_)) => {}
-        Ok(None) => owner.error("The desktop supervisor is no longer available."),
-        Err(e) => owner.error(&format!("Could not read the current exit preference: {e:#}")),
     }
 }
 
@@ -309,7 +325,12 @@ pub fn run(config: PathBuf, launch_override: Option<bool>, separate: bool) -> Re
             } else { Ok(()) }
         } else if result == WAIT_OBJECT_0 + 1 || result == WAIT_OBJECT_0 + 2 { Ok(()) }
         else { Err(std::io::Error::last_os_error().into()) };
-        if result != WAIT_OBJECT_0 + 2 { unsafe { PostMessageW(window as HWND, DONE, 0, 0); } }
+        if result != WAIT_OBJECT_0 + 2 {
+            if let Err(error) = crate::desktop::notify_window(window as HWND, DONE, 0) {
+                // The outer loop also waits directly for this worker to exit.
+                return outcome.and(Err(error.context("notify tray of supervisor completion")));
+            }
+        }
         outcome
     })?;
     let result = (|| -> Result<()> {
@@ -319,8 +340,9 @@ pub fn run(config: PathBuf, launch_override: Option<bool>, separate: bool) -> Re
         let mut record = &tray_lock;
         writeln!(record, "{}", std::process::id())?;
         record.flush()?;
+        let mut task: Option<ControlTask> = None;
         let launch = launch_override.unwrap_or(!cold || preferences.open_dashboard_on_launch);
-        if launch && !crate::desktop::browser_suppressed() { open(&owner, &endpoint, None); }
+        if launch && !crate::desktop::browser_suppressed() { open(&owner, &endpoint, None, &mut task); }
         let mut result = Ok(());
         let mut msg: MSG = unsafe { zeroed() };
         loop {
@@ -329,25 +351,50 @@ pub fn run(config: PathBuf, launch_override: Option<bool>, separate: bool) -> Re
             if pending & 4 != 0 {
                 if let Err(e) = owner.add_icon() { result = Err(e.context("restore notification icon")); break; }
             }
-            let status = unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) };
-            if status <= 0 {
-                if status < 0 { result = Err(std::io::Error::last_os_error().into()); }
-                break;
+            let handles = [watcher.as_raw_handle(), task.as_ref().map(|t| t.as_raw_handle()).unwrap_or(null_mut())];
+            match crate::desktop::wait_for_input(&handles[..if task.is_some() { 2 } else { 1 }]) {
+                Ok(Some(0)) => break,
+                Ok(Some(1)) => {
+                    let reply = task.take().expect("completed tray control worker").join()
+                        .map_err(|_| anyhow::anyhow!("tray control worker panicked")).and_then(|r| r);
+                    if watcher.is_finished() || PENDING.with(|p| p.get() & 2 != 0) { break; }
+                    match reply {
+                        Ok(ControlReply::Preferences(Some(p))) => {
+                            if owner.confirm_exit(p.stop_managed_on_exit)
+                                && !watcher.is_finished() && !PENDING.with(|p| p.get() & 2 != 0) {
+                                request_control(&owner, &endpoint, Control::Quit(p.stop_managed_on_exit), &mut task);
+                            }
+                        }
+                        Ok(ControlReply::Preferences(None)) => owner.error("The desktop supervisor is no longer available."),
+                        Ok(ControlReply::Quit | ControlReply::BrowserFailure) => {}
+                        Err(error) => owner.error(&format!("Process Monitor request failed: {error:#}")),
+                    }
+                    continue;
+                }
+                Ok(None) => {}
+                Ok(Some(_)) => unreachable!("unexpected native wait index"),
+                Err(error) => { result = Err(error); break; }
             }
+            if unsafe { PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) } == 0 { continue; }
+            if msg.message == WM_QUIT { break; }
             if msg.hwnd == owner.hwnd {
                 match msg.message {
                     DONE => break,
                     RECREATE => { if let Err(e) = owner.add_icon() { result = Err(e); break; } continue; }
-                    OPEN => { open(&owner, &endpoint, None); continue; }
-                    CLOSE_TRAY => { request_exit(&owner, &endpoint); continue; }
+                    OPEN => {
+                        if task.is_none() { open(&owner, &endpoint, None, &mut task); }
+                        continue;
+                    }
+                    CLOSE_TRAY => { request_control(&owner, &endpoint, Control::Preferences, &mut task); continue; }
                     MENU => {
+                        if task.is_some() { continue; }
                         let selected = owner.menu(msg.wParam);
                         // A supervisor exit may have cancelled the nested native
                         // menu pump. Do not execute a stale menu action afterward.
-                        if PENDING.with(|p| p.get() & 2 != 0) { continue; }
+                        if watcher.is_finished() || PENDING.with(|p| p.get() & 2 != 0) { continue; }
                         match selected {
-                            Ok(4) => request_exit(&owner, &endpoint),
-                            Ok(id @ 1..=3) => open(&owner, &endpoint, match id { 2 => Some("settings"), 3 => Some("diagnostics"), _ => None }),
+                            Ok(4) => request_control(&owner, &endpoint, Control::Preferences, &mut task),
+                            Ok(id @ 1..=3) => open(&owner, &endpoint, match id { 2 => Some("settings"), 3 => Some("diagnostics"), _ => None }, &mut task),
                             Err(e) => owner.error(&format!("Could not open tray menu: {e:#}")),
                             _ => {}
                         }
@@ -358,6 +405,9 @@ pub fn run(config: PathBuf, launch_override: Option<bool>, separate: bool) -> Re
             }
             unsafe { TranslateMessage(&msg); DispatchMessageW(&msg); }
         }
+        // A bounded in-flight request may finish independently; no worker
+        // owns the HWND or the tray lock. Do not block native teardown on it.
+        drop(task);
         result
     })();
     cancel.signal()?;
