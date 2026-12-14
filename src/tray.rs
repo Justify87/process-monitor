@@ -229,15 +229,15 @@ fn acquire_activation(config: &std::path::Path, launch_override: Option<bool>) -
         match crate::config::acquire_tray(config) {
             Ok(lock) => return Ok(Some(lock)),
             Err(e) if crate::is_locked(&e) => {
-                if let Ok((url, _process)) = crate::config::read_owned_endpoint(config) {
+                if crate::config::tray_published(config) && let Ok((url, _process)) = crate::config::read_owned_endpoint(config) {
                     // A confirmed detach has already committed the old tray to
                     // exit. Never mistake its still-held lock for a live client.
                     let live = match owner_preferences(&url) {
-                        Ok(OwnerPreferences::Desktop(_)) => !ExitWaiter::open(&url)?.signaled()?,
+                        Ok(OwnerPreferences::Desktop(_)) => ExitWaiter::open(&url).and_then(|event| event.signaled()).is_ok_and(|signaled| !signaled),
                         Ok(OwnerPreferences::Other) => true,
                         Ok(OwnerPreferences::Stopping) | Err(_) => false,
                     };
-                    if live {
+                    if live && crate::config::tray_published(config) {
                         if launch_override != Some(false) && !crate::desktop::browser_suppressed() {
                             crate::desktop::open_browser(&url)?;
                         }
@@ -282,8 +282,10 @@ fn activate(config: &std::path::Path, separate: bool) -> Result<Option<(String, 
                     match owner_preferences(&endpoint) {
                         Ok(OwnerPreferences::Desktop(_) | OwnerPreferences::Other) =>
                             return Ok(Some((endpoint, handle, false, TrayWindow::create()?))),
-                        Ok(OwnerPreferences::Stopping) => {}
-                        Err(error) => return Err(error),
+                        // A disappearing listener is not proof of a free
+                        // owner. Recheck the exclusive lock until the bounded
+                        // activation deadline, then return an actionable error.
+                        Ok(OwnerPreferences::Stopping) | Err(_) => {},
                     }
                 }
             }
@@ -376,7 +378,7 @@ pub fn run(config: PathBuf, launch_override: Option<bool>, separate: bool) -> Re
                 Err(error) => { result = Err(error); break; }
             }
             if unsafe { PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) } == 0 { continue; }
-            if msg.message == WM_QUIT { break; }
+            if msg.message == WM_QUIT || watcher.is_finished() || PENDING.with(|p| p.get() & 2 != 0) { break; }
             if msg.hwnd == owner.hwnd {
                 match msg.message {
                     DONE => break,
@@ -410,8 +412,10 @@ pub fn run(config: PathBuf, launch_override: Option<bool>, separate: bool) -> Re
         drop(task);
         result
     })();
+    // Withdraw readiness before joining the watcher. Keep the actual lock
+    // held until the native tray window and owned handles are torn down.
+    let unpublish = tray_lock.set_len(0);
     cancel.signal()?;
     let worker = watcher.join().map_err(|_| anyhow::anyhow!("tray lifecycle watcher panicked"))?;
-    tray_lock.set_len(0)?;
-    result.and(worker)
+    result.and(worker).and(unpublish.map_err(Into::into))
 }
