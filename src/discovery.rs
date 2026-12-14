@@ -3,7 +3,7 @@ use anyhow::{Result, ensure, Context};
 use serde::{Deserialize, Serialize};
 use std::{path::{Path, PathBuf}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}, os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle}};
 use windows::{core::{BSTR, PCWSTR, w}, Win32::System::{Com::*, Rpc::{RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE}, Variant::VARIANT, Wmi::*}};
-use windows_sys::Win32::{Foundation::FILETIME, System::Threading::{OpenProcess, GetProcessTimes, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION, ProcessIdToSessionId, WaitForSingleObject}, UI::Shell::CommandLineToArgvW};
+use windows_sys::Win32::{Foundation::FILETIME, System::Threading::{OpenProcess, GetProcessTimes, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION, WaitForSingleObject}, System::RemoteDesktop::ProcessIdToSessionId, UI::Shell::CommandLineToArgvW};
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -65,12 +65,12 @@ pub struct Process {
     pub created: u64,
     pub executable: Option<PathBuf>,
     pub name: String,
+    pub same_user: Option<bool>,
     pub arguments: Option<Vec<String>>,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct Candidate {
     pub pid: u32,
-    pub created: u64,
     pub profile: Profile,
     pub managed: bool,
 }
@@ -108,6 +108,26 @@ pub fn conflicts(a: &crate::config::ProcessConfig, b: &crate::config::ProcessCon
     let b = keys(b);
     keys(a).iter().any(|k| b.contains(k))
 }
+static LEASES: std::sync::Mutex<Vec<(u64,crate::config::ProcessConfig)>> = std::sync::Mutex::new(Vec::new());
+static NEXT_LEASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+pub struct Lease(u64);
+impl Lease {
+    pub fn acquire(p: &crate::config::ProcessConfig) -> Option<Self> {
+        let mut leases=LEASES.lock().ok()?;
+        if p.detection.prevent_duplicates && leases.iter().any(|(_,other)| conflicts(p,other)) { return None; }
+        let id=NEXT_LEASE.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+        leases.push((id,p.clone()));
+        Some(Self(id))
+    }
+    pub fn update(&self,p:&crate::config::ProcessConfig) {
+        if let Ok(mut leases)=LEASES.lock() {
+            if let Some((_,old))=leases.iter_mut().find(|(id,_)|*id==self.0) { *old=p.clone(); }
+        }
+    }
+}
+impl Drop for Lease {
+    fn drop(&mut self) { if let Ok(mut leases)=LEASES.lock() { leases.retain(|(id,_)|*id!=self.0); } }
+}
 pub fn evaluate(p: &crate::config::ProcessConfig, rows: &[Process]) -> Report {
     if !p.detection.prevent_duplicates { return Report::new(Outcome::Disabled, vec![]); }
     let (path, args, exact) = if let Some(profile) = &p.detection.profile {
@@ -120,7 +140,7 @@ pub fn evaluate(p: &crate::config::ProcessConfig, rows: &[Process]) -> Report {
     let mut found = Vec::new();
     let mut possible = Vec::new();
     for row in rows {
-        if row.pid == std::process::id() { continue; }
+        if row.pid == std::process::id() || row.same_user == Some(false) { continue; }
         let path_matches = match &row.executable {
             Some(exe) => same_path(path, exe),
             None => {
@@ -129,24 +149,38 @@ pub fn evaluate(p: &crate::config::ProcessConfig, rows: &[Process]) -> Report {
             }
         };
         if !path_matches { continue; }
+        if row.same_user != Some(true) || row.created == 0 { possible.push(row.pid); continue; }
         // A shared interpreter or an identical relative invocation cannot establish
         // working-directory identity. Confirmed profiles are explicit user intent.
-        if exact && args.is_empty() && row.arguments.as_ref().is_some_and(|a| a.is_empty()) {
+        if exact && args.is_empty() && !interpreter(path) && row.arguments.as_ref().is_some_and(|a| a.is_empty()) {
             found.push(row.pid);
         } else if let Some(actual) = &row.arguments {
             let matched = if exact { actual.len() == args.len() && contiguous(args, actual) } else { contiguous(args, actual) };
-            if matched { found.push(row.pid); }
+            if matched {
+                // Relative entry points and modules on a shared interpreter may
+                // describe distinct applications in different working directories.
+                if interpreter(path) && !args.iter().any(|a| Path::new(a).is_absolute()) {
+                    possible.push(row.pid);
+                } else { found.push(row.pid); }
+            }
         } else { possible.push(row.pid); }
     }
     if !found.is_empty() { Report::new(Outcome::External, found) }
     else if !possible.is_empty() { Report::new(Outcome::Ambiguous, possible) }
     else { Report::new(Outcome::Clear, vec![]) }
 }
+fn interpreter(path: &Path) -> bool {
+    let name = path.file_stem().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+    ["python","node","java","cmd","powershell","pwsh","ruby","php","dotnet"].iter().any(|n|name.starts_with(n))
+}
+pub fn needs_scan(p: &crate::config::ProcessConfig) -> bool {
+    p.detection.prevent_duplicates && (exe_config(p) || p.detection.profile.is_some())
+}
 pub fn check(p: &crate::config::ProcessConfig) -> Report {
     if !p.detection.prevent_duplicates || (!exe_config(p) && p.detection.profile.is_none()) {
         return evaluate(p, &[]);
     }
-    match snapshot() {
+    match bounded_snapshot() {
         Ok(rows) => evaluate(p, &rows),
         Err(_) => Report::new(Outcome::Unavailable, vec![]),
     }
@@ -202,8 +236,40 @@ fn parse_command_line(s: &str) -> Option<Vec<String>> {
     unsafe { LocalFree(argv.cast()); }
     Some(args)
 }
-pub fn snapshot() -> Result<Vec<Process>> {
+fn owner(h: windows_sys::Win32::Foundation::HANDLE) -> Option<String> {
+    use windows_sys::Win32::{Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER}, System::Threading::OpenProcessToken};
+    let mut token = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(h, TOKEN_QUERY, &mut token) } == 0 { return None; }
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    let mut len = 0;
+    unsafe { GetTokenInformation(token.as_raw_handle(),TokenUser,std::ptr::null_mut(),0,&mut len); }
+    if len == 0 || len > 65536 { return None; }
+    let mut buf = vec![0usize;(len as usize).div_ceil(std::mem::size_of::<usize>())];
+    if unsafe { GetTokenInformation(token.as_raw_handle(),TokenUser,buf.as_mut_ptr().cast(),len,&mut len) } == 0 { return None; }
+    let user = unsafe { &*buf.as_ptr().cast::<TOKEN_USER>() };
+    crate::service_security::sid_string(user.User.Sid).ok()
+}
+
+// A WMI provider may block even during ConnectServer. Never let a read-only
+// snapshot hold a manager worker or HTTP request indefinitely. Bound both the
+// caller wait and the count of outstanding native calls; no persistent thread.
+static SCANS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+struct ScanPermit;
+impl Drop for ScanPermit { fn drop(&mut self) { SCANS.fetch_sub(1,std::sync::atomic::Ordering::AcqRel); } }
+pub fn bounded_snapshot() -> Result<Vec<Process>> {
+    use std::sync::atomic::Ordering;
+    SCANS.try_update(Ordering::AcqRel,Ordering::Acquire,|n|(n<16).then_some(n+1)).map_err(|_|anyhow::anyhow!("process discovery is busy"))?;
+    let permit=ScanPermit;
+    let (tx,rx)=std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new().name("process-discovery".into()).spawn(move||{
+        let _permit=permit;
+        let _=tx.send(snapshot());
+    })?;
+    rx.recv_timeout(Duration::from_secs(6)).context("process discovery timed out")?
+}
+fn snapshot() -> Result<Vec<Process>> {
     let own_session = session(std::process::id())?;
+    let own_user = owner(unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() }).context("cannot identify monitor user")?;
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()?; }
     let _com = Com;
     let locator: IWbemLocator = unsafe { CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)? };
@@ -231,13 +297,15 @@ pub fn snapshot() -> Result<Vec<Process>> {
         let command = string(&o,w!("CommandLine"));
         // Requery the native identity while the process is still alive. The
         // WMI creation time is checked by matching its microsecond timestamp.
-        let Some((_h,created,exe)) = live(pid) else {
-            rows.push(Process { pid, created:0, executable:image, name, arguments:None });
+        let Some((h,created,exe)) = live(pid) else {
+            rows.push(Process { pid, created:0, executable:image, name, same_user:None, arguments:None });
             continue;
         };
-        let trusted = image.as_ref().is_some_and(|p|same_path(p,&exe))
+        let same_user = owner(h.as_raw_handle()).map(|sid| sid == own_user);
+        if same_user == Some(false) { continue; }
+        let trusted = same_user == Some(true) && session(pid).ok()==Some(own_session) && image.as_ref().is_some_and(|p|same_path(p,&exe))
             && creation.as_deref().is_some_and(|s| creation_matches(s,created));
-        rows.push(Process { pid, created, executable:Some(exe), name, arguments:if trusted { command.as_deref().and_then(parse_command_line) } else { None } });
+        rows.push(Process { pid, created, executable:Some(exe), name, same_user, arguments:if trusted { command.as_deref().and_then(parse_command_line) } else { None } });
     }
     Ok(rows)
 }
@@ -252,12 +320,12 @@ fn creation_matches(s: &str, filetime: u64) -> bool {
     let mut ft:FILETIME=unsafe{std::mem::zeroed()};
     if unsafe { SystemTimeToFileTime(&st,&mut ft) }==0 { return false; }
     let ticks = ((u64::from(ft.dwHighDateTime)<<32)|u64::from(ft.dwLowDateTime)) as i128 + i128::from(us)*10 - sign*i128::from(off)*600_000_000;
-    (ticks-i128::from(filetime)).abs()<10
+    (ticks-i128::from(filetime)).abs() < if us == 0 { 10_000 } else { 10 }
 }
 pub fn suggested(row: &Process, managed: bool) -> Option<Candidate> {
     let exe = row.executable.clone()?;
     let args = row.arguments.as_ref()?;
-    if row.created == 0 { return None; }
+    if row.created == 0 || row.same_user != Some(true) { return None; }
     // Suggest entry points only; never export the raw command line or environment.
     let mut selector = Vec::new();
     if let Some(i)=args.iter().position(|a| a=="-m") {
@@ -269,9 +337,8 @@ pub fn suggested(row: &Process, managed: bool) -> Option<Candidate> {
         }
     }
     // Generic interpreters with no entry point are not suitable for auto-learning.
-    let name=exe.file_stem()?.to_string_lossy().to_ascii_lowercase();
-    if selector.is_empty() && ["python","node","java","cmd","powershell","pwsh","ruby","php","dotnet"].iter().any(|n|name.starts_with(n)) { return None; }
-    Some(Candidate { pid:row.pid,created:row.created,profile:Profile{executable:exe,arguments:selector},managed })
+    if selector.is_empty() && interpreter(&exe) { return None; }
+    Some(Candidate { pid:row.pid,profile:Profile{executable:exe,arguments:selector},managed })
 }
 
 #[cfg(test)]

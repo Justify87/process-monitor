@@ -154,6 +154,11 @@ impl Job {
         Ok(Self { handle, root, pid: info.dwProcessId, _terminal: terminal })
     }
 
+    pub fn owns(&self, pid: u32, created: u64) -> bool {
+        let Some((process, actual, _)) = crate::discovery::live(pid) else { return false; };
+        let mut member = 0;
+        actual == created && unsafe { IsProcessInJob(process.as_raw_handle(), self.handle.as_raw_handle(), &mut member) } != 0 && member != 0
+    }
     pub fn active(&self) -> io::Result<u32> {
         let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { zeroed() };
         unsafe { check(QueryInformationJobObject(self.handle.as_raw_handle(), JobObjectBasicAccountingInformation, (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(), size_of_val(&info) as u32, null_mut()))?; }

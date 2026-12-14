@@ -1,4 +1,4 @@
-use crate::{config::ProcessConfig, job::Job};
+use crate::{config::ProcessConfig, job::Job, discovery::{self, Report, Outcome}};
 use serde::Serialize;
 use std::{path::PathBuf, time::{Duration, Instant},
     sync::{Arc, Mutex, atomic::{AtomicBool, AtomicUsize, Ordering}},
@@ -24,8 +24,9 @@ impl LifecyclePermit {
 impl Drop for LifecyclePermit {
     fn drop(&mut self) { LIFECYCLE_WORKERS.fetch_sub(1, Ordering::AcqRel); }
 }
+enum LaunchResult { Started(Job, Report), Blocked(Report) }
 enum Worker {
-    Launch { task: JoinHandle<anyhow::Result<Job>>, cancel: Arc<AtomicBool> },
+    Launch { task: JoinHandle<anyhow::Result<LaunchResult>>, cancel: Arc<AtomicBool> },
     Close(JoinHandle<()>),
 }
 impl Worker {
@@ -47,6 +48,7 @@ pub struct Snapshot {
     autorestart: bool,
     retries: u8,
     editable: bool,
+    detection: Option<Report>,
 }
 
 pub struct Entry {
@@ -67,12 +69,14 @@ pub struct Entry {
     active: Option<u32>,
     pid: Option<u32>,
     service: bool,
+    lease: Option<discovery::Lease>,
+    detection: Option<Report>,
 }
 
 impl Entry {
     pub fn new(config: ProcessConfig, history: Arc<crate::history::History>) -> Self {
         let desired = config.autostart;
-        let mut e = Self { config, history, output:crate::terminal::output(), job:None, worker:None, phase:Phase::Stopped, started:None, pending:None, desired, stopping:false, retries:0, exit:None, error:None, observation_error:None, active:Some(0), pid:None, service:false };
+        let mut e = Self { config, history, output:crate::terminal::output(), job:None, worker:None, phase:Phase::Stopped, started:None, pending:None, desired, stopping:false, retries:0, exit:None, error:None, observation_error:None, active:Some(0), pid:None, service:false, lease:None, detection:None };
         if desired { e.pending = Some(Instant::now()); e.phase = Phase::RestartWait; }
         e
     }
@@ -82,6 +86,20 @@ impl Entry {
         self.output.subscribe()
     }
     pub fn config(&self) -> &ProcessConfig { &self.config }
+    pub fn same_workload(&self, config: &ProcessConfig) -> bool {
+        let mut old=self.config.clone(); old.detection=config.detection.clone();
+        old==*config
+    }
+    pub fn update_detection(&mut self, config: ProcessConfig) {
+        // Never mutate the launch contract of an owned generation.
+        self.config=config;
+        self.detection=None;
+        if let Some(lease)=&self.lease { lease.update(&self.config); }
+    }
+    pub fn owns(&self, row: &discovery::Process) -> bool {
+        self.job.as_ref().is_some_and(|j|j.owns(row.pid,row.created))
+    }
+    pub fn set_detection(&mut self, report: Report) { self.detection=Some(report); }
     pub fn editable(&self) -> bool { !self.has_job() && self.pending.is_none() }
     pub fn new_idle(config: ProcessConfig, history: Arc<crate::history::History>) -> Self {
         let mut entry = Self::new(config, history);
@@ -102,6 +120,7 @@ impl Entry {
         }
     }
     fn launch_failed(&mut self, e: anyhow::Error) {
+        self.lease = None;
         if self.stopping {
             self.complete_generation(Instant::now());
         } else {
@@ -118,6 +137,12 @@ impl Entry {
             self.phase = Phase::Starting;
             return;
         };
+        let Some(lease)=discovery::Lease::acquire(&self.config) else {
+            self.blocked(Report::new(Outcome::Ambiguous, vec![]));
+            return;
+        };
+        self.lease=Some(lease);
+        self.detection=None;
         self.pending = None;
         self.stopping = false;
         self.error = None;
@@ -135,6 +160,9 @@ impl Entry {
             let _permit = permit;
             let _guards = if service { crate::service_security::workload(&config)? } else { Vec::new() };
             anyhow::ensure!(!cancelled.load(Ordering::Acquire), "launch cancelled");
+            let report=discovery::check(&config);
+            anyhow::ensure!(!cancelled.load(Ordering::Acquire), "launch cancelled");
+            if report.blocked() { return Ok(LaunchResult::Blocked(report)); }
             let job = Job::launch(&config, &history, updates)?;
             if cancelled.load(Ordering::Acquire) {
                 let _ = job.stop();
@@ -143,13 +171,24 @@ impl Entry {
                 drop(job);
                 anyhow::bail!("launch cancelled");
             }
-            Ok(job)
+            Ok(LaunchResult::Started(job, report))
         }) {
             Ok(task) => self.worker = Some(Worker::Launch { task, cancel }),
             Err(e) => self.launch_failed(e.into()),
         }
     }
+    fn blocked(&mut self, report: Report) {
+        self.lease=None;
+        self.pending=None;
+        self.desired=false;
+        self.stopping=false;
+        self.phase=Phase::Stopped;
+        self.error=Some(report.message().into());
+        self.detection=Some(report);
+    }
     fn complete_generation(&mut self, now: Instant) {
+        self.lease=None;
+        self.detection=None;
         self.started = None;
         self.pid = None;
         self.active = Some(0);
@@ -188,7 +227,13 @@ impl Entry {
         if let Some(worker) = self.worker.take() {
             match worker {
                 Worker::Launch { task, .. } => match task.join() {
-                    Ok(Ok(job)) => {
+                    Ok(Ok(LaunchResult::Blocked(report))) => {
+                        if self.stopping { self.complete_generation(now); }
+                        else { self.blocked(report); }
+                        return;
+                    }
+                    Ok(Ok(LaunchResult::Started(job, report))) => {
+                        self.detection=Some(report);
                         self.pid = Some(job.pid);
                         self.active = None;
                         self.job = Some(job);
@@ -208,6 +253,7 @@ impl Entry {
                     }
                     Ok(Err(e)) => { self.launch_failed(e); return; }
                     Err(_) => {
+                        self.lease=None;
                         self.error = Some("native launch worker panicked".into());
                         self.desired = false;
                         self.pending = None;
@@ -218,6 +264,7 @@ impl Entry {
                 },
                 Worker::Close(task) => {
                     if task.join().is_err() {
+                        self.lease=None;
                         self.error = Some("native terminal cleanup worker panicked".into());
                         self.desired = false;
                         self.pending = None;
@@ -287,6 +334,7 @@ impl Entry {
                 self.pending = None;
                 self.retries = 0;
                 self.error = None;
+                self.detection=None;
                 if let Some(worker) = &self.worker {
                     if let Worker::Launch { cancel, .. } = worker {
                         cancel.store(true, Ordering::Release);
@@ -320,7 +368,7 @@ impl Entry {
             root_pid:self.pid, active_processes:self.active,
             uptime_seconds:self.started.map(|s| s.elapsed().as_secs()),
             last_exit:self.exit, error:self.observation_error.clone().or_else(|| self.error.clone()), autorestart:self.config.autorestart,
-            retries:self.retries, editable:self.editable(),
+            retries:self.retries, editable:self.editable(), detection:self.detection.clone(),
         }
     }
 }
