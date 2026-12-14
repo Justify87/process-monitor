@@ -237,7 +237,8 @@ def recovery_case(exe):
     title="Process Monitor — configuration recovery"
     def dialog(label,prompt=title):
         def find():
-            require(process.poll() is None,"recovery process exited before native dialog")
+            code=process.poll()
+            require(code is None, f"recovery process exited before {prompt!r}: code={code}, original_preserved={config.read_bytes()==original}, backups={len(list(root.glob('config.invalid-*.toml')))}")
             hwnd=find_window("#32770",prompt)
             if hwnd and visible(hwnd) and window_identity(hwnd)["pid"]==process.pid:
                 return hwnd
@@ -333,8 +334,9 @@ def recovery_case(exe):
             require(running()["root_pid"]==workload["root_pid"],"detach replaced native workload")
             outcome=[]
             def picker_request():
-                try: outcome.append(api("/api/picker/file","POST",timeout=20))
-                except OSError as error: outcome.append(type(error).__name__)
+                try: outcome.append(("reply",api("/api/picker/file","POST",timeout=20)))
+                except urllib.error.HTTPError as error: outcome.append(("status",error.code))
+                except OSError as error: outcome.append(("transport",type(error).__name__))
             picker_thread=threading.Thread(target=picker_request,daemon=True)
             picker_thread.start()
             def picker_window():
@@ -352,7 +354,8 @@ def recovery_case(exe):
             require(owner_exit_code(supervisor_handle,C.byref(code)) and code.value==0,"detached supervisor failed to exit cleanly")
             require(not visible(picker) and (root/"monitor.lock").read_bytes()==b"","native picker or endpoint survived shutdown")
             picker_thread.join(5)
-            require(not picker_thread.is_alive() and bool(outcome),"picker request did not complete on shutdown")
+            require(not picker_thread.is_alive() and outcome in ([("status",503)],[("reply",{"path":None})]),
+                    f"picker request did not terminate with a defined shutdown response: {outcome}")
             print("Actual detached picker and automatic shutdown after last workload verified",flush=True)
         finally:
             if wait_owner(supervisor_handle,0)==258:
