@@ -2,7 +2,7 @@
 //! arbitrary path access, or UI dependencies in foreground/service mode.
 use anyhow::{Context, Result, ensure};
 use std::{cell::Cell, ffi::{c_void, OsString}, os::windows::ffi::OsStringExt,
-    path::PathBuf, ptr::null_mut, sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}, mpsc}};
+    path::PathBuf, ptr::null_mut, sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}, Mutex}};
 use tokio::sync::{Semaphore, OwnedSemaphorePermit, oneshot};
 use windows_sys::{core::GUID, Win32::{
     Foundation::HWND, System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER},
@@ -31,14 +31,22 @@ pub struct Request {
 #[derive(Clone)]
 pub struct Client {
     hwnd: usize,
-    tx: mpsc::Sender<Request>,
+    inbox: Arc<Mutex<Option<Request>>>,
     sequence: Arc<AtomicUsize>,
     one: Arc<Semaphore>,
 }
-pub fn channel(hwnd: usize) -> (Client, mpsc::Receiver<Request>) {
-    let (tx, rx) = mpsc::channel();
-    (Client { hwnd, tx, sequence: Arc::new(AtomicUsize::new(1)),
-        one: Arc::new(Semaphore::new(1)) }, rx)
+pub struct Inbox(Arc<Mutex<Option<Request>>>);
+impl Inbox {
+    pub fn take(&self) -> Option<Request> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+pub fn channel(hwnd: usize) -> (Client, Inbox) {
+    // At most one native interaction is admitted. A single slot lets a failed
+    // notification withdraw its unconsumed request and release the permit.
+    let inbox = Arc::new(Mutex::new(None));
+    (Client { hwnd, inbox: inbox.clone(), sequence: Arc::new(AtomicUsize::new(1)),
+        one: Arc::new(Semaphore::new(1)) }, Inbox(inbox))
 }
 struct Cancellation { hwnd: usize, id: usize, cancelled: Arc<AtomicBool>, armed: bool }
 impl Drop for Cancellation {
@@ -63,8 +71,15 @@ impl Client {
         let (reply, result) = oneshot::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let mut cancel = Cancellation { hwnd: self.hwnd, id, cancelled: cancelled.clone(), armed: true };
-        self.tx.send(Request { id, kind, reply, cancelled, _permit: permit }).map_err(|_| Error::Unavailable)?;
+        {
+            let mut slot = self.inbox.lock().map_err(|_| Error::Unavailable)?;
+            if slot.is_some() { return Err(Error::Busy); }
+            *slot = Some(Request { id, kind, reply, cancelled, _permit: permit });
+        }
         if let Err(error) = crate::desktop::notify_window(self.hwnd as HWND, REQUEST, 0) {
+            cancel.cancelled.store(true, Ordering::Release);
+            let mut slot = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref().is_some_and(|request| request.id == id) { slot.take(); }
             tracing::error!(%error, "could not wake native picker owner");
             return Err(Error::Unavailable);
         }
