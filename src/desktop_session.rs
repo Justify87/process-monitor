@@ -92,7 +92,14 @@ pub fn request_exit(url: &str, stop: bool) -> Result<()> {
     post(url, &format!("/api/quit?stop_managed_on_exit={stop}"))
 }
 
-pub fn request_attach(url: &str) -> Result<()> { post(url, "/api/desktop/attach") }
+pub fn request_attach(url: &str) -> Result<bool> {
+    let (status, _) = request(url, "POST", "/api/desktop/attach", false)?;
+    match status {
+        202 => Ok(true),
+        503 => Ok(false),
+        _ => anyhow::bail!("Desktop attachment rejected (HTTP {status})."),
+    }
+}
 
 pub fn report_browser_failure(url: &str) -> Result<()> { post(url, "/api/desktop/browser-failure") }
 
