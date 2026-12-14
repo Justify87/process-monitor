@@ -653,12 +653,12 @@ def protected_service_smoke(exe):
         check("LOCAL SERVICE" in acl_data.upper() and not any(x in acl_data.upper() for x in
               ("EVERYONE:","AUTHENTICATED USERS:","BUILTIN\\USERS:")),"service data ACL is not private")
         failed(image,"install-service",source)
-        def api(path,method="GET",body=None,credential=token):
+        def api(path,method="GET",body=None,credential=token,timeout=4):
             headers={"Authorization":"Bearer "+credential}
             if body is not None:headers["Content-Type"]="application/json"
             req=urllib.request.Request(f"http://127.0.0.1:{fixed_port}"+path,headers=headers,
                 data=None if body is None else json.dumps(body).encode(),method=method)
-            with urllib.request.urlopen(req,timeout=4) as response:return json.load(response)
+            with urllib.request.urlopen(req,timeout=timeout) as response:return json.load(response)
         def child():
             item=api("/api/processes")[0]
             return item if item.get("active_processes",0) and item.get("phase")=="running" else None
@@ -666,6 +666,11 @@ def protected_service_smoke(exe):
         wait(lambda:service_state()==4)
         wait(child)
         initial_child=wait(owned_child)
+        candidates=api("/api/processes/child/detection-candidates",timeout=8)
+        check(any(c["managed"] and Path(c["profile"]["executable"])==staged/child_name for c in candidates),
+              "LocalService could not learn its verified owned child")
+        check(all(c["managed"] for c in candidates),"service learning exposed unmanaged process")
+        print("AIIP: actual LocalService owned-child learning and isolation verified")
         with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{fixed_port}/api/processes/child/console",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
             terminal_data(response,b"SERVICE_CONPTY_READY")
         try:api("/api/settings",credential=tomllib.loads(source.read_text(encoding="utf-8"))["token"])
