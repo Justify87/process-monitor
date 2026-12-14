@@ -70,7 +70,16 @@ pub struct History {
     catalog: Mutex<Catalog>,
     admission: Mutex<()>,
     #[cfg(test)]
-    recorder_stall: Mutex<Option<(String, std::sync::mpsc::Sender<()>)>>,
+    recorder_stall: Mutex<Option<RecorderStall>>,
+}
+
+// Test-only rendezvous at the recorder's first write boundary. The release
+// sender is owned by the test; dropping it on unwind also releases the worker.
+#[cfg(test)]
+struct RecorderStall {
+    app: String,
+    entered: std::sync::mpsc::Sender<std::time::Instant>,
+    release: std::sync::mpsc::Receiver<()>,
 }
 
 fn valid_session(id: &str) -> bool {
@@ -179,20 +188,27 @@ impl History {
         history
     }
     #[cfg(test)]
-    pub(crate) fn stall_recording_for_test(&self, app: &str) -> std::sync::mpsc::Receiver<()> {
+    pub(crate) fn stall_recording_for_test(&self, app: &str)
+        -> (std::sync::mpsc::Receiver<std::time::Instant>, std::sync::mpsc::Sender<()>) {
         let (entered, observed) = std::sync::mpsc::channel();
-        *self.recorder_stall.lock().unwrap() = Some((app.to_owned(), entered));
-        observed
+        let (release, wait) = std::sync::mpsc::channel();
+        let mut slot = self.recorder_stall.lock().unwrap();
+        assert!(slot.is_none(), "recorder test gate already armed");
+        *slot = Some(RecorderStall { app: app.to_owned(), entered, release: wait });
+        (observed, release)
     }
     #[cfg(test)]
     pub(crate) fn apply_test_recorder_stall(&self, app: &str) {
         let stall = {
             let mut slot = self.recorder_stall.lock().unwrap();
-            if slot.as_ref().is_some_and(|(id, _)| id == app) { slot.take() } else { None }
+            if slot.as_ref().is_some_and(|gate| gate.app == app) { slot.take() } else { None }
         };
-        if let Some((_, entered)) = stall {
-            let _ = entered.send(());
-            std::thread::sleep(std::time::Duration::from_secs(5));
+        // Do not hold the catalog, admission or fixture mutex while blocked.
+        // Entry acknowledgement is not proof of native process readiness.
+        if let Some(gate) = stall {
+            if gate.entered.send(std::time::Instant::now()).is_ok() {
+                let _ = gate.release.recv();
+            }
         }
     }
     pub fn path(&self, id: &str) -> PathBuf { self.dir(id).join("output.vt") }
