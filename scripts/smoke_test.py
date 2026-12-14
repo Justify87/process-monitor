@@ -892,7 +892,24 @@ def desktop_startup_smoke(exe):
         later=wait(lambda: (raw if b"LIFECYCLE_DETACHED" in (raw:=recorded()) else None))
         check(len(later)>len(initial) and later.startswith(initial),"detached recording lost its original prefix")
         check(session()["id"]==before["id"],"terminal session changed while tray was closed")
-        proc=subprocess.Popen([str(exe),"--login"],env=env)
+        # Hold the exact existing tray ownership lock while the supervisor
+        # is still in confirmed detach, modelling the old tray's final
+        # teardown window. Reopening must wait for ownership, not exit after
+        # mistaking the old lock for an attached client.
+        kernel.CreateFileW.argtypes=[wintypes.LPCWSTR,wintypes.DWORD,wintypes.DWORD,ctypes.c_void_p,wintypes.DWORD,wintypes.DWORD,wintypes.HANDLE]
+        kernel.CreateFileW.restype=wintypes.HANDLE
+        tray_lock=kernel.CreateFileW(str(root/"tray.lock"),0xC0000000,1,None,3,0x80,None)
+        check(tray_lock and tray_lock!=ctypes.c_void_p(-1).value,"cannot hold existing tray lock for activation test")
+        try:
+            proc=subprocess.Popen([str(exe),"--login"],env=env)
+            try:
+                code=proc.wait(timeout=1)
+                raise AssertionError(f"activation exited during confirmed detach/held tray lock: {code}")
+            except subprocess.TimeoutExpired:
+                pass
+            check(alive(supervisor_pid) and alive(pid) and alive(child_pid),"activation contention interrupted the workload")
+        finally:
+            kernel.CloseHandle(tray_lock)
         wait(endpoint)
         check(current()["root_pid"]==pid and fixture_supervisor(root)==(supervisor_pid,supervisor_created),"reattachment restarted a workload")
         # A forced tray-only exit is independent of the supervisor, too.
@@ -908,7 +925,14 @@ def desktop_startup_smoke(exe):
             raise AssertionError("stale confirmation changed lifecycle")
         except urllib.error.HTTPError as error:
             check(error.code==409,"stale confirmation did not fail closed")
-        api(base,token,"/api/quit?stop_managed_on_exit=true","POST")
+        # Keep a real live console response open while shutdown is requested.
+        # The accepted control reply must still be readable and the stream
+        # must not hold the native owner alive indefinitely.
+        request=urllib.request.Request(base+"/api/processes/lifecycle/console",headers={"Authorization":"Bearer "+token})
+        with urllib.request.urlopen(request,timeout=4) as feed:
+            terminal_data(feed,b"LIFECYCLE_DETACHED")
+            check(api(base,token,"/api/quit?stop_managed_on_exit=true","POST") is True,"shutdown acknowledgement missing")
+            feed.read()
         check(proc.wait(timeout=15)==0,"stop-on-exit tray did not exit")
         check(not alive(supervisor_pid) and not alive(pid) and not alive(child_pid),"stop-on-exit left an owned process")
         check((root / "monitor.lock").read_bytes()==b"","shutdown left endpoint published")
