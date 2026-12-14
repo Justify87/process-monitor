@@ -512,6 +512,7 @@ async function openConsole(){
     // incomplete frame together remain below the 1 MiB receive budget.
     const READ_BYTES=256*1024, BATCH_BYTES=256*1024;
     const reader=res.body.getReader({mode:'byob'});
+    let readBuffer=new ArrayBuffer(READ_BYTES);
     let pending=new Uint8Array(0),offset=0n,partial=false,ended=false,statusText='';
     let batch=new Uint8Array(BATCH_BYTES),batchLength=0,renderedOffset=0n;
     let historical=!!session.history;
@@ -539,8 +540,9 @@ async function openConsole(){
     }
     try{
       while(active()){
-        const {value,done}=await reader.read(new Uint8Array(READ_BYTES));
+        const {value,done}=await reader.read(new Uint8Array(readBuffer));
         if(done||!active())break;
+        readBuffer=value.buffer;
         if(pending.length+value.length>1048576)throw new Error('Terminal receive limit exceeded');
         const joined=new Uint8Array(pending.length+value.length);joined.set(pending);joined.set(value,pending.length);pending=joined;
         let pos=0;
@@ -591,7 +593,12 @@ async function openConsole(){
       reader.releaseLock();
     }
     if(active()&&!ended)$('console-status').textContent='Disconnected · reconnect to resume';
-  }catch(e){if(active())$('console-status').textContent='Console unavailable: '+(e.message||String(e));}
+  }catch(e){
+    if(active()){
+      $('console-status').textContent='Console unavailable: '+(e.message||String(e));
+      session.controller.abort();
+    }
+  }
 }
 function updateTerminalZoom(){
   $('console-zoom-reset').textContent=Math.round(terminalFontSize/13*100)+'%';

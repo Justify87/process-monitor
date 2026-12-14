@@ -106,10 +106,12 @@ def measure_replay(page,browser,profiles,partial_id):
             peak=dict(before)
             status=page.locator("#console-status")
             while True:
-                observed=status.evaluate("""e=>({status:e.textContent,complete:e.dataset.replayComplete==='true',
-                    renderedBytes:Number(e.dataset.renderedBytes||0)})""")
-                ready=(observed["complete"] and rows.count()
-                       and ("🚀"+marker) in (rows.text_content(timeout=1000) or ""))
+                observed=status.evaluate("""(e, marker)=>({status:e.textContent,
+                    complete:e.dataset.replayComplete==='true',
+                    renderedBytes:Number(e.dataset.renderedBytes||0),
+                    markerVisible:!!document.querySelector('#console-terminal .xterm-rows')?.textContent.includes(marker)})""",
+                    arg="🚀"+marker)
+                ready=observed["complete"] and observed["markerVisible"]
                 current=sample()
                 for key in ("heap_bytes","working_set_bytes"):
                     peak[key]=max(peak[key],current[key])
@@ -118,7 +120,7 @@ def measure_replay(page,browser,profiles,partial_id):
                 if elapsed>=budget or observed["status"].startswith(("Console unavailable","Disconnected")):
                     evidence=dict(cycle=cycle,bytes=size,seconds=elapsed,budget_seconds=budget,
                         baseline=before,sampled_peak=peak,observed=observed,
-                        marker_visible=bool(ready),passed=False)
+                        passed=False)
                     results.append(evidence)
                     print("Replay failure diagnostics:",json.dumps(evidence),flush=True)
                     page.screenshot(path="desktop-console-replay-failure.png",full_page=True)
