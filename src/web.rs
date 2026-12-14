@@ -769,6 +769,7 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         }).await
     });
     let mut server_finished = false;
+    let mut detach_observation_failed = false;
     if let Err(error) = confirm_ready(&app).await.and_then(|_| {
         anyhow::ensure!(!*stop.borrow(), "shutdown requested during startup");
         ready(&url, open_dashboard_on_launch)
@@ -802,8 +803,19 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
                     // applications and queued restarts have finished.
                     // Failure to observe a notification is not consent to stop.
                     // Keep the original owner available until an explicit exit.
-                    if app.desktop_exit.as_ref().is_some_and(|event| matches!(event.signaled(), Ok(true)))
-                        && state.entries.iter().all(Entry::editable) { stop.send_replace(true); }
+                    if let Some(event) = &app.desktop_exit {
+                        match event.signaled() {
+                            Ok(signaled) => {
+                                detach_observation_failed = false;
+                                if signaled && state.entries.iter().all(Entry::editable) { stop.send_replace(true); }
+                            }
+                            Err(error) if !detach_observation_failed => {
+                                tracing::error!(%error, "desktop detach observation failed; keeping supervisor available");
+                                detach_observation_failed = true;
+                            }
+                            Err(_) => {}
+                        }
+                    }
                 }
             }
         }
