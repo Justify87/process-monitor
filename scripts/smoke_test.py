@@ -282,6 +282,8 @@ time.sleep(180)
             proc=launch_monitor()
             first=running("ping"); listener=running("listener"); wait(listener_ready)
             denied("/api/settings","GET",401,auth=False)
+            denied("/api/desktop/preferences","GET",404)
+            denied("/api/desktop/preferences","GET",401,auth=False)
             denied("/api/settings","GET",403,origin="http://example.org")
             denied("/api/settings","PUT",401,auth=False,body={})
             with urllib.request.urlopen(base+"/",timeout=3) as response: check(b"Process Monitor" in response.read(),"dashboard missing")
@@ -809,6 +811,16 @@ def desktop_startup_smoke(exe):
         # The real login mode is silent without the CI browser opt-out.
         proc = subprocess.Popen([str(exe), "--login"], env=env)
         base, token = wait(endpoint)
+        def preferences():
+            request=urllib.request.Request(base+"/api/desktop/preferences",headers={"Authorization":"Bearer "+token})
+            with urllib.request.urlopen(request,timeout=4) as response:
+                return tomllib.loads(response.read().decode("utf-8"))
+        check(preferences()=={"open_dashboard_on_launch":False,"stop_managed_on_exit":False}, "unexpected desktop preferences")
+        try:
+            urllib.request.urlopen(base+"/api/desktop/preferences",timeout=4)
+            raise AssertionError("desktop preferences accessible without authorization")
+        except urllib.error.HTTPError as error:
+            check(error.code==401,"desktop preferences authorization failed")
         get = lambda: api(base, token, "/api/startup")
         update = lambda on, dash: api(base, token, "/api/startup", "PUT",
             {"enabled": on, "open_dashboard": dash})
@@ -890,6 +902,7 @@ def desktop_startup_smoke(exe):
         wait(endpoint)
         check(current()["root_pid"]==pid and session()["id"]==before["id"],"reattach after forced exit changed generation")
         check(update_policy(True)["stop_managed_on_exit"] is True,"stop policy not persisted")
+        check(preferences()["stop_managed_on_exit"] is True,"desktop preferences did not reflect committed policy")
         try:
             api(base,token,"/api/quit?stop_managed_on_exit=false","POST")
             raise AssertionError("stale confirmation changed lifecycle")
