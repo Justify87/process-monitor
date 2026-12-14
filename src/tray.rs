@@ -190,24 +190,61 @@ fn open(owner: &TrayWindow, url: &str, panel: Option<&str>) {
     }
 }
 
-fn request_exit(owner: &TrayWindow, config: &std::path::Path, endpoint: &str) {
-    match crate::config::Config::load(config) {
-        Ok(config) if owner.confirm_exit(config.stop_managed_on_exit) => {
-            if let Err(e) = crate::desktop_session::request_exit(endpoint, config.stop_managed_on_exit) {
+fn request_exit(owner: &TrayWindow, endpoint: &str) {
+    match crate::desktop_session::preferences(endpoint) {
+        Ok(Some(preferences)) if owner.confirm_exit(preferences.stop_managed_on_exit) => {
+            if let Err(e) = crate::desktop_session::request_exit(endpoint, preferences.stop_managed_on_exit) {
                 owner.error(&format!("Could not exit Process Monitor: {e:#}"));
             }
         }
-        Ok(_) => {}
-        Err(e) => owner.error(&format!("Could not read the saved exit preference: {e:#}")),
+        Ok(Some(_)) => {}
+        Ok(None) => owner.error("The desktop supervisor is no longer available."),
+        Err(e) => owner.error(&format!("Could not read the current exit preference: {e:#}")),
     }
+}
+
+/// A failed endpoint lookup never grants ownership. Only successful acquisition
+/// of the original exclusive lock permits a cold start. A single recheck covers
+/// the old owner finishing shutdown during an explicit activation.
+fn activate(config: &std::path::Path, separate: bool) -> Result<Option<(String, std::os::windows::io::OwnedHandle, bool)>> {
+    use std::process::{Command, Stdio};
+    for attempt in 0..2 {
+        match crate::config::acquire(config) {
+            Ok(lock) => {
+                if !crate::desktop::recover_config(config)? { return Ok(None); }
+                drop(lock);
+                let mut command = Command::new(std::env::current_exe()?);
+                command.arg("--desktop-supervisor");
+                if separate { command.arg("--separate"); }
+                let mut child = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+                    .spawn().context("start background supervisor")?;
+                return match crate::config::existing_owner(config) {
+                    Ok((endpoint, handle)) => Ok(Some((endpoint, handle, true))),
+                    Err(error) => {
+                        let _ = child.try_wait();
+                        Err(error.context("background supervisor did not publish readiness"))
+                    }
+                };
+            }
+            Err(error) if crate::is_locked(&error) => {
+                match crate::config::existing_owner(config) {
+                    Ok((endpoint, handle)) => return Ok(Some((endpoint, handle, false))),
+                    Err(_) if attempt == 0 => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!("bounded desktop activation")
 }
 
 /// The user-visible process owns only the tray and an attachment to the verified
 /// supervisor. Killing this process does not close the supervisor's job handles.
 pub fn run(config: PathBuf, launch_override: Option<bool>, separate: bool) -> Result<()> {
-    use std::{os::windows::io::AsRawHandle, process::{Command, Stdio}, sync::Arc};
+    use std::{os::windows::io::AsRawHandle, sync::Arc};
     use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::{WaitForMultipleObjects, GetExitCodeProcess}};
-    use crate::desktop_session::ExitEvent;
+    use crate::desktop_session::{ExitEvent, ExitWaiter};
     let tray_lock = match crate::config::acquire_tray(&config) {
         Ok(lock) => lock,
         Err(e) if crate::is_locked(&e) => {
@@ -217,41 +254,16 @@ pub fn run(config: PathBuf, launch_override: Option<bool>, separate: bool) -> Re
         }
         Err(e) => return Err(e),
     };
-    let mut child = None;
-    let cold = match crate::config::acquire(&config) {
-        Ok(lock) => {
-            if !crate::desktop::recover_config(&config)? { return Ok(()); }
-            drop(lock);
-            true
-        }
-        Err(e) if crate::is_locked(&e) => false,
-        Err(e) => return Err(e),
-    };
     let _apartment = crate::desktop::Apartment::new()?;
     let owner = TrayWindow::create()?;
-    if cold {
-        let mut command = Command::new(std::env::current_exe()?);
-        command.arg("--desktop-supervisor");
-        if separate { command.arg("--separate"); }
-        child = Some(command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().context("start background supervisor")?);
-    }
-    let (endpoint, process) = match crate::config::existing_owner(&config) {
-        Ok(owner) => owner,
-        Err(error) => {
-            if let Some(child) = child.as_mut() { let _ = child.try_wait(); }
-            return Err(error.context("background supervisor did not publish readiness"));
-        }
+    let Some((endpoint, process, cold)) = activate(&config, separate)? else { return Ok(()); };
+    // Classify the verified owner through its authenticated API, not a missing
+    // kernel event (which could also mean a desktop startup/shutdown failure).
+    let Some(preferences) = crate::desktop_session::preferences(&endpoint)? else {
+        if launch_override != Some(false) && !crate::desktop::browser_suppressed() { crate::desktop::open_browser(&endpoint)?; }
+        return Ok(());
     };
-    let event = match ExitEvent::open(&endpoint) {
-        Ok(event) => Arc::new(event),
-        // A foreground CLI owner has no desktop lifecycle event. Keep the
-        // existing behavior of opening its verified dashboard instead.
-        Err(e) if !cold && e.downcast_ref::<std::io::Error>().is_some_and(|e| e.raw_os_error() == Some(2)) => {
-            if launch_override != Some(false) && !crate::desktop::browser_suppressed() { crate::desktop::open_browser(&endpoint)?; }
-            return Ok(());
-        }
-        Err(e) => return Err(e),
-    };
+    let event = Arc::new(ExitWaiter::open(&endpoint)?);
     let cancel = Arc::new(ExitEvent::anonymous()?);
     crate::desktop_session::request_attach(&endpoint)?;
     // The verified process handle is also waitable; a crashed supervisor
@@ -272,47 +284,50 @@ pub fn run(config: PathBuf, launch_override: Option<bool>, separate: bool) -> Re
         if result != WAIT_OBJECT_0 + 2 { unsafe { PostMessageW(window as HWND, DONE, 0, 0); } }
         outcome
     })?;
-    // The exclusive tray lock also publishes attachment readiness. This is
-    // separate from the supervisor's authenticated listener identity.
-    use std::io::Write;
-    let mut record = &tray_lock;
-    writeln!(record, "{}", std::process::id())?;
-    record.flush()?;
-    let launch = launch_override.unwrap_or(if cold { crate::config::Config::load(&config).map(|c| c.open_dashboard_on_launch).unwrap_or(false) } else { true });
-    if launch && !crate::desktop::browser_suppressed() { open(&owner, &endpoint, None); }
-    let mut result = Ok(());
-    let mut msg: MSG = unsafe { zeroed() };
-    loop {
-        let pending = PENDING.with(|p| { let bits = p.get(); p.set(0); bits });
-        if pending & 2 != 0 { break; }
-        if pending & 4 != 0 {
-            if let Err(e) = owner.add_icon() { result = Err(e.context("restore notification icon")); break; }
-        }
-        let status = unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) };
-        if status <= 0 {
-            if status < 0 { result = Err(std::io::Error::last_os_error().into()); }
-            break;
-        }
-        if msg.hwnd == owner.hwnd {
-            match msg.message {
-                DONE => break,
-                RECREATE => { if let Err(e) = owner.add_icon() { result = Err(e); break; } continue; }
-                OPEN => { open(&owner, &endpoint, None); continue; }
-                CLOSE_TRAY => { request_exit(&owner, &config, &endpoint); continue; }
-                MENU => {
-                    match owner.menu(msg.wParam) {
-                        Ok(4) => request_exit(&owner, &config, &endpoint),
-                        Ok(id @ 1..=3) => open(&owner, &endpoint, match id { 2 => Some("settings"), 3 => Some("diagnostics"), _ => None }),
-                        Err(e) => owner.error(&format!("Could not open tray menu: {e:#}")),
-                        _ => {}
-                    }
-                    continue;
-                }
-                _ => {}
+    let result = (|| -> Result<()> {
+        // The exclusive tray lock also publishes attachment readiness. This is
+        // separate from the supervisor's authenticated listener identity.
+        use std::io::Write;
+        let mut record = &tray_lock;
+        writeln!(record, "{}", std::process::id())?;
+        record.flush()?;
+        let launch = launch_override.unwrap_or(!cold || preferences.open_dashboard_on_launch);
+        if launch && !crate::desktop::browser_suppressed() { open(&owner, &endpoint, None); }
+        let mut result = Ok(());
+        let mut msg: MSG = unsafe { zeroed() };
+        loop {
+            let pending = PENDING.with(|p| { let bits = p.get(); p.set(0); bits });
+            if pending & 2 != 0 { break; }
+            if pending & 4 != 0 {
+                if let Err(e) = owner.add_icon() { result = Err(e.context("restore notification icon")); break; }
             }
+            let status = unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) };
+            if status <= 0 {
+                if status < 0 { result = Err(std::io::Error::last_os_error().into()); }
+                break;
+            }
+            if msg.hwnd == owner.hwnd {
+                match msg.message {
+                    DONE => break,
+                    RECREATE => { if let Err(e) = owner.add_icon() { result = Err(e); break; } continue; }
+                    OPEN => { open(&owner, &endpoint, None); continue; }
+                    CLOSE_TRAY => { request_exit(&owner, &endpoint); continue; }
+                    MENU => {
+                        match owner.menu(msg.wParam) {
+                            Ok(4) => request_exit(&owner, &endpoint),
+                            Ok(id @ 1..=3) => open(&owner, &endpoint, match id { 2 => Some("settings"), 3 => Some("diagnostics"), _ => None }),
+                            Err(e) => owner.error(&format!("Could not open tray menu: {e:#}")),
+                            _ => {}
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            unsafe { TranslateMessage(&msg); DispatchMessageW(&msg); }
         }
-        unsafe { TranslateMessage(&msg); DispatchMessageW(&msg); }
-    }
+        result
+    })();
     cancel.signal()?;
     let worker = watcher.join().map_err(|_| anyhow::anyhow!("tray lifecycle watcher panicked"))?;
     tray_lock.set_len(0)?;
