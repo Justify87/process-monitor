@@ -1,14 +1,11 @@
-//! Native tray client and independent supervisor STA. The hidden HWND receives Explorer's
-//! TaskbarCreated broadcast; native controls and STA COM stay on this thread.
+//! Native tray client only. The supervisor owns all managed workloads.
 use anyhow::{Context, Result, ensure};
-use std::{cell::{Cell, RefCell}, ffi::OsStr, fs::File, mem::{size_of, zeroed},
+use std::{cell::Cell, ffi::OsStr, mem::{size_of, zeroed},
     os::windows::ffi::OsStrExt, path::PathBuf, ptr::{null, null_mut},
     sync::atomic::{AtomicU32, Ordering}, thread};
-use tokio::sync::watch;
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM, POINT},
-    System::{Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED},
-        LibraryLoader::GetModuleHandleW},
+    System::LibraryLoader::GetModuleHandleW,
     UI::{Shell::{Shell_NotifyIconW, NOTIFYICONDATAW, NIM_ADD, NIM_DELETE, NIM_SETVERSION,
         NIF_MESSAGE, NIF_ICON, NIF_TIP, NIF_SHOWTIP, NIN_SELECT, NOTIFYICON_VERSION_4},
         WindowsAndMessaging::*},
@@ -22,14 +19,11 @@ const MENU: u32 = WM_APP + 6;
 const CLOSE_TRAY: u32 = WM_APP + 9;
 static TASKBAR: AtomicU32 = AtomicU32::new(0);
 thread_local! {
-    static STOP: RefCell<Option<watch::Sender<bool>>> = const { RefCell::new(None) };
     static PENDING: Cell<u8> = const { Cell::new(0) };
     static MODAL_BUTTON: Cell<i32> = const { Cell::new(0) };
 }
 
 fn wide(s: &str) -> Vec<u16> { OsStr::new(s).encode_wide().chain(Some(0)).collect() }
-
-fn stop() -> bool { STOP.with(|slot| { if let Some(tx) = slot.borrow().as_ref() { tx.send_replace(true); true } else { false } }) }
 
 // Close only a message box owned by this HWND, using its non-destructive
 // button. DONE can arrive in the native modal pump before the outer loop.
@@ -55,17 +49,16 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
     unsafe {
         match message {
             WM_QUERYENDSESSION => 1,
-            WM_ENDSESSION => { if wp != 0 { if !stop() { PostQuitMessage(0); } EndMenu(); crate::picker::cancel_active(None); cancel_modal(hwnd); } 0 }
-            crate::picker::CANCEL => { crate::picker::cancel_active(Some(wp)); 0 }
-            DONE | RECREATE | crate::picker::REQUEST => {
+            WM_ENDSESSION => { if wp != 0 { PENDING.with(|p| p.set(p.get() | 2)); PostQuitMessage(0); EndMenu(); cancel_modal(hwnd); } 0 }
+            DONE | RECREATE => {
                 // Nested modal message loops can dispatch posted messages.
                 // Retain notifications until the outer owner loop resumes.
-                let bit = match message { DONE => 2, RECREATE => 4, _ => 8 };
+                let bit = if message == DONE { 2 } else { 4 };
                 PENDING.with(|p| p.set(p.get() | bit));
-                if message == DONE { EndMenu(); crate::picker::cancel_active(None); cancel_modal(hwnd); }
+                if message == DONE { EndMenu(); cancel_modal(hwnd); }
                 0
             }
-            WM_CLOSE => { if !stop() { PostMessageW(hwnd, CLOSE_TRAY, 0, 0); } EndMenu(); crate::picker::cancel_active(None); cancel_modal(hwnd); 0 }
+            WM_CLOSE => { PostMessageW(hwnd, CLOSE_TRAY, 0, 0); EndMenu(); cancel_modal(hwnd); 0 }
             WM_DESTROY => { PostQuitMessage(0); 0 }
             TRAY => {
                 match (lp as u32) & 0xffff {
@@ -81,30 +74,16 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
     }
 }
 
-struct Apartment;
-impl Apartment {
-    fn new() -> Result<Self> {
-        let hr = unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
-        ensure!(hr >= 0, "initialize native desktop COM ({hr:#x})");
-        Ok(Self)
-    }
-}
-impl Drop for Apartment { fn drop(&mut self) { unsafe { CoUninitialize(); } } }
-
-struct Owner { hwnd: HWND, icon: Option<NOTIFYICONDATAW> }
-impl Owner {
-    fn create(with_icon: bool) -> Result<Self> {
-        let class = wide(if with_icon { "ProcessMonitor.DesktopOwner" } else { "ProcessMonitor.Supervisor" });
+struct TrayWindow { hwnd: HWND, icon: NOTIFYICONDATAW }
+impl TrayWindow {
+    fn create() -> Result<Self> {
+        let class = wide("ProcessMonitor.DesktopOwner");
         let title = wide("Process Monitor");
         unsafe {
-            // Explorer broadcasts TaskbarCreated to both top-level HWNDs,
-            // but only the tray owns an icon and may request restoration.
-            if with_icon {
-                let taskbar = wide("TaskbarCreated");
-                let msg = RegisterWindowMessageW(taskbar.as_ptr());
-                ensure!(msg != 0, "register TaskbarCreated");
-                TASKBAR.store(msg, Ordering::Relaxed);
-            }
+            let taskbar = wide("TaskbarCreated");
+            let msg = RegisterWindowMessageW(taskbar.as_ptr());
+            ensure!(msg != 0, "register TaskbarCreated");
+            TASKBAR.store(msg, Ordering::Relaxed);
             let instance = GetModuleHandleW(null());
             ensure!(!instance.is_null(), "get desktop module");
             let mut wc: WNDCLASSW = zeroed();
@@ -115,7 +94,6 @@ impl Owner {
             let hwnd = CreateWindowExW(0, class.as_ptr(), title.as_ptr(), 0, 0, 0, 0, 0,
                 null_mut(), null_mut(), instance, null());
             ensure!(!hwnd.is_null(), "create native desktop window: {}", std::io::Error::last_os_error());
-            if !with_icon { return Ok(Self { hwnd, icon: None }); }
             let mut icon: NOTIFYICONDATAW = zeroed();
             icon.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
             icon.hWnd = hwnd;
@@ -132,13 +110,13 @@ impl Owner {
                 anyhow::bail!("embedded Process Monitor tray icon unavailable: {error}");
             }
             icon.szTip[..title.len()].copy_from_slice(&title);
-            let owner = Self { hwnd, icon: Some(icon) };
+            let owner = Self { hwnd, icon };
             owner.add_icon()?;
             Ok(owner)
         }
     }
     fn add_icon(&self) -> Result<()> {
-        let Some(mut data) = self.icon else { return Ok(()); };
+        let mut data = self.icon;
         unsafe {
             ensure!(Shell_NotifyIconW(NIM_ADD, &data) != 0, "Windows notification area unavailable");
             data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
@@ -149,14 +127,14 @@ impl Owner {
         }
         Ok(())
     }
-    fn menu(&self, packed: WPARAM, ready: bool) -> Result<u32> {
+    fn menu(&self, packed: WPARAM) -> Result<u32> {
         unsafe {
             let menu = CreatePopupMenu();
             ensure!(!menu.is_null(), "create tray menu");
             let mut result = Ok(0);
             for (id, label) in [(1, "Open dashboard"), (2, "Settings"), (3, "Diagnostics"), (4, "Exit Process Monitor")] {
                 let label = wide(label);
-                let flags = MF_STRING | if id != 4 && !ready { MF_GRAYED } else { 0 };
+                let flags = MF_STRING;
                 if AppendMenuW(menu, flags, id, label.as_ptr()) == 0 {
                     result = Err(anyhow::anyhow!("create tray menu entry"));
                     break;
@@ -175,7 +153,7 @@ impl Owner {
         }
     }
     fn message(&self, text: &str, flags: u32, cancel_button: i32) -> i32 {
-        if PENDING.with(|p| p.get() & 2 != 0) || STOP.with(|slot| slot.borrow().as_ref().is_some_and(|tx| *tx.borrow())) {
+        if PENDING.with(|p| p.get() & 2 != 0) {
             return cancel_button;
         }
         let title = wide("Process Monitor");
@@ -195,13 +173,13 @@ impl Owner {
         self.message(text, MB_OK | MB_ICONERROR, IDOK);
     }
 }
-impl Drop for Owner {
+impl Drop for TrayWindow {
     fn drop(&mut self) {
-        unsafe { if let Some(icon) = &self.icon { Shell_NotifyIconW(NIM_DELETE, icon); DestroyIcon(icon.hIcon); } DestroyWindow(self.hwnd); }
+        unsafe { Shell_NotifyIconW(NIM_DELETE, &self.icon); DestroyIcon(self.icon.hIcon); DestroyWindow(self.hwnd); }
     }
 }
 
-fn open(owner: &Owner, url: &str, panel: Option<&str>) {
+fn open(owner: &TrayWindow, url: &str, panel: Option<&str>) {
     let target = match panel {
         Some(panel) => url.replacen("/#", &format!("/?view={panel}#"), 1),
         None => url.to_owned(),
@@ -212,71 +190,7 @@ fn open(owner: &Owner, url: &str, panel: Option<&str>) {
     }
 }
 
-pub fn supervise(config: PathBuf, lock: File, separate: bool) -> Result<()> {
-    let _apartment = Apartment::new()?;
-    let owner = Owner::create(false)?;
-    let (tx, mut rx) = watch::channel(false);
-    STOP.with(|slot| *slot.borrow_mut() = Some(tx.clone()));
-    // HWND is an opaque handle; only this owner thread mutates its window.
-    let window = owner.hwnd as usize;
-    let worker_stop = tx.clone();
-    let (picker, picker_rx) = crate::picker::channel(window);
-    let worker = thread::Builder::new().name("monitor-runtime".into()).spawn(move || {
-        let result = (|| -> Result<()> {
-            let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-            runtime.block_on(crate::web::run(&config, worker_stop, async move {
-                if !*rx.borrow() { let _ = rx.changed().await; }
-            }, |url, _| crate::config::record_url(&lock, url), || { lock.set_len(0)?; Ok(()) }, Some(picker), crate::web::Mode::Desktop { separate }))
-        })();
-        unsafe { PostMessageW(window as HWND, DONE, 0, 0); }
-        result
-    })?;
-    let mut result = Ok(());
-    let mut msg: MSG = unsafe { zeroed() };
-    loop {
-        let pending = PENDING.with(|p| {
-            let bits = p.get();
-            let bit = if bits & 2 != 0 { 2 } else if bits & 8 != 0 { 8 } else { bits & 4 };
-            p.set(bits & !bit);
-            bit
-        });
-        let status = if pending != 0 {
-            msg.hwnd = owner.hwnd;
-            msg.message = match pending { 2 => DONE, 4 => RECREATE, _ => crate::picker::REQUEST };
-            1
-        } else { unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } };
-        if status <= 0 {
-            if status < 0 { result = Err(std::io::Error::last_os_error().into()); }
-            break;
-        }
-        if msg.hwnd == owner.hwnd {
-            match msg.message {
-                DONE => break,
-                // Consume an irrelevant notification rather than dispatching
-                // it back to window_proc and re-arming its pending bit.
-                RECREATE => continue,
-                crate::picker::REQUEST => {
-                    if let Ok(request) = picker_rx.try_recv() {
-                        // Drop the watch read guard before entering COM's modal pump;
-                        // shutdown must be able to publish while the dialog is open.
-                        let stopping = *tx.borrow();
-                        crate::picker::handle(owner.hwnd, request, stopping);
-                    }
-                    continue;
-                }
-                crate::picker::CANCEL => { crate::picker::cancel_active(Some(msg.wParam)); continue; }
-                _ => {}
-            }
-        }
-        unsafe { TranslateMessage(&msg); DispatchMessageW(&msg); }
-    }
-    tx.send_replace(true);
-    let worker_result = worker.join().map_err(|_| anyhow::anyhow!("monitor runtime panicked"))?;
-    STOP.with(|slot| *slot.borrow_mut() = None);
-    result.and(worker_result)
-}
-
-fn request_exit(owner: &Owner, config: &std::path::Path, endpoint: &str) {
+fn request_exit(owner: &TrayWindow, config: &std::path::Path, endpoint: &str) {
     match crate::config::Config::load(config) {
         Ok(config) if owner.confirm_exit(config.stop_managed_on_exit) => {
             if let Err(e) = crate::desktop_session::request_exit(endpoint, config.stop_managed_on_exit) {
@@ -313,8 +227,8 @@ pub fn run(config: PathBuf, launch_override: Option<bool>, separate: bool) -> Re
         Err(e) if crate::is_locked(&e) => false,
         Err(e) => return Err(e),
     };
-    let _apartment = Apartment::new()?;
-    let owner = Owner::create(true)?;
+    let _apartment = crate::desktop::Apartment::new()?;
+    let owner = TrayWindow::create()?;
     if cold {
         let mut command = Command::new(std::env::current_exe()?);
         command.arg("--desktop-supervisor");
@@ -386,7 +300,7 @@ pub fn run(config: PathBuf, launch_override: Option<bool>, separate: bool) -> Re
                 OPEN => { open(&owner, &endpoint, None); continue; }
                 CLOSE_TRAY => { request_exit(&owner, &config, &endpoint); continue; }
                 MENU => {
-                    match owner.menu(msg.wParam, true) {
+                    match owner.menu(msg.wParam) {
                         Ok(4) => request_exit(&owner, &config, &endpoint),
                         Ok(id @ 1..=3) => open(&owner, &endpoint, match id { 2 => Some("settings"), 3 => Some("diagnostics"), _ => None }),
                         Err(e) => owner.error(&format!("Could not open tray menu: {e:#}")),
