@@ -23,6 +23,8 @@ mod service;
 #[cfg(windows)]
 mod tray;
 #[cfg(windows)]
+mod supervisor;
+#[cfg(windows)]
 mod startup;
 #[cfg(windows)]
 mod picker;
@@ -52,7 +54,7 @@ fn main() {
             let path = desktop::default_config()?;
             let lock = config::acquire(&path)?;
             diagnostics::initialize(&path)?;
-            tray::supervise(path, lock, separate)
+            supervisor::run(path, lock, separate)
         })();
         if let Err(e) = result { tracing::error!(error = %e, "desktop supervisor failed"); std::process::exit(1); }
         return;
