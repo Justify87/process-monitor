@@ -362,7 +362,7 @@ function readEditor(){
   if(/\.(bat|cmd)$/i.test(value.program)&&value.args.length)throw new Error('Batch files require an empty argument list.');
   return value;
 }
-const payload=(s,process=s.process,port=s.port,debug=s.debug,terminal_retention_mib=s.terminal_retention_mib,open_dashboard_on_launch=s.open_dashboard_on_launch,stop_managed_on_exit=s.stop_managed_on_exit)=>({instance:s.instance,revision:s.revision,port,debug,terminal_retention_mib,open_dashboard_on_launch,stop_managed_on_exit,process});
+const payload=(s,process=s.process,port=s.port,debug=s.debug,terminal_retention_mib=s.terminal_retention_mib,open_dashboard_on_launch=s.open_dashboard_on_launch,stop_managed_on_exit=s.desktop?s.stop_managed_on_exit:undefined)=>({instance:s.instance,revision:s.revision,port,debug,terminal_retention_mib,open_dashboard_on_launch,stop_managed_on_exit,process});
 async function openEditor(id=null){
   if(busy||!mayLeave())return;
   await exclusive('Loading application…',async()=>{

@@ -8,11 +8,23 @@ pub struct ExitEvent(OwnedHandle);
 impl ExitEvent {
     fn name(token: &str) -> Result<Vec<u16>> {
         ensure!(token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()), "invalid desktop instance identity");
-        Ok(format!("Local\\ProcessMonitor.TrayExit.{token}").encode_utf16().chain(Some(0)).collect())
+        // Never expose the bearer credential as a kernel object name.
+        // Windows 10's CNG SHA-256 pseudo-handle needs no provider lifetime.
+        use windows_sys::Win32::Security::Cryptography::{BCryptHash, BCRYPT_SHA256_ALG_HANDLE};
+        let mut digest = [0u8; 32];
+        let status = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, std::ptr::null(), 0,
+            token.as_ptr(), token.len() as u32, digest.as_mut_ptr(), digest.len() as u32) };
+        ensure!(status == 0, "derive desktop event identity");
+        let key: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        Ok(format!("Local\\ProcessMonitor.TrayExit.{key}").encode_utf16().chain(Some(0)).collect())
     }
     pub fn create(token: &str) -> Result<Self> {
         let name = Self::name(token)?;
-        Self::owned(unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) })
+        let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
+        let existing = unsafe { windows_sys::Win32::Foundation::GetLastError() } == 183;
+        let event = Self::owned(handle)?;
+        ensure!(!existing, "desktop event identity already exists");
+        Ok(event)
     }
     pub fn open(url: &str) -> Result<Self> {
         let (_, token) = endpoint(url)?;
@@ -54,15 +66,21 @@ fn endpoint(url: &str) -> Result<(&str, &str)> {
 // The URL is obtained from the existing verified owner record, never from a
 // command line or arbitrary user input. Use the existing authenticated API.
 pub fn request_exit(url: &str, stop: bool) -> Result<()> {
+    post(url, &format!("/api/quit?stop_managed_on_exit={stop}"))
+}
+
+pub fn request_attach(url: &str) -> Result<()> { post(url, "/api/desktop/attach") }
+
+fn post(url: &str, path: &str) -> Result<()> {
     let (host, token) = endpoint(url)?;
     let address = host.parse().context("invalid desktop address")?;
     let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2))?;
     stream.set_read_timeout(Some(Duration::from_secs(3)))?;
     stream.set_write_timeout(Some(Duration::from_secs(3)))?;
-    write!(stream, "POST /api/quit?stop_managed_on_exit={stop} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+    write!(stream, "POST {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
     let mut response = String::new();
     BufReader::new(stream).read_line(&mut response)?;
-    ensure!(response.starts_with("HTTP/1.1 202 "), "Exit was not accepted. The saved exit preference may have changed; try again.");
+    ensure!(response.starts_with("HTTP/1.1 202 "), "Desktop lifecycle request was not accepted. The supervisor may be stopping or the saved exit preference may have changed; try again.");
     Ok(())
 }
 

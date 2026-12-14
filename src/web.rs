@@ -158,8 +158,9 @@ async fn get_settings(State(app): State<Shared>) -> Response {
     Json(settings_view(&app, state)).into_response()
 }
 
-fn apply_settings(state: &mut SettingsState, update: SettingsUpdate, path: &Path, history: &Arc<crate::history::History>, service: bool) -> Result<()> {
-    let candidate = Config { port: update.port, token: state.config.token.clone(), debug: update.debug, open_dashboard_on_launch: if service { state.config.open_dashboard_on_launch } else { update.open_dashboard_on_launch.unwrap_or(state.config.open_dashboard_on_launch) }, stop_managed_on_exit: if service { state.config.stop_managed_on_exit } else { update.stop_managed_on_exit.unwrap_or(state.config.stop_managed_on_exit) }, terminal_retention_mib: update.terminal_retention_mib.unwrap_or(state.config.terminal_retention_mib), process: update.process };
+fn apply_settings(state: &mut SettingsState, update: SettingsUpdate, path: &Path, history: &Arc<crate::history::History>, mode: Mode) -> Result<()> {
+    let service = mode == Mode::Service;
+    let candidate = Config { port: update.port, token: state.config.token.clone(), debug: update.debug, open_dashboard_on_launch: if service { state.config.open_dashboard_on_launch } else { update.open_dashboard_on_launch.unwrap_or(state.config.open_dashboard_on_launch) }, stop_managed_on_exit: if mode.desktop() { update.stop_managed_on_exit.unwrap_or(state.config.stop_managed_on_exit) } else { state.config.stop_managed_on_exit }, terminal_retention_mib: update.terminal_retention_mib.unwrap_or(state.config.terminal_retention_mib), process: update.process };
     candidate.validate()?;
     for p in &candidate.process {
         if !state.config.process.iter().any(|old| old.id == p.id) {
@@ -205,7 +206,7 @@ async fn save_settings(State(app): State<Shared>, Json(update): Json<SettingsUpd
         && std::net::TcpListener::bind(("127.0.0.1", update.port)).is_err() {
         return (StatusCode::BAD_REQUEST, "The selected port is already in use. Choose another.").into_response();
     }
-    if let Err(e) = apply_settings(state, update, &app.config_path, &app.history, app.mode == Mode::Service) {
+    if let Err(e) = apply_settings(state, update, &app.config_path, &app.history, app.mode) {
         return (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response();
     }
     Json(settings_view(&app, state)).into_response()
@@ -599,6 +600,20 @@ async fn set_startup(State(app): State<Shared>, Json(update): Json<StartupUpdate
     }
 }
 
+async fn attach_desktop(State(app): State<Shared>) -> Response {
+    let Some(event) = &app.desktop_exit else { return StatusCode::NOT_FOUND.into_response(); };
+    let Ok(_guard) = app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
+    if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
+    // Serialize reattachment with the quit decision and detached idle shutdown.
+    match event.reset() {
+        Ok(()) => (StatusCode::ACCEPTED, Json(true)).into_response(),
+        Err(error) => {
+            tracing::error!(%error, "could not reattach desktop tray");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct QuitPreference { stop_managed_on_exit: Option<bool> }
 
@@ -714,6 +729,7 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         .route("/api/service", get(service_view))
         .route("/api/service/{action}", post(service_action))
         .route("/api/startup", get(get_startup).put(set_startup))
+        .route("/api/desktop/attach", post(attach_desktop))
         .route("/api/quit", post(quit))
         .route("/api/processes/{id}/{action}", post(action))
         .layer(middleware::from_fn_with_state(app.clone(), guard))

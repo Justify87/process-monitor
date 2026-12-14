@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, ensure};
 use std::{cell::{Cell, RefCell}, ffi::OsStr, fs::File, mem::{size_of, zeroed},
     os::windows::ffi::OsStrExt, path::PathBuf, ptr::{null, null_mut},
-    sync::{atomic::{AtomicU32, Ordering}}, thread};
+    sync::atomic::{AtomicU32, Ordering}, thread};
 use tokio::sync::watch;
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM, POINT},
@@ -95,7 +95,7 @@ impl Drop for Apartment { fn drop(&mut self) { unsafe { CoUninitialize(); } } }
 struct Owner { hwnd: HWND, icon: Option<NOTIFYICONDATAW> }
 impl Owner {
     fn create(with_icon: bool) -> Result<Self> {
-        let class = wide("ProcessMonitor.DesktopOwner");
+        let class = wide(if with_icon { "ProcessMonitor.DesktopOwner" } else { "ProcessMonitor.Supervisor" });
         let title = wide("Process Monitor");
         let taskbar = wide("TaskbarCreated");
         unsafe {
@@ -172,7 +172,7 @@ impl Owner {
         }
     }
     fn message(&self, text: &str, flags: u32, cancel_button: i32) -> i32 {
-        if STOP.with(|slot| slot.borrow().as_ref().is_some_and(|tx| *tx.borrow())) {
+        if PENDING.with(|p| p.get() & 2 != 0) || STOP.with(|slot| slot.borrow().as_ref().is_some_and(|tx| *tx.borrow())) {
             return cancel_button;
         }
         let title = wide("Process Monitor");
@@ -288,7 +288,7 @@ pub fn run(config: PathBuf, launch_override: Option<bool>, separate: bool) -> Re
     use std::{os::windows::io::AsRawHandle, process::{Command, Stdio}, sync::Arc};
     use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::{WaitForMultipleObjects, GetExitCodeProcess}};
     use crate::desktop_session::ExitEvent;
-    let _tray_lock = match crate::config::acquire_tray(&config) {
+    let tray_lock = match crate::config::acquire_tray(&config) {
         Ok(lock) => lock,
         Err(e) if crate::is_locked(&e) => {
             let url = crate::config::existing_url(&config)?;
@@ -322,9 +322,18 @@ pub fn run(config: PathBuf, launch_override: Option<bool>, separate: bool) -> Re
             return Err(error.context("background supervisor did not publish readiness"));
         }
     };
-    let event = Arc::new(ExitEvent::open(&endpoint)?);
+    let event = match ExitEvent::open(&endpoint) {
+        Ok(event) => Arc::new(event),
+        // A foreground CLI owner has no desktop lifecycle event. Keep the
+        // existing behavior of opening its verified dashboard instead.
+        Err(e) if !cold && e.downcast_ref::<std::io::Error>().is_some_and(|e| e.raw_os_error() == Some(2)) => {
+            if launch_override != Some(false) && !crate::desktop::browser_suppressed() { crate::desktop::open_browser(&endpoint)?; }
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
     let cancel = Arc::new(ExitEvent::anonymous()?);
-    event.reset()?;
+    crate::desktop_session::request_attach(&endpoint)?;
     // The verified process handle is also waitable; a crashed supervisor
     // must not leave a stale tray. No periodic IPC or PID-based adoption.
     let watcher_event = event.clone();
@@ -343,6 +352,12 @@ pub fn run(config: PathBuf, launch_override: Option<bool>, separate: bool) -> Re
         if result != WAIT_OBJECT_0 + 2 { unsafe { PostMessageW(window as HWND, DONE, 0, 0); } }
         outcome
     })?;
+    // The exclusive tray lock also publishes attachment readiness. This is
+    // separate from the supervisor's authenticated listener identity.
+    use std::io::Write;
+    let mut record = &tray_lock;
+    writeln!(record, "{}", std::process::id())?;
+    record.flush()?;
     let launch = launch_override.unwrap_or(if cold { crate::config::Config::load(&config).map(|c| c.open_dashboard_on_launch).unwrap_or(false) } else { true });
     if launch && !crate::desktop::browser_suppressed() { open(&owner, &endpoint, None); }
     let mut result = Ok(());
@@ -380,5 +395,6 @@ pub fn run(config: PathBuf, launch_override: Option<bool>, separate: bool) -> Re
     }
     cancel.signal()?;
     let worker = watcher.join().map_err(|_| anyhow::anyhow!("tray lifecycle watcher panicked"))?;
+    tray_lock.set_len(0)?;
     result.and(worker)
 }

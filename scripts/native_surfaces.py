@@ -14,7 +14,7 @@ import urllib.parse
 import urllib.request
 import tomllib
 
-from smoke_test import desktop_root
+from smoke_test import desktop_root, fixture_supervisor, cleanup_desktop_supervisor, tray_attached
 from native_desktop import (U, K, EVIDENCE, bind, require, window_identity,
                                find_window, visible, cli, browser_executable,
                                close_handle, session_id)
@@ -278,7 +278,7 @@ def recovery_case(exe):
             lock=root/"monitor.lock"
             if not lock.is_file():return None
             record=lock.read_text(encoding="utf-8").splitlines()
-            if len(record)!=3 or int(record[1])!=process.pid:return None
+            if len(record)!=3 or int(record[1])==process.pid or not tray_attached(root,process.pid):return None
             return record[0].split("#")[0].rstrip("/")
         endpoint=until(ready,"recovered monitor endpoint unavailable")
         current=tomllib.loads(config.read_text(encoding="utf-8"))
@@ -300,6 +300,7 @@ def recovery_case(exe):
     finally:
         if process and process.poll() is None:
             process.kill();process.wait(timeout=10)
+        cleanup_desktop_supervisor(root)
         shutil.rmtree(root)
 
 
@@ -696,11 +697,13 @@ def shell_case(exe, saved_config=None, manual_open=False, mode=None):
                 if url.hostname != "127.0.0.1" or not url.port or not url.fragment:
                     return None
                 with urllib.request.urlopen(f"http://127.0.0.1:{url.port}/", timeout=1) as resp:
-                    return url.port if resp.status == 200 else None
+                    return url.port if resp.status == 200 and tray_attached(root,pid) else None
             except (OSError, ValueError):
                 return None
         port = until(ready, "actual product endpoint not ready", 30)
-        summary.update(endpoint_ready=True, endpoint_port=port)
+        supervisor_pid,_ = fixture_supervisor(root)
+        require(supervisor_pid != pid and session_id(supervisor_pid)==session_id(pid), "desktop supervisor identity is not independent")
+        summary.update(endpoint_ready=True, endpoint_port=port, supervisor_pid=supervisor_pid)
         observe = browser_observer(expected_browser, port, before, observed, pid, summary)
         config_text=(root/"config.toml").read_text(encoding="utf-8")
         config=tomllib.loads(config_text)
@@ -710,11 +713,12 @@ def shell_case(exe, saved_config=None, manual_open=False, mode=None):
         # readiness message to reach the tray before checking actual windows.
         deadline=time.monotonic()+2
         while time.monotonic()<deadline:
-            require(not windows(pid), "product showed a visible top-level window on startup")
+            require(not windows(pid) and not windows(supervisor_pid), "product showed a visible top-level window on startup")
             time.sleep(.05)
         # Stop observation before external UI inspection tools are invoked.
         probe.close()
         probe.assert_quiet(pid)
+        probe.assert_quiet(supervisor_pid)
         summary["no_console_observed"]=True
         if not expect_dashboard:
             require(not observe(), "browser navigated during tray-only startup")
@@ -787,6 +791,7 @@ def shell_case(exe, saved_config=None, manual_open=False, mode=None):
             require(wait(request.hProcess, 10000) == 0, "shell-started EXE did not exit")
         close_handle(request.hProcess)
         if root.exists():
+            cleanup_desktop_supervisor(root)
             shutil.rmtree(root)
 
 
