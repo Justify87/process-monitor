@@ -55,7 +55,7 @@ export function createConsole(root,selection,visible,{el,notice,exclusive,native
       const res=await fetch(endpoint,{
         headers:{Authorization:'Bearer '+getToken()},cache:'no-store',credentials:'omit',signal});
       if(!active())return;
-      if(res.status===429)throw new Error('Console limit reached. Close another console or finish a download, then reconnect.');
+      if(res.status===429)throw new Error('Three console viewers are already in use. Close another console, then reconnect.');
       if(!res.ok||!res.body)throw new Error('Console unavailable (HTTP '+res.status+')');
       let term=newParser();
       root.dataset.connection='streaming';

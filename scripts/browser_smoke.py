@@ -378,21 +378,25 @@ def main():
             assert first_terminal.evaluate("(node) => node.isConnected")
             assert first_button.evaluate("(node) => node.isConnected")
             assert len(terminal_requests)==2
-            # Use the same browser origin and saturate the shared budget with
-            # two extra streams. The fifth must fail promptly, not queue the
-            # actual control API behind long-lived HTTP/1.1 connections.
+            # Saturate three viewer slots from the same origin. The fourth
+            # viewer is refused, while export and ordinary control still work.
             capacity=page.evaluate("""async ({endpoint,auth})=>{
               const abort=new AbortController();
               const signal=AbortSignal.any([abort.signal,AbortSignal.timeout(8000)]);
               const opts={headers:{Authorization:auth},signal,cache:'no-store'};
               try{
-                const streams=await Promise.all([0,1].map(i=>fetch(endpoint+'?capacity='+i,opts)));
+                const stream=await fetch(endpoint+'?capacity=third',opts);
                 const [denied,status]=await Promise.all([
                   fetch(endpoint+'?capacity=denied',opts),fetch('/api/processes',opts)]);
-                return {streams:streams.map(r=>r.status),denied:denied.status,control:status.status};
+                const sessions=await fetch('/api/console/sessions',opts).then(r=>r.json());
+                const record=sessions.find(r=>endpoint.includes('/'+r.app_id+'/'));
+                const grant=await fetch('/api/console/sessions/'+record.id+'/grant',{...opts,method:'POST'});
+                const download=await fetch((await grant.json()).url,{signal});
+                const bytes=(await download.arrayBuffer()).byteLength;
+                return {stream:stream.status,denied:denied.status,control:status.status,export:download.status,bytes:bytes>0};
               }finally{abort.abort();}
             }""",{"endpoint":"/api/processes/"+settings["process"][0]["id"]+"/console","auth":headers["Authorization"]})
-            assert capacity=={"streams":[200,200],"denied":429,"control":200},capacity
+            assert capacity=={"stream":200,"denied":429,"control":200,"export":200,"bytes":True},capacity
             with page.expect_event("requestfailed",predicate=lambda req:req.url.endswith("/console"),timeout=10000):
                 second_row.get_by_role("button",name="Console",exact=True).click()
             expect(first_row.locator(".xterm")).to_be_visible()

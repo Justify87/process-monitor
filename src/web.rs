@@ -21,6 +21,7 @@ struct App {
     config_path: PathBuf,
     history: Arc<crate::history::History>,
     viewers: Arc<tokio::sync::Semaphore>,
+    exports: Arc<tokio::sync::Semaphore>,
     grants: Mutex<std::collections::HashMap<String, DownloadGrant>>,
     shutdown: tokio::sync::watch::Sender<bool>,
     mode: Mode,
@@ -63,9 +64,10 @@ struct SettingsUpdate {
     process: Vec<ProcessConfig>,
 }
 type Shared = Arc<App>;
-// Reserve HTTP/1.1 connections for status and control requests. Streams and
-// pending download grants share one server-wide resource budget.
-const CONSOLE_VIEWER_LIMIT: usize = 4;
+// Fixed admission limits: three viewers plus one export leave two typical
+// HTTP/1.1 connections for control. No competing or nested permits.
+const CONSOLE_VIEWER_LIMIT: usize = 3;
+const CONSOLE_EXPORT_LIMIT: usize = 1;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode { Desktop { separate: bool }, Foreground, Service }
@@ -417,7 +419,7 @@ struct DownloadFile {
     name: String,
 }
 async fn prepare_download(app: &App, id: String, requested: Option<u64>) -> Result<DownloadFile, StatusCode> {
-    let permit = app.viewers.clone().try_acquire_owned().map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    let permit = app.exports.clone().try_acquire_owned().map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
     let live = live_committed(app, &id);
     let (pin, file) = pinned_file(app.history.clone(), id.clone()).await.map_err(|_| StatusCode::NOT_FOUND)?;
     let available = live.unwrap_or(pin.meta.committed);
@@ -468,9 +470,8 @@ fn grant(app: &App, download: DownloadFile) -> Response {
     let now = std::time::Instant::now();
     let Ok(mut grants) = app.grants.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
     grants.retain(|_, g| g.expires > now);
-    if grants.len() >= 8 { return StatusCode::TOO_MANY_REQUESTS.into_response(); }
     // A one-use grant owns the exact already-open snapshot; expiry releases
-    // both the pin and shared viewer permit.
+    // both the pin and export permit.
     grants.insert(token.clone(), DownloadGrant { download, expires: now + Duration::from_secs(30) });
     Json(GrantView { url: format!("/api/console/grant/{token}") }).into_response()
 }
@@ -490,7 +491,7 @@ async fn legacy_inventory(State(app): State<Shared>) -> Response {
 }
 async fn legacy_grant(State(app): State<Shared>, RoutePath(name): RoutePath<String>) -> Response {
     if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
-    let Ok(permit) = app.viewers.clone().try_acquire_owned() else { return StatusCode::TOO_MANY_REQUESTS.into_response(); };
+    let Ok(permit) = app.exports.clone().try_acquire_owned() else { return StatusCode::TOO_MANY_REQUESTS.into_response(); };
     let history = app.history.clone();
     let filename = name.clone();
     let Ok(Ok(file)) = tokio::task::spawn_blocking(move || history.legacy_file(&filename)).await else { return StatusCode::NOT_FOUND.into_response(); };
@@ -653,6 +654,7 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         config_path: config_path.to_owned(),
         history,
         viewers: Arc::new(tokio::sync::Semaphore::new(CONSOLE_VIEWER_LIMIT)),
+        exports: Arc::new(tokio::sync::Semaphore::new(CONSOLE_EXPORT_LIMIT)),
         grants: Mutex::new(std::collections::HashMap::new()),
         shutdown: stop.clone(),
         mode,
@@ -878,7 +880,7 @@ mod terminal_feed_tests {
         shutdown.send_replace(true);
         assert!(tokio::time::timeout(Duration::from_secs(2), fast.next()).await.unwrap().unwrap().is_none());
         drop(fast); drop(slow);
-        assert_eq!(permits.available_permits(), 8);
+        assert_eq!(permits.available_permits(), CONSOLE_VIEWER_LIMIT);
         drop(history);
         std::fs::remove_dir_all(root).unwrap();
     }

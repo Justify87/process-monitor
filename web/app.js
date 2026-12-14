@@ -520,7 +520,7 @@ async function navigate(name,force=false){
 async function nativeDownload(endpoint,name){
   if(!confirm('Download the original raw file? Application output may contain passwords or other sensitive information.'))return;
   const res=await fetch(endpoint,{method:'POST',headers:{Authorization:'Bearer '+token},cache:'no-store',credentials:'omit'});
-  if(res.status===429)throw new Error('Console resource limit reached. Close a console, then retry the download.');
+  if(res.status===429)throw new Error('Another export is in progress. Finish it or retry after its grant expires.');
   if(!res.ok)throw new Error('Transcript unavailable (HTTP '+res.status+')');
   if(res.status===204){notice('No transcript yet.');return;}
   const {url}=await res.json();
