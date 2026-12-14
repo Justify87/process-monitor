@@ -13,7 +13,6 @@ use windows_sys::Win32::{
 
 const TRAY: u32 = WM_APP + 1;
 const DONE: u32 = WM_APP + 3;
-const RECREATE: u32 = WM_APP + 4;
 const OPEN: u32 = WM_APP + 5;
 const MENU: u32 = WM_APP + 6;
 const CLOSE_TRAY: u32 = WM_APP + 9;
@@ -55,12 +54,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
         match message {
             WM_QUERYENDSESSION => 1,
             WM_ENDSESSION => { if wp != 0 { PENDING.with(|p| p.set(p.get() | 2)); PostQuitMessage(0); EndMenu(); cancel_modal(hwnd); } 0 }
-            DONE | RECREATE => {
-                // Nested modal message loops can dispatch posted messages.
-                // Retain notifications until the outer owner loop resumes.
-                let bit = if message == DONE { 2 } else { 4 };
-                PENDING.with(|p| p.set(p.get() | bit));
-                if message == DONE { EndMenu(); cancel_modal(hwnd); }
+            DONE => {
+                // Nested modal message loops can dispatch notifications.
+                PENDING.with(|p| p.set(p.get() | 2));
+                EndMenu(); cancel_modal(hwnd);
                 0
             }
             WM_CLOSE => { PostMessageW(hwnd, CLOSE_TRAY, 0, 0); EndMenu(); cancel_modal(hwnd); 0 }
@@ -73,7 +70,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                 }
                 0
             }
-            msg if msg != 0 && msg == TASKBAR.load(Ordering::Relaxed) => { PostMessageW(hwnd, RECREATE, 0, 0); 0 }
+            msg if msg != 0 && msg == TASKBAR.load(Ordering::Relaxed) => {
+                // The native broadcast itself already wakes this thread.
+                // Do not enqueue a second restoration message.
+                PENDING.with(|p| p.set(p.get() | 4));
+                0
+            }
             _ => DefWindowProcW(hwnd, message, wp, lp),
         }
     }
@@ -415,7 +417,6 @@ pub fn run(config: PathBuf, launch_override: Option<bool>, separate: bool) -> Re
             if msg.hwnd == owner.hwnd {
                 match msg.message {
                     DONE => break,
-                    RECREATE => { if let Err(e) = owner.add_icon() { result = Err(e); break; } continue; }
                     OPEN => {
                         if task.is_none() { open(&owner, &endpoint, None, &mut task); }
                         continue;
