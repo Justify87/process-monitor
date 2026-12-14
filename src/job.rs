@@ -192,7 +192,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let script = dir.join("child.cmd");
         std::fs::write(&script, "@echo off\r\nstart \"\" /b ping.exe -n 60 127.0.0.1\r\nexit /b 0\r\n").unwrap();
-        let p = ProcessConfig { id:"test".into(), name:"Test".into(), program:script, cwd:dir.clone(), args:vec![], autostart:false, autorestart:false, env:Default::default() };
+        let p = ProcessConfig { id:"test".into(), name:"Test".into(), program:script, cwd:dir.clone(), args:vec![], autostart:false, autorestart:false, env: Default::default(), detection: crate::discovery::Detection::disabled() };
         let history = crate::history::History::open(dir.join("terminal-history"), 256);
         let job = Job::launch(&p, &history, crate::terminal::output()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);

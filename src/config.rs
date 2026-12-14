@@ -34,6 +34,8 @@ pub struct ProcessConfig {
     pub autorestart: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub detection: crate::discovery::Detection,
 }
 
 pub fn random_token() -> Result<String> {
@@ -114,6 +116,7 @@ impl Config {
             ensure!(!p.name.trim().is_empty(), "empty process name");
             ensure!(p.program.is_absolute() && p.cwd.is_absolute(), "{}: absolute program and cwd required", p.id);
             ensure!(!p.program.to_string_lossy().contains('\0') && !p.cwd.to_string_lossy().contains('\0') && p.args.iter().all(|a| !a.contains('\0')), "{}: NUL in command", p.id);
+            p.detection.validate().with_context(|| format!("{}: invalid detection profile", p.id))?;
             crate::environment::validate(&p.env).with_context(|| format!("{}: invalid environment overrides", p.id))?;
             let extension = p.program.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
             ensure!(matches!(extension.as_str(), "exe" | "bat" | "cmd"), "{}: use EXE, BAT or CMD", p.id);
