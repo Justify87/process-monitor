@@ -358,14 +358,43 @@ def main():
             page.wait_for_function("(prior) => document.querySelector(\'#processes [data-console=terminal] .xterm-rows\').textContent !== prior",arg=prior,timeout=10000)
             assert len(terminal_requests)==1,"unexpected duplicate stream"
             page.screenshot(path="desktop-console.png",full_page=True)
+            # Keep two independent viewers alive across status refresh and
+            # application-list reconciliation; closing one must not close the other.
+            first_row=page.locator("#processes article").filter(has_text="Ping from UI")
+            first_terminal=first_row.locator(".xterm").element_handle()
+            first_button=first_row.get_by_role("button",name="Console",exact=True).element_handle()
+            headers={"Authorization":"Bearer "+url.split("#")[1]}
+            settings=page.request.get(urllib.parse.urljoin(page.url,"/api/settings"),headers=headers).json()
+            candidate={k:settings[k] for k in ("instance","revision","port","debug","terminal_retention_mib","process")}
+            candidate["process"]=[*settings["process"],{**settings["process"][0],"id":uuid.uuid4().hex,"name":"Parallel terminal","args":["-n","120","127.0.0.2"]}]
+            response=page.request.put(urllib.parse.urljoin(page.url,"/api/settings"),headers=headers,data=candidate)
+            assert response.ok, response.text()
+            second_row=page.locator("#processes article").filter(has_text="Parallel terminal")
+            second_row.get_by_role("button",name="Start",exact=True).click()
+            second_row.get_by_role("button",name="Console",exact=True).click()
+            expect(second_row.locator(".xterm-rows")).to_contain_text("127.0.0.2",timeout=10000)
+            expect(first_row.locator(".xterm-rows")).to_contain_text("127.0.0.1")
+            assert first_terminal.evaluate("(node) => node.isConnected")
+            assert first_button.evaluate("(node) => node.isConnected")
+            assert len(terminal_requests)==2
+            with page.expect_event("requestfailed",predicate=lambda req:req.url.endswith("/console"),timeout=10000):
+                second_row.get_by_role("button",name="Console",exact=True).click()
+            expect(first_row.locator(".xterm")).to_be_visible()
+            page.once("dialog",lambda dialog:dialog.accept())
+            second_row.get_by_role("button",name="Stop",exact=True).click()
+            expect(second_row.get_by_role("button",name="Start",exact=True)).to_be_enabled(timeout=10000)
+            page.once("dialog",lambda dialog:dialog.accept())
+            second_row.get_by_role("button",name="Remove",exact=True).click()
+            expect(second_row).to_have_count(0,timeout=10000)
+            assert first_terminal.evaluate("(node) => node.isConnected")
             with page.expect_event("requestfailed",predicate=lambda req:req.url.endswith("/console"),timeout=10000):
                 page.get_by_role("button",name="Console",exact=True).click()
             assert not page.locator("#processes [data-console=terminal] .xterm").count(),"closed view retained terminal renderer"
-            assert len(terminal_requests)==len(terminal_ended)==1,"closed view retained active stream"
+            assert len(terminal_requests)==len(terminal_ended)==2,"closed view retained active stream"
             page.get_by_role("button",name="Console",exact=True).click()
             expect(page.locator("#processes [data-console=status]")).to_contain_text("Live",timeout=10000)
             expect(rows).to_contain_text("127.0.0.1",timeout=10000)
-            assert len(terminal_requests)==2,"reopened view did not reconnect"
+            assert len(terminal_requests)==3,"reopened view did not reconnect"
             # Headless Chromium may keep all tabs visible; exercise the real
             # application visibility handler with a controlled document property.
             with page.expect_event("requestfailed",predicate=lambda req:req.url.endswith("/console"),timeout=2000):
