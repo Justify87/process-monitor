@@ -1,8 +1,8 @@
 //! One native lifecycle signal per verified desktop supervisor instance.
 //! Jobs, ConPTY, configuration, and HTTP remain exclusively in the supervisor.
 use anyhow::{Context, Result, ensure};
-use std::{io::{BufRead, BufReader, Write}, net::TcpStream, os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle}, time::Duration};
-use windows_sys::Win32::{Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT}, System::Threading::{CreateEventW, OpenEventW, SetEvent, ResetEvent, WaitForSingleObject, EVENT_MODIFY_STATE}};
+use std::{io::{Read, Write}, net::TcpStream, os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle}, time::{Duration, Instant}};
+use windows_sys::Win32::{Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT}, System::Threading::{CreateEventW, OpenEventW, SetEvent, ResetEvent, WaitForSingleObject}};
 
 pub struct ExitEvent(OwnedHandle);
 impl ExitEvent {
@@ -25,11 +25,6 @@ impl ExitEvent {
         let event = Self::owned(handle)?;
         ensure!(!existing, "desktop event identity already exists");
         Ok(event)
-    }
-    pub fn open(url: &str) -> Result<Self> {
-        let (_, token) = endpoint(url)?;
-        let name = Self::name(token)?;
-        Self::owned(unsafe { OpenEventW(0x00100000 /* SYNCHRONIZE */ | EVENT_MODIFY_STATE, 0, name.as_ptr()) })
     }
     pub fn anonymous() -> Result<Self> {
         Self::owned(unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) })
@@ -56,6 +51,31 @@ impl ExitEvent {
     }
 }
 
+/// The tray can wait for a confirmed detach, but cannot change that state.
+pub struct ExitWaiter(OwnedHandle);
+impl ExitWaiter {
+    pub fn open(url: &str) -> Result<Self> {
+        let (_, token) = endpoint(url)?;
+        let name = ExitEvent::name(token)?;
+        let event = ExitEvent::owned(unsafe { OpenEventW(0x00100000 /* SYNCHRONIZE */, 0, name.as_ptr()) })?;
+        Ok(Self(event.0))
+    }
+    pub fn raw(&self) -> HANDLE { self.0.as_raw_handle() }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopPreferences {
+    pub open_dashboard_on_launch: bool,
+    pub stop_managed_on_exit: bool,
+}
+impl DesktopPreferences {
+    pub fn wire(&self) -> String {
+        format!("open_dashboard_on_launch = {}\nstop_managed_on_exit = {}\n",
+            self.open_dashboard_on_launch, self.stop_managed_on_exit)
+    }
+}
+
 fn endpoint(url: &str) -> Result<(&str, &str)> {
     let (host, token) = url.strip_prefix("http://").and_then(|s| s.split_once("/#")).context("invalid desktop endpoint")?;
     ensure!(host.strip_prefix("127.0.0.1:").and_then(|s| s.parse::<u16>().ok()).is_some_and(|p| p != 0), "invalid desktop host");
@@ -73,17 +93,68 @@ pub fn request_attach(url: &str) -> Result<()> { post(url, "/api/desktop/attach"
 
 pub fn report_browser_failure(url: &str) -> Result<()> { post(url, "/api/desktop/browser-failure") }
 
+/// Only these two small booleans are needed by the native client. The
+/// endpoint is authenticated and the response is fixed-length, not streamed.
+pub fn preferences(url: &str) -> Result<Option<DesktopPreferences>> {
+    let (status, body) = request(url, "GET", "/api/desktop/preferences", true)?;
+    match status {
+        200 => Ok(Some(toml::from_str(std::str::from_utf8(&body)?)
+            .context("invalid desktop preferences response")?)),
+        404 => Ok(None), // authenticated non-desktop owner
+        _ => anyhow::bail!("Desktop preferences unavailable (HTTP {status}). Try opening Process Monitor again."),
+    }
+}
+
 fn post(url: &str, path: &str) -> Result<()> {
+    let (status, _) = request(url, "POST", path, false)?;
+    ensure!(status == 202, "Desktop lifecycle request was not accepted (HTTP {status}). The supervisor may be stopping or the saved exit preference may have changed; try again.");
+    Ok(())
+}
+
+fn remaining(deadline: Instant) -> Result<Duration> {
+    let time = deadline.saturating_duration_since(Instant::now());
+    ensure!(!time.is_zero(), "desktop request deadline exceeded");
+    Ok(time.max(Duration::from_millis(1)))
+}
+
+fn request(url: &str, method: &str, path: &str, want_body: bool) -> Result<(u16, Vec<u8>)> {
     let (host, token) = endpoint(url)?;
     let address = host.parse().context("invalid desktop address")?;
-    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2))?;
-    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
-    write!(stream, "POST {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
-    let mut response = String::new();
-    BufReader::new(stream).read_line(&mut response)?;
-    ensure!(response.starts_with("HTTP/1.1 202 "), "Desktop lifecycle request was not accepted. The supervisor may be stopping or the saved exit preference may have changed; try again.");
-    Ok(())
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut stream = TcpStream::connect_timeout(&address, remaining(deadline)?)?;
+    let req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    let mut bytes = req.as_bytes();
+    while !bytes.is_empty() {
+        stream.set_write_timeout(Some(remaining(deadline)?))?;
+        let n = stream.write(bytes)?;
+        ensure!(n != 0, "desktop request connection closed");
+        bytes = &bytes[n..];
+    }
+    let mut response = Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        stream.set_read_timeout(Some(remaining(deadline)?))?;
+        let n = stream.read(&mut chunk)?;
+        ensure!(n != 0, "desktop response ended before completion");
+        response.extend_from_slice(&chunk[..n]);
+        ensure!(response.len() <= 8192, "desktop response too large");
+        if let Some(header_end) = response.windows(4).position(|w| w == b"\r\n\r\n") {
+            let headers = std::str::from_utf8(&response[..header_end])?;
+            let mut lines = headers.split("\r\n");
+            let status = lines.next().and_then(|line| line.strip_prefix("HTTP/1.1 "))
+                .and_then(|line| line.split_whitespace().next()).and_then(|code| code.parse::<u16>().ok())
+                .context("invalid desktop HTTP response")?;
+            if !want_body || status != 200 { return Ok((status, Vec::new())); }
+            let len = lines.find_map(|line| line.split_once(':').and_then(|(name, value)|
+                name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().ok()).flatten()))
+                .context("missing desktop response length")?;
+            ensure!(len <= 1024, "desktop preferences response too large");
+            let body_start = header_end + 4;
+            if response.len() >= body_start + len {
+                return Ok((status, response[body_start..body_start + len].to_vec()));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -93,12 +164,14 @@ mod tests {
     fn named_event_reconnects_without_recreating_supervisor() {
         let token = crate::config::random_token().unwrap();
         let event = ExitEvent::create(&token).unwrap();
-        let tray = ExitEvent::open(&format!("http://127.0.0.1:8787/#{token}")).unwrap();
-        assert!(!tray.signaled().unwrap());
+        let tray = ExitWaiter::open(&format!("http://127.0.0.1:8787/#{token}")).unwrap();
+        assert_eq!(unsafe { WaitForSingleObject(tray.raw(), 0) }, WAIT_TIMEOUT);
+        assert_eq!(unsafe { SetEvent(tray.raw()) }, 0, "tray must not have modify rights");
         event.signal().unwrap();
-        assert!(tray.signaled().unwrap());
-        tray.reset().unwrap();
+        assert_eq!(unsafe { WaitForSingleObject(tray.raw(), 0) }, WAIT_OBJECT_0);
+        assert_eq!(unsafe { ResetEvent(tray.raw()) }, 0, "tray must not reset detach");
+        event.reset().unwrap();
         assert!(!event.signaled().unwrap());
-        assert!(ExitEvent::open("http://example.org:8787/#bad").is_err());
+        assert!(ExitWaiter::open("http://example.org:8787/#bad").is_err());
     }
 }
