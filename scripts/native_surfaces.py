@@ -261,7 +261,7 @@ def retained_picker(hwnd, supervisor_pid):
     require(pid!=supervisor_pid and child_parent(pid)==supervisor_pid,
             "native picker is not a distinct direct supervisor child")
     require(identity["session"]==session_id(supervisor_pid),"picker is not in supervisor session")
-    handle=open_process(0x00100000|0x1000|1|0x0010,False,pid)
+    handle=open_process(0x00100000|0x1000|0x0400|1|0x0010,False,pid)
     require(handle,"cannot retain actual picker process handle")
     try:
         size=W.DWORD(32768)
@@ -394,8 +394,9 @@ def recovery_case(exe):
         # a tray and independence from workload/terminal identities.
         process=launch()
         endpoint=until(ready,"second recovered desktop unavailable")
-        owner_pid,_=fixture_supervisor(root)
-        supervisor_handle=open_process(0x00100000 | 0x1000 | 1 | 0x0010,False,owner_pid)
+        owner_identity=fixture_supervisor(root)
+        owner_pid=owner_identity[0]
+        supervisor_handle=open_process(0x00100000 | 0x1000 | 0x0400 | 1 | 0x0010,False,owner_pid)
         require(supervisor_handle,"cannot observe detached supervisor shutdown")
         wait_owner=bind(K,"WaitForSingleObject",W.DWORD,W.HANDLE,W.DWORD)
         owner_exit_code=bind(K,"GetExitCodeProcess",W.BOOL,W.HANDLE,C.POINTER(W.DWORD))
@@ -422,6 +423,10 @@ def recovery_case(exe):
                 row=next(e for e in api("/api/processes") if e["id"]=="native-detach")
                 return row if row["phase"]=="running" and row["root_pid"] else None
             workload=until(running,"native detached fixture did not start")
+            def terminal_identity():
+                return next((row["id"] for row in api("/api/console/sessions")
+                             if row["app_id"]=="native-detach"),None)
+            terminal=until(terminal_identity,"native detached fixture has no terminal session")
             require(api("/api/quit?stop_managed_on_exit=false","POST") is True,"detach rejected")
             require(process.wait(timeout=15)==0 and wait_owner(supervisor_handle,0)==258,"detached supervisor not running")
             require(running()["root_pid"]==workload["root_pid"],"detach replaced native workload")
@@ -454,6 +459,15 @@ def recovery_case(exe):
             picker=until(picker_window,"detached supervisor did not show actual native picker")
             picker_handle=retained_picker(picker,owner_pid)
             active=process_resources(picker_handle)
+            process=launch()
+            require(until(ready,"tray did not reattach with an open picker")==endpoint
+                    and fixture_supervisor(root)==owner_identity,"reattachment replaced the supervisor")
+            require(wait_owner(picker_handle,0)==258 and visible(picker)
+                    and running()["root_pid"]==workload["root_pid"]
+                    and terminal_identity()==terminal,"reattachment replaced picker, workload or terminal")
+            require(api("/api/quit?stop_managed_on_exit=false","POST") is True,"second detach rejected")
+            require(process.wait(timeout=15)==0 and wait_owner(picker_handle,0)==258,
+                    "detaching the replacement tray ended the picker")
             for path in ("/api/picker/folder","/api/service/start"):
                 try:
                     api(path,"POST")
@@ -467,8 +481,8 @@ def recovery_case(exe):
                     f"host loss was not distinguished from user cancellation: {outcome}")
             close_handle(picker_handle)
             picker_handle=None
-            require(running()["root_pid"]==workload["root_pid"] and config.read_bytes()==saved,
-                    "picker host loss changed workload or configuration")
+            require(running()["root_pid"]==workload["root_pid"] and terminal_identity()==terminal
+                    and config.read_bytes()==saved,"picker host loss changed workload, terminal or configuration")
 
             # Abort a real HTTP/1 connection after native initialization.
             # An RST is observable by the server; do not simulate cancellation
@@ -484,8 +498,8 @@ def recovery_case(exe):
             require(wait_owner(picker_handle,10000)==0,"observable HTTP disconnect left a picker process")
             close_handle(picker_handle)
             picker_handle=None
-            require(running()["root_pid"]==workload["root_pid"] and config.read_bytes()==saved,
-                    "picker request abort changed workload or configuration")
+            require(running()["root_pid"]==workload["root_pid"] and terminal_identity()==terminal
+                    and config.read_bytes()==saved,"picker request abort changed workload, terminal or configuration")
 
             # A third actual picker cannot depend on a cooperative COM
             # message loop: suspend the exact dialog-owning thread.
@@ -501,7 +515,8 @@ def recovery_case(exe):
             require(suspended_thread,"cannot open picker dialog thread")
             suspend=bind(K,"SuspendThread",W.DWORD,W.HANDLE)
             require(suspend(suspended_thread)==0,"could not suspend actual picker dialog thread")
-            require(running()["root_pid"]==workload["root_pid"],"blocked picker affected process management")
+            require(running()["root_pid"]==workload["root_pid"] and terminal_identity()==terminal,
+                    "blocked picker affected process or terminal management")
             after=process_resources(supervisor_handle)
             (EVIDENCE/"picker-resources.json").write_text(json.dumps({
                 "supervisor_before":baseline,"picker_active":active,
@@ -528,37 +543,49 @@ def recovery_case(exe):
                 require(wait_owner(picker_handle,5000)==0,"picker outlived supervisor cleanup")
                 close_handle(picker_handle)
             if picker_thread is not None: picker_thread.join(5)
-        # A forced supervisor loss must close the private job even without
-        # Rust destructors or a shutdown request. Keep exact child handles.
-        process=launch()
-        endpoint=until(ready,"crash fixture endpoint unavailable")
-        owner_pid,_=fixture_supervisor(root)
-        supervisor_handle=open_process(0x00100000|0x1000|1,False,owner_pid)
-        require(supervisor_handle,"crash fixture supervisor handle unavailable")
-        picker_handle=None
-        picker_thread=None
-        try:
-            picker_thread,outcome=start_picker()
-            picker=until(picker_window,"crash fixture picker unavailable")
-            picker_handle=retained_picker(picker,owner_pid)
-            require(terminate_owner(supervisor_handle,9),"inject supervisor crash")
-            require(wait_owner(supervisor_handle,5000)==0,"crashed supervisor still running")
-            require(wait_owner(picker_handle,5000)==0,"supervisor crash orphaned picker host")
-            require(not visible(picker),"picker window survived supervisor crash")
-            picker_thread.join(5)
-            require(not picker_thread.is_alive() and outcome and outcome[0][0]=="transport",
-                    "crashed supervisor reported a successful native selection")
-            require(config.read_bytes()==saved,"supervisor crash changed saved configuration")
-            print("Actual supervisor crash closed isolated picker job",flush=True)
-        finally:
-            if wait_owner(supervisor_handle,0)==258:
-                require(terminate_owner(supervisor_handle,1),"cleanup crash fixture supervisor")
-                require(wait_owner(supervisor_handle,5000)==0,"crash fixture supervisor survived cleanup")
-            close_handle(supervisor_handle)
-            if picker_handle:
-                require(wait_owner(picker_handle,5000)==0,"crash fixture orphaned picker")
-                close_handle(picker_handle)
-            if picker_thread is not None: picker_thread.join(5)
+        # Both orderly attached shutdown and forced owner loss must close the job.
+        for crash in (False,True):
+            process=launch()
+            endpoint=until(ready,"crash fixture endpoint unavailable")
+            owner_pid,_=fixture_supervisor(root)
+            supervisor_handle=open_process(0x00100000|0x1000|1,False,owner_pid)
+            require(supervisor_handle,"crash fixture supervisor handle unavailable")
+            picker_handle=None
+            picker_thread=None
+            try:
+                picker_thread,outcome=start_picker()
+                picker=until(picker_window,"crash fixture picker unavailable")
+                picker_handle=retained_picker(picker,owner_pid)
+                if crash:
+                    require(terminate_owner(supervisor_handle,9),"inject supervisor crash")
+                    require(wait_owner(supervisor_handle,5000)==0,"crashed supervisor still running")
+                else:
+                    require(api("/api/quit","POST") is True,"attached idle shutdown rejected")
+                    require(wait_owner(supervisor_handle,15000)==0,"attached supervisor shutdown blocked by picker")
+                    code=W.DWORD()
+                    require(owner_exit_code(supervisor_handle,C.byref(code)) and code.value==0,
+                            "attached supervisor failed clean shutdown")
+                    require((root/"monitor.lock").read_bytes()==b"","attached supervisor endpoint survived")
+                    require(process.wait(timeout=15)==0,"attached tray survived supervisor shutdown")
+                require(wait_owner(picker_handle,5000)==0,"supervisor crash orphaned picker host")
+                require(not visible(picker),"picker window survived supervisor crash")
+                picker_thread.join(5)
+                require(not picker_thread.is_alive() and (outcome and outcome[0][0]=="transport" if crash
+                        else outcome==[("status",503)]),"unexpected picker response during supervisor exit")
+                require(config.read_bytes()==saved,"supervisor crash changed saved configuration")
+                print("Actual supervisor "+("crash" if crash else "attached shutdown")+" closed isolated picker job",flush=True)
+            finally:
+                if wait_owner(supervisor_handle,0)==258:
+                    require(terminate_owner(supervisor_handle,1),"cleanup crash fixture supervisor")
+                    require(wait_owner(supervisor_handle,5000)==0,"crash fixture supervisor survived cleanup")
+                close_handle(supervisor_handle)
+                if picker_handle:
+                    require(wait_owner(picker_handle,5000)==0,"crash fixture orphaned picker")
+                    close_handle(picker_handle)
+                if picker_thread is not None: picker_thread.join(5)
+                if process.poll() is None:
+                    process.terminate()
+                    process.wait(timeout=10)
     finally:
         if process and process.poll() is None:
             process.kill();process.wait(timeout=10)

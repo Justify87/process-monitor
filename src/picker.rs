@@ -153,8 +153,8 @@ fn run_host(kind: Kind, cancel: &Event, shutdown: &Event) -> (Outcome, Result<()
     // A malformed or leaked endpoint must not block supervisor completion.
     // On the normal path the closed writer wakes the reader immediately.
     if unsafe { WaitForSingleObject(reader.as_raw_handle(), 1000) } != WAIT_OBJECT_0 {
-        // Exceptional I/O cancellation only; do not keep an unverified
-        // worker in an otherwise usable supervisor or admit another picker.
+        // Exceptional I/O cancellation only. A failure is sticky: do not
+        // admit another picker or report successful supervisor shutdown.
         unsafe { windows_sys::Win32::System::IO::CancelSynchronousIo(reader.as_raw_handle()); }
         if unsafe { WaitForSingleObject(reader.as_raw_handle(), 1000) } != WAIT_OBJECT_0 {
             return (Err(Error::Unavailable), Err(anyhow::anyhow!("picker result reader did not terminate")));
