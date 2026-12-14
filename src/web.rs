@@ -175,7 +175,7 @@ async fn check_instances(State(app): State<Shared>, RoutePath(id): RoutePath<Str
 }
 // Discovery is read-only and has no lifetime authority over the supervisor.
 async fn discovery_snapshot(app: &App) -> Result<Vec<crate::discovery::Process>> {
-    let mut stop=app.shutdown.clone();
+    let mut stop=app.shutdown.subscribe();
     tokio::select! {
         biased;
         _ = async { if !*stop.borrow() { let _=stop.changed().await; } } => anyhow::bail!("supervisor stopping"),
