@@ -586,6 +586,17 @@ def main():
             assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"), "terminal page overflows at 320px"
             page.set_viewport_size({"width":1100,"height":800})
             page.screenshot(path="desktop-console-vt.png",full_page=True)
+            # A failed connection must expose its distinct state and allow an
+            # explicit reconnect without remounting the application row.
+            console_endpoint="**/api/processes/"+fixture["id"]+"/console"
+            page.route(console_endpoint,lambda route:route.fulfill(status=503,body="temporary stream failure"))
+            page.get_by_role("button",name="Reconnect",exact=True).click()
+            expect(page.locator("#processes .console-view")).to_have_attribute("data-connection","error")
+            expect(page.locator("#processes [data-console=status]")).to_contain_text("HTTP 503")
+            expect(page.locator("#processes .xterm")).to_have_count(0)
+            page.unroute(console_endpoint)
+            page.get_by_role("button",name="Reconnect",exact=True).click()
+            expect(page.locator("#processes [data-console=terminal] .xterm-rows")).to_contain_text("TERMINAL_DONE",timeout=20000)
             response=page.request.get(urllib.parse.urljoin(page.url,"/api/processes/"+fixture["id"]+"/console/download"),headers=headers)
             assert response.ok
             transcript=response.body()

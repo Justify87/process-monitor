@@ -610,6 +610,7 @@ def verify_startup_observer():
             control.wait(timeout=10)
         probe.close()
     require(not probe.error, "startup observer failed")
+    (EVIDENCE / "startup-window-positive-control.json").write_text(json.dumps(probe.events, indent=2), encoding="utf-8")
 
 def shell_case(exe, saved_config=None):
     # Existing product already supplies shell launch. Do not substitute a fixture.

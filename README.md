@@ -9,9 +9,7 @@ Manage your local tools from one simple browser dashboard.</p>
 <p align="center"><strong><a href="https://github.com/Justify87/process-monitor/releases">↓ Download for Windows</a></strong><br>
 <a href="#quick-start">Quick start</a> · <a href="#windows-service">Windows service</a> · <a href="#help">Help</a></p>
 
-![Real Process Monitor dashboard showing a running test application, live status and process controls](docs/images/dashboard.png)
-
-*Sentinel dashboard captured during automated Windows testing with a synthetic test application. Light, Dark and System appearance options are available.*
+The compact dashboard includes application controls, expandable live consoles and Light, Dark and System appearance options. Real dashboard captures are produced by [Windows validation](https://github.com/Justify87/process-monitor/actions/workflows/windows.yml) in the `desktop-ui-evidence` artifact.
 
 ## What it does
 
@@ -31,16 +29,7 @@ Keep ComfyUI, local servers and other background applications in one place.
 3. Click **Add application**. Enter a name, select the EXE or batch file and working directory, and add arguments if needed (one field per argument, EXE only).
 4. Click **Save application**, then **Start**.
 
-<details>
-<summary>Show the application editor</summary>
-
-![Application editor with file and folder selection, arguments and startup options](docs/images/add-application.png)
-
-*Sentinel application editor captured during automated Windows testing; use your own application paths and arguments.*
-
-</details>
-
-To reopen the dashboard, double-click the running EXE again or use the tray icon. To edit or remove an application, stop it first. **Exit Process Monitor** in the tray shuts down the monitor and all its managed applications.
+To reopen the dashboard, double-click the running EXE again or use the tray icon. Use the labelled icon actions to restart, edit or remove an application; stop it before editing or removing it. **Exit Process Monitor** in the tray shuts down the monitor and all its managed applications.
 
 > [!NOTE]
 > Releases are previews; real workloads, GPU access and login/logout behavior still need validation on your PC. The EXE is unsigned, so Windows may show a SmartScreen warning. Only run trusted downloads; a SHA-256 checksum is provided.

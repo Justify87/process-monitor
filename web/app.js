@@ -163,8 +163,18 @@ function createApplicationRow(id){
     if(iconOnly)button.setAttribute('aria-label',label);
     button.onclick=handler;button.title=label;controls.append(button);return button;
   }
-  const start=actionButton('start','Start',()=>act(id,'start'),'primary');
-  const stop=actionButton('stop','Stop',()=>act(id,'stop'));
+  let primaryAction='start',secondaryAction='stop';
+  const power=actionButton('start','Start',()=>act(id,primaryAction),'primary');
+  const alternative=actionButton('stop','Stop',()=>act(id,secondaryAction),'',true);
+  function setPower(button,action,iconOnly){
+    if(button.dataset.action===action)return;
+    const label=action==='start'?'Start':'Stop';
+    button.dataset.action=action;
+    button.title=label;
+    button.replaceChildren(icon(action));
+    if(iconOnly)button.setAttribute('aria-label',label);
+    else button.append(document.createTextNode(label));
+  }
   actionButton('restart','Restart',()=>act(id,'restart'),'',true);
   const edit=actionButton('edit','Edit',()=>openEditor(id),'',true);
   const remove=actionButton('remove','Remove',()=>removeApplication(id),'danger',true);
@@ -180,9 +190,12 @@ function createApplicationRow(id){
     const pid='Root PID: '+(p.root_pid??'—')+' · Tree: '+(p.active_processes??'—');
     setText(metadata,pid+' · Uptime: '+uptime(p.uptime_seconds)+' · Last exit: '+(p.last_exit??'—')+' · Auto-restart: '+(p.autorestart?'On ('+p.retries+'/5)':'Off'));
     setText(error,p.error||'');error.hidden=!p.error;
-    start.disabled=['starting','running','stopping','unknown'].includes(phase);
-    stop.disabled=['stopped','exited'].includes(phase);
-    start.hidden=start.disabled;stop.hidden=stop.disabled;
+    const canStart=!['starting','running','stopping','unknown'].includes(phase);
+    const canStop=!['stopped','exited'].includes(phase);
+    primaryAction=canStop&&(!canStart||phase==='restart_wait')?'stop':'start';
+    secondaryAction=primaryAction==='start'?'stop':'start';
+    setPower(power,primaryAction,false);setPower(alternative,secondaryAction,true);
+    alternative.hidden=!(canStart&&canStop);
     edit.disabled=remove.disabled=!p.editable;
     edit.title=p.editable?'Edit':'Stop this application and cancel queued restarts first';
     remove.title=p.editable?'Remove':'Stop this application and cancel queued restarts first';
