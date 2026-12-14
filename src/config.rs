@@ -282,6 +282,7 @@ cwd = 'C:\Apps'
         let original = std::fs::read(&path).unwrap();
         let loaded = Config::load(&path).unwrap();
         assert!(loaded.debug);
+        assert!(loaded.open_dashboard_on_launch);
         assert_eq!(loaded.port, 12345);
         assert_eq!(loaded.token, c.token);
         c.port = 0;

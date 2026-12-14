@@ -599,7 +599,7 @@ async fn quit(State(app): State<Shared>) -> Response {
     } else { (StatusCode::CONFLICT, "Stop the Windows service through Services.").into_response() }
 }
 
-pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shutdown: impl Future<Output = ()>, ready: impl FnOnce(&str) -> Result<()>, stopping: impl FnOnce() -> Result<()>, picker: Option<crate::picker::Client>, mode: Mode) -> Result<()> {
+pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shutdown: impl Future<Output = ()>, ready: impl FnOnce(&str, bool) -> Result<()>, stopping: impl FnOnce() -> Result<()>, picker: Option<crate::picker::Client>, mode: Mode) -> Result<()> {
     let interactive = mode.can_quit();
     let mut quit_rx = stop.subscribe();
     let (config, first) = match std::fs::metadata(config_path) {
@@ -638,6 +638,7 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         else { Entry::new(p, history.clone()).for_service(mode == Mode::Service) }
     }).collect();
     if mode.separate() { tracing::info!("Separate desktop session: automatic workload startup suppressed"); }
+    let open_dashboard_on_launch = config.open_dashboard_on_launch;
     let app = Arc::new(App {
         token: config.token.clone(),
         session_token,
@@ -688,7 +689,7 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
     let mut server = tokio::spawn(async move { axum::serve(listener, router).await });
     if let Err(error) = confirm_ready(&app).await.and_then(|_| {
         anyhow::ensure!(!*stop.borrow(), "shutdown requested during startup");
-        ready(&url)
+        ready(&url, open_dashboard_on_launch)
     }) {
         server.abort();
         let _ = server.await;

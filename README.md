@@ -40,7 +40,7 @@ Keep ComfyUI, local servers and other background applications in one place.
 
 </details>
 
-To reopen the dashboard, double-click the EXE again or use the tray icon. To edit or remove an application, stop it first. **Exit Process Monitor** in the tray shuts down the monitor and all its managed applications.
+To reopen the dashboard, double-click the running EXE again or use the tray icon. To edit or remove an application, stop it first. **Exit Process Monitor** in the tray shuts down the monitor and all its managed applications.
 
 > [!NOTE]
 > Releases are previews; real workloads, GPU access and login/logout behavior still need validation on your PC. The EXE is unsigned, so Windows may show a SmartScreen warning. Only run trusted downloads; a SHA-256 checksum is provided.

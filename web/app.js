@@ -17,6 +17,7 @@ const glyphs={
   apps:'<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
   settings:'<path d="M3 6h4m4 0h10M3 12h10m4 0h4M3 18h3m4 0h11"/><circle cx="9" cy="6" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="8" cy="18" r="2"/>',
   service:'<rect x="3" y="3" width="18" height="8" rx="2"/><rect x="3" y="13" width="18" height="8" rx="2"/><path d="M7 7h.1M7 17h.1M11 7h6M11 17h6"/>',
+  chevron:'<path d="m9 6 6 6-6 6"/>',
   logs:'<path d="M6 3h8l4 4v14H6zM14 3v5h4M9 12h6M9 16h6"/>',
   info:'<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.1"/>',
   start:'<path d="m8 5 12 7-12 7z"/>',
@@ -127,57 +128,66 @@ async function exclusive(label,work){
   }
 }
 function uptime(s){return s==null?'—':Math.floor(s/3600)+'h '+Math.floor(s%3600/60)+'m '+s%60+'s';}
+// Each application owns a stable row, terminal DOM and stream controller.
+// Only observed fields change on status refresh, not the controls or terminal.
+function createApplicationRow(id){
+  const row=el('article',undefined,'process'),top=el('div',undefined,'process-row');
+  const info=el('div',undefined,'info'),title=el('div',undefined,'process-title'),controls=el('div',undefined,'controls');
+  const name=el('h3'),status=el('span'),metadata=el('p',undefined,'muted'),error=el('p',undefined,'error');
+  name.id='application-title-'+id;row.setAttribute('aria-labelledby',name.id);
+  title.append(name,status);info.append(title,metadata,error);
+  const root=cloneConsole();root.classList.add('inline-console');root.id='application-console-'+id;
+  const viewer=createConsole(root,()=>({id,history:null}),()=>panel==='process');
+  const toggle=withIcon(el('button','Console','console-toggle'),'chevron');
+  toggle.setAttribute('aria-controls',root.id);toggle.setAttribute('aria-expanded','false');
+  toggle.onclick=()=>{
+    root.hidden=!root.hidden;toggle.setAttribute('aria-expanded',String(!root.hidden));
+    if(root.hidden)viewer.close();else viewer.open();
+  };
+  controls.append(toggle);
+  function actionButton(action,label,handler,cls=''){
+    const button=withIcon(el('button',label,cls),action);
+    button.onclick=handler;button.title=label;controls.append(button);return button;
+  }
+  const start=actionButton('start','Start',()=>act(id,'start'),'primary');
+  const stop=actionButton('stop','Stop',()=>act(id,'stop'));
+  actionButton('restart','Restart',()=>act(id,'restart'));
+  const edit=actionButton('edit','Edit',()=>openEditor(id));
+  const remove=actionButton('remove','Remove',()=>removeApplication(id),'danger');
+  top.append(info,controls);row.append(top,root);
+  let phase=null;
+  function setText(node,value){if(node.textContent!==value)node.textContent=value;}
+  function update(p){
+    setText(name,p.name);
+    if(phase!==p.phase){
+      phase=p.phase;status.className='phase '+phase;
+      status.replaceChildren(icon(phaseIcons[phase]||'unknown'),document.createTextNode(phases[phase]||phase));
+    }
+    const pid='Root PID: '+(p.root_pid??'—')+' · Tree: '+(p.active_processes??'—');
+    setText(metadata,pid+' · Uptime: '+uptime(p.uptime_seconds)+' · Last exit: '+(p.last_exit??'—')+' · Auto-restart: '+(p.autorestart?'On ('+p.retries+'/5)':'Off'));
+    setText(error,p.error||'');error.hidden=!p.error;
+    start.disabled=['starting','running','stopping','unknown'].includes(phase);
+    stop.disabled=['stopped','exited'].includes(phase);
+    edit.disabled=remove.disabled=!p.editable;
+    edit.title=p.editable?'Edit':'Stop this application and cancel queued restarts first';
+    remove.title=p.editable?'Remove':'Stop this application and cancel queued restarts first';
+    root.querySelector('[data-console=terminal]').setAttribute('aria-label',p.name+' — read-only application terminal');
+    viewer.processState((phases[phase]||phase)+' · '+pid);
+  }
+  return {row,root,toggle,viewer,update};
+}
 function render(items){
   $('running').textContent=items.filter(p=>p.phase==='running').length;
   $('total').textContent=items.length;
   $('attention').textContent=items.filter(p=>['failed','unknown','restart_wait'].includes(p.phase)).length;
-  const focusKey=document.activeElement?.dataset.controlKey;
   const ids=new Set(items.map(p=>p.id));
   for(const [id,record] of applicationRows){
     if(!ids.has(id)){record.viewer.close();record.row.remove();applicationRows.delete(id);}
   }
   const rows=items.map(p=>{
     let record=applicationRows.get(p.id);
-    if(!record){
-      const row=el('article',undefined,'process'),top=el('div',undefined,'process-row');
-      const root=cloneConsole();root.classList.add('inline-console');
-      root.id='application-console-'+p.id;
-      const viewer=createConsole(root,()=>({id:p.id,history:null}),()=>panel==='process');
-      row.append(top,root);record={row,top,root,viewer,signature:null};
-      applicationRows.set(p.id,record);
-    }
-    const {row,top,root,viewer}=record;
-    // The terminal DOM is never replaced or detached by status refresh.
-    viewer.processState((phases[p.phase]||p.phase)+' · Root PID: '+(p.root_pid??'—')+' · Tree: '+(p.active_processes??'—'));
-    const signature=JSON.stringify(p);
-    if(record.signature===signature)return row;
-    record.signature=signature;
-    const info=el('div',undefined,'info'),title=el('div',undefined,'process-title'),controls=el('div',undefined,'controls');
-    const status=withIcon(el('span',phases[p.phase]||p.phase,'phase '+p.phase),phaseIcons[p.phase]||'unknown');
-    title.append(el('h3',p.name),status);
-    const recovery=el('span','Auto-restart: '+(p.autorestart?'On ('+p.retries+'/5)':'Off'),p.autorestart?'recovery':'');
-    const history=el('p','Last root exit: '+(p.last_exit??'—')+' · ','muted');history.append(recovery);
-    info.append(title,el('p','Root PID: '+(p.root_pid??'—')+' · Tree: '+(p.active_processes??'—')+' · Uptime: '+uptime(p.uptime_seconds),'muted'),history);
-    if(p.error)info.append(el('p',p.error,'error'));
-    function button(action,label,handler,disabled=false,cls=''){
-      const b=withIcon(el('button',label,cls),action);b.dataset.controlKey=p.id+':'+action;b.disabled=disabled;b.onclick=handler;b.title=label;
-      if(disabled&&['edit','remove'].includes(action))b.title='Stop this application and cancel queued restarts first';
-      controls.append(b);
-    }
-    button('start','Start',()=>act(p.id,'start'),['starting','running','stopping','unknown'].includes(p.phase),'primary');
-    button('stop','Stop',()=>act(p.id,'stop'),['stopped','exited'].includes(p.phase));
-    button('restart','Restart',()=>act(p.id,'restart'));
-    button('edit','Edit',()=>openEditor(p.id),!p.editable);
-    button('remove','Remove',()=>removeApplication(p.id),!p.editable,'danger');
-    const toggle=withIcon(el('button','Console','console-toggle'),'logs');
-    toggle.dataset.controlKey=p.id+':logs';toggle.setAttribute('aria-controls',root.id);
-    toggle.setAttribute('aria-expanded',String(!root.hidden));
-    toggle.onclick=()=>{
-      root.hidden=!root.hidden;toggle.setAttribute('aria-expanded',String(!root.hidden));
-      if(root.hidden)viewer.close();else viewer.open();
-    };
-    controls.prepend(toggle);record.toggle=toggle;
-    top.replaceChildren(info,controls);return row;
+    if(!record){record=createApplicationRow(p.id);applicationRows.set(p.id,record);}
+    record.update(p);return record.row;
   });
   if(!rows.length){
     const empty=el('div',undefined,'empty'),art=el('div',undefined,'empty-art');
@@ -186,11 +196,8 @@ function render(items){
     empty.append(art,el('h3','No applications yet'),el('p','Choose Add application to configure your first background application.','muted'));rows.push(empty);
   }
   const container=$('processes');
-  // Reconcile in place. Do not detach existing xterm renderers or move focus
-  // on the ordinary status refresh path.
   for(const child of [...container.children])if(!rows.includes(child))child.remove();
   for(let i=0;i<rows.length;i++)if(container.children[i]!==rows[i])container.insertBefore(rows[i],container.children[i]||null);
-  if(focusKey&&!busy)Array.from($('processes').querySelectorAll('[data-control-key]')).find(b=>b.dataset.controlKey===focusKey)?.focus({preventScroll:true});
 }
 async function refresh(){
   if(!token||busy||closing)return;
@@ -449,7 +456,7 @@ for(const button of document.querySelectorAll('[data-service]')){
     }catch(e){try{await loadService();}catch{}throw e;}
   });
 }
-async function loadView(name,id=null){
+async function loadView(name){
   if(name==='process'){clearDraft();showPanel(name);return;}
   if(name==='service'){await loadService();return;}
   const s=await request('/api/settings');
@@ -472,12 +479,13 @@ async function loadView(name,id=null){
     $('open-data').hidden=!s.desktop;
     $('diagnostic-log').textContent=log;$('diagnostic-log').hidden=false;
     historyRoot.hidden=true;
+    $('refresh-log').hidden=$('copy-log').hidden=false;
     showPanel('diagnostics');
   }
 }
-async function navigate(name,id=null,force=false){
+async function navigate(name,force=false){
   if(busy||(!force&&panel===name&&name!=='diagnostics')||!mayLeave())return;
-  await exclusive('Loading '+name+'…',async()=>{await loadView(name,id);notice('');});
+  await exclusive('Loading '+name+'…',async()=>{await loadView(name);notice('');});
 }
 
 // One implementation, independent state and lifecycle for each mounted viewer.
@@ -505,201 +513,208 @@ function cloneConsole(){return $('console-template').content.firstElementChild.c
 function createConsole(root,selection,visible){
   const node=role=>root.querySelector('[data-console="'+role+'"]');
   let consoleSession=null,terminalFontSize=13;
-function closeConsole(){
-  const old=consoleSession;consoleSession=null;
-  if(old){old.controller.abort();old.term?.dispose();}
-  node('terminal').replaceChildren();
-  node('status').textContent='Not connected';
-  delete node('status').dataset.replayComplete;
-  delete node('status').dataset.renderedBytes;
-  node('search-status').textContent='';
-  node('search').value='';
-}
-function consoleVisible(){return visible()&&!root.hidden&&!!token&&!closing&&!document.hidden&&!$('dashboard').hidden;}
-async function openConsole(){
-  if(!consoleVisible()||consoleSession)return;
-  const session={controller:new AbortController(),term:null,follow:true,...selection(),sessionId:null};
-  consoleSession=session;
-  const signal=session.controller.signal,active=()=>consoleSession===session&&!signal.aborted;
-  node('status').textContent='Loading terminal…';
-  node('follow').setAttribute('aria-pressed','true');
-  try{
-    await terminalAssets();
-    if(!active())return;
-    function newParser(){
-      session.term?.dispose();
-      node('terminal').replaceChildren();
-      const term=new globalThis.Terminal({cols:120,rows:30,scrollback:10000,disableStdin:true,
-        cursorBlink:false,fontFamily:'Consolas, ui-monospace, monospace',fontSize:terminalFontSize,
-        theme:{background:'#10131c',foreground:'#e4e6f0',cursor:'#a8aec4'},
-        linkHandler:{activate:()=>{},allowNonHttpProtocols:false}});
-      session.term=term;term.open(node('terminal'));updateTerminalZoom();
-      term.parser.registerOscHandler(52,()=>true);
-      term.parser.registerOscHandler(8,()=>true);
-      term.onScroll(()=>{if(!session.writing&&session.follow&&term.buffer.active.viewportY<term.buffer.active.baseY){session.follow=false;node('follow').setAttribute('aria-pressed','false');}});
-      return term;
-    }
-    let term=newParser();
-    const endpoint=session.history?'/api/console/sessions/'+encodeURIComponent(session.history)+'/stream':'/api/processes/'+encodeURIComponent(session.id)+'/console';
-    const res=await fetch(endpoint,{
-      headers:{Authorization:'Bearer '+token},cache:'no-store',credentials:'omit',signal});
-    if(!active())return;
-    if(!res.ok||!res.body)throw new Error('Console unavailable (HTTP '+res.status+')');
-    // BYOB bounds individual reads even when Chromium has a large amount
-    // of locally available response data. The staging buffer, one read and
-    // incomplete frame together remain below the 1 MiB receive budget.
-    const READ_BYTES=256*1024, BATCH_BYTES=256*1024;
-    const reader=res.body.getReader({mode:'byob'});
-    let readBuffer=new ArrayBuffer(READ_BYTES);
-    let pending=new Uint8Array(0),offset=0n,partial=false,ended=false,statusText='';
-    let batch=new Uint8Array(BATCH_BYTES),batchLength=0,renderedOffset=0n;
-    let historical=!!session.history;
-    const statusNode=node('status');
-    function renderTerminalStatus(){
-      const restoring=!ended&&(statusText.startsWith('Ended')||statusText.startsWith('Historical snapshot'));
-      statusNode.textContent=statusText+(partial?' · partial display':'')+(restoring?' · restoring output':'');
-    }
-    const decoder=new TextDecoder('utf-8',{fatal:true});
-    const write=bytes=>new Promise(resolve=>{
-      const finish=()=>{signal.removeEventListener('abort',finish);resolve();};
-      signal.addEventListener('abort',finish,{once:true});term.write(bytes,finish);
-    });
-    async function flush(){
-      if(!batchLength||!active())return;
-      session.writing=true;
-      try{
-        await write(batch.subarray(0,batchLength));
-        if(!active())return;
-        renderedOffset+=BigInt(batchLength);
-        statusNode.dataset.renderedBytes=String(renderedOffset);
-        batchLength=0;
-        if(session.follow){term.scrollToBottom();node('terminal').scrollTop=node('terminal').scrollHeight;}
-      }finally{session.writing=false;}
-    }
+  function closeConsole(){
+    const old=consoleSession;consoleSession=null;
+    if(old){old.controller.abort();old.term?.dispose();}
+    node('terminal').replaceChildren();
+    node('status').textContent='Not connected';
+    delete node('status').dataset.replayComplete;
+    delete node('status').dataset.renderedBytes;
+    node('search-status').textContent='';
+    node('search').value='';
+    node('fullscreen').textContent='Full screen';
+  }
+  function consoleVisible(){return visible()&&!root.hidden&&!!token&&!closing&&!document.hidden&&!$('dashboard').hidden;}
+  async function openConsole(){
+    if(!consoleVisible()||consoleSession)return;
+    const session={controller:new AbortController(),term:null,follow:true,...selection(),sessionId:null};
+    consoleSession=session;
+    const signal=session.controller.signal,active=()=>consoleSession===session&&!signal.aborted;
+    node('status').textContent='Loading terminal…';
+    node('follow').setAttribute('aria-pressed','true');
     try{
-      while(active()){
-        const {value,done}=await reader.read(new Uint8Array(readBuffer));
-        if(done||!active())break;
-        readBuffer=value.buffer;
-        if(pending.length+value.length>1048576)throw new Error('Terminal receive limit exceeded');
-        const joined=new Uint8Array(pending.length+value.length);joined.set(pending);joined.set(value,pending.length);pending=joined;
-        let pos=0;
-        while(active()&&pending.length-pos>=5){
-          const view=new DataView(pending.buffer,pending.byteOffset+pos),kind=view.getUint8(0),size=view.getUint32(1);
-          if(size>32763)throw new Error('Invalid terminal frame length');
-          if(pending.length-pos<5+size)break;
-          const payload=pending.subarray(pos+5,pos+5+size);pos+=5+size;
-          const data=new DataView(payload.buffer,payload.byteOffset,payload.byteLength);
-          // Control frames are ordering barriers: never carry staged output
-          // across a session, gap, status change or end.
-          if(kind!==2){await flush();if(!active())break;}
-          if(kind===1){
-            const id=decoder.decode(payload);if(!/^[a-f0-9]{64}$/.test(id))throw new Error('Invalid terminal session');
-            if(session.sessionId)term=newParser();
-            session.sessionId=id;session.lastSearch=null;node('search-status').textContent='';offset=0n;partial=false;ended=false;
-            renderedOffset=0n;statusNode.dataset.renderedBytes='0';
-            delete statusNode.dataset.replayComplete;
-            historical=!!session.history;
-          }else if(kind===2){
-            if(!session.sessionId||ended||size<=8||data.getBigUint64(0)!==offset)throw new Error('Terminal byte discontinuity');
-            const bytes=payload.subarray(8);
-            if(batchLength+bytes.length>BATCH_BYTES){await flush();if(!active())break;}
-            batch.set(bytes,batchLength);batchLength+=bytes.length;offset+=BigInt(bytes.length);
-          }else if(kind===3){
-            if(!session.sessionId||ended||size!==8||data.getBigUint64(0)<=offset)throw new Error('Invalid terminal gap');
-            offset=data.getBigUint64(0);renderedOffset=offset;term=newParser();session.lastSearch=null;node('search-status').textContent='';partial=true;
-            node('status').textContent='Partial output · missing bytes';
-          }else if(kind===4){
-            if(!session.sessionId||ended||size!==0)throw new Error('Invalid terminal end');
-            ended=true;statusNode.dataset.replayComplete='true';renderTerminalStatus();
-          }else if(kind===5){
-            statusText=decoder.decode(payload);
-            historical=!!session.history||statusText.startsWith('Ended')||statusText.startsWith('Historical snapshot');
-            renderTerminalStatus();
-          }else throw new Error('Unknown terminal frame');
-        }
-        pending=pending.slice(pos);
-        // Live and draining output is visible immediately. Finite restoration
-        // can amortize parser scheduling across consecutive transport reads.
-        if(!historical)await flush();
+      await terminalAssets();
+      if(!active())return;
+      function newParser(){
+        session.term?.dispose();
+        node('terminal').replaceChildren();
+        const term=new globalThis.Terminal({cols:120,rows:30,scrollback:10000,disableStdin:true,
+          cursorBlink:false,fontFamily:'Consolas, ui-monospace, monospace',fontSize:terminalFontSize,
+          theme:{background:'#10131c',foreground:'#e4e6f0',cursor:'#a8aec4'},
+          linkHandler:{activate:()=>{},allowNonHttpProtocols:false}});
+        session.term=term;term.open(node('terminal'));updateTerminalZoom();
+        term.parser.registerOscHandler(52,()=>true);
+        term.parser.registerOscHandler(8,()=>true);
+        term.onScroll(()=>{if(!session.writing&&session.follow&&term.buffer.active.viewportY<term.buffer.active.baseY){session.follow=false;node('follow').setAttribute('aria-pressed','false');}});
+        return term;
       }
-      if(active()&&pending.length)throw new Error('Incomplete terminal frame');
-      await flush();
-    }finally{
-      // Release the server's viewer permit even on a malformed frame.
-      try{await reader.cancel();}catch{}
-      reader.releaseLock();
-    }
-    if(active()&&!ended)node('status').textContent='Disconnected · reconnect to resume';
-  }catch(e){
-    if(active()){
-      node('status').textContent='Console unavailable: '+(e.message||String(e));
-      session.controller.abort();
+      let term=newParser();
+      const endpoint=session.history?'/api/console/sessions/'+encodeURIComponent(session.history)+'/stream':'/api/processes/'+encodeURIComponent(session.id)+'/console';
+      const res=await fetch(endpoint,{
+        headers:{Authorization:'Bearer '+token},cache:'no-store',credentials:'omit',signal});
+      if(!active())return;
+      if(!res.ok||!res.body)throw new Error('Console unavailable (HTTP '+res.status+')');
+      // BYOB bounds individual reads even when Chromium has a large amount
+      // of locally available response data. The staging buffer, one read and
+      // incomplete frame together remain below the 1 MiB receive budget.
+      const READ_BYTES=256*1024, BATCH_BYTES=256*1024;
+      const reader=res.body.getReader({mode:'byob'});
+      let readBuffer=new ArrayBuffer(READ_BYTES);
+      let pending=new Uint8Array(0),offset=0n,partial=false,ended=false,statusText='';
+      let batch=new Uint8Array(BATCH_BYTES),batchLength=0,renderedOffset=0n;
+      let historical=!!session.history;
+      const statusNode=node('status');
+      function renderTerminalStatus(){
+        const restoring=!ended&&(statusText.startsWith('Ended')||statusText.startsWith('Historical snapshot'));
+        statusNode.textContent=statusText+(partial?' · partial display':'')+(restoring?' · restoring output':'');
+      }
+      const decoder=new TextDecoder('utf-8',{fatal:true});
+      const write=bytes=>new Promise(resolve=>{
+        const finish=()=>{signal.removeEventListener('abort',finish);resolve();};
+        signal.addEventListener('abort',finish,{once:true});term.write(bytes,finish);
+      });
+      async function flush(){
+        if(!batchLength||!active())return;
+        session.writing=true;
+        try{
+          await write(batch.subarray(0,batchLength));
+          if(!active())return;
+          renderedOffset+=BigInt(batchLength);
+          statusNode.dataset.renderedBytes=String(renderedOffset);
+          batchLength=0;
+          if(session.follow){term.scrollToBottom();node('terminal').scrollTop=node('terminal').scrollHeight;}
+        }finally{session.writing=false;}
+      }
+      try{
+        while(active()){
+          const {value,done}=await reader.read(new Uint8Array(readBuffer));
+          if(done||!active())break;
+          readBuffer=value.buffer;
+          if(pending.length+value.length>1048576)throw new Error('Terminal receive limit exceeded');
+          const joined=new Uint8Array(pending.length+value.length);joined.set(pending);joined.set(value,pending.length);pending=joined;
+          let pos=0;
+          while(active()&&pending.length-pos>=5){
+            const view=new DataView(pending.buffer,pending.byteOffset+pos),kind=view.getUint8(0),size=view.getUint32(1);
+            if(size>32763)throw new Error('Invalid terminal frame length');
+            if(pending.length-pos<5+size)break;
+            const payload=pending.subarray(pos+5,pos+5+size);pos+=5+size;
+            const data=new DataView(payload.buffer,payload.byteOffset,payload.byteLength);
+            // Control frames are ordering barriers: never carry staged output
+            // across a session, gap, status change or end.
+            if(kind!==2){await flush();if(!active())break;}
+            if(kind===1){
+              const id=decoder.decode(payload);if(!/^[a-f0-9]{64}$/.test(id))throw new Error('Invalid terminal session');
+              if(session.sessionId)term=newParser();
+              session.sessionId=id;session.lastSearch=null;node('search-status').textContent='';offset=0n;partial=false;ended=false;
+              renderedOffset=0n;statusNode.dataset.renderedBytes='0';
+              delete statusNode.dataset.replayComplete;
+              historical=!!session.history;
+            }else if(kind===2){
+              if(!session.sessionId||ended||size<=8||data.getBigUint64(0)!==offset)throw new Error('Terminal byte discontinuity');
+              const bytes=payload.subarray(8);
+              if(batchLength+bytes.length>BATCH_BYTES){await flush();if(!active())break;}
+              batch.set(bytes,batchLength);batchLength+=bytes.length;offset+=BigInt(bytes.length);
+            }else if(kind===3){
+              if(!session.sessionId||ended||size!==8||data.getBigUint64(0)<=offset)throw new Error('Invalid terminal gap');
+              offset=data.getBigUint64(0);renderedOffset=offset;term=newParser();session.lastSearch=null;node('search-status').textContent='';partial=true;
+              node('status').textContent='Partial output · missing bytes';
+            }else if(kind===4){
+              if(!session.sessionId||ended||size!==0)throw new Error('Invalid terminal end');
+              ended=true;statusNode.dataset.replayComplete='true';renderTerminalStatus();
+            }else if(kind===5){
+              statusText=decoder.decode(payload);
+              historical=!!session.history||statusText.startsWith('Ended')||statusText.startsWith('Historical snapshot');
+              renderTerminalStatus();
+            }else throw new Error('Unknown terminal frame');
+          }
+          pending=pending.slice(pos);
+          // Live and draining output is visible immediately. Finite restoration
+          // can amortize parser scheduling across consecutive transport reads.
+          if(!historical)await flush();
+        }
+        if(active()&&pending.length)throw new Error('Incomplete terminal frame');
+        await flush();
+      }finally{
+        // Release the server's viewer permit even on a malformed frame.
+        try{await reader.cancel();}catch{}
+        reader.releaseLock();
+      }
+      if(active()&&!ended)node('status').textContent='Disconnected · reconnect to resume';
+    }catch(e){
+      if(active()){
+        node('status').textContent='Console unavailable: '+(e.message||String(e));
+        session.controller.abort();
+      }
     }
   }
-}
-function updateTerminalZoom(){
-  node('zoom-reset').textContent=Math.round(terminalFontSize/13*100)+'%';
-  node('zoom-out').disabled=terminalFontSize<=10;
-  node('zoom-in').disabled=terminalFontSize>=24;
-  if(consoleSession?.term)consoleSession.term.options.fontSize=terminalFontSize;
-}
-function terminalZoom(delta){terminalFontSize=Math.max(10,Math.min(24,delta===0?13:terminalFontSize+delta));updateTerminalZoom();}
-node('zoom-out').onclick=()=>terminalZoom(-1);
-node('zoom-reset').onclick=()=>terminalZoom(0);
-node('zoom-in').onclick=()=>terminalZoom(1);
-node('search-form').onsubmit=e=>{
-  e.preventDefault();
-  const s=consoleSession,t=s?.term,q=node('search').value;
-  if(!t||!q){node('search-status').textContent='Enter text to find.';return;}
-  const buffer=t.buffer.active,after=s.lastSearch?.query===q?s.lastSearch.row+1:buffer.viewportY;
-  // Search only rendered buffer rows, not raw VT bytes. Map UTF-16 indices
-  // to terminal cells so wide and combined glyphs select the right columns.
-  for(let n=0;n<buffer.length;n++){
-    const row=(after+n)%buffer.length,line=buffer.getLine(row);
-    let text='',cols=[];
-    for(let x=0;x<t.cols;x++){
-      const cell=line?.getCell(x);if(!cell||cell.getWidth()===0)continue;
-      const chars=cell.getChars()||' ';
-      for(let k=0;k<chars.length;k++)cols.push({x,width:cell.getWidth()});
-      text+=chars;
-    }
-    const index=text.indexOf(q);
-    if(index<0)continue;
-    const start=cols[index].x,last=cols[index+q.length-1];
-    s.follow=false;node('follow').setAttribute('aria-pressed','false');
-    t.select(start,row,last.x+last.width-start);t.scrollToLine(row);node('terminal').scrollTop=0;
-    s.lastSearch={query:q,row};
-    node('search-status').textContent='Match in displayed row '+(row+1)+' · follow paused';
-    return;
+  function updateTerminalZoom(){
+    node('zoom-reset').textContent=Math.round(terminalFontSize/13*100)+'%';
+    node('zoom-out').disabled=terminalFontSize<=10;
+    node('zoom-in').disabled=terminalFontSize>=24;
+    if(consoleSession?.term)consoleSession.term.options.fontSize=terminalFontSize;
   }
-  node('search-status').textContent='No match in displayed terminal rows.';
-};
-node('follow').onclick=()=>{
-  const s=consoleSession;if(!s)return;
-  s.follow=!s.follow;node('follow').setAttribute('aria-pressed',String(s.follow));
-  if(s.follow){s.term?.scrollToBottom();node('terminal').scrollTop=node('terminal').scrollHeight;}
-};
-node('fullscreen').onclick=async()=>{
-  try{if(document.fullscreenElement===root)await document.exitFullscreen();else await root.requestFullscreen();}
-  catch(e){notice('Full screen unavailable: '+e.message,'error');}
-};
-root.addEventListener('fullscreenchange',()=>{node('fullscreen').textContent=document.fullscreenElement===root?'Exit full screen':'Full screen';});
-node('download').onclick=()=>exclusive('Preparing transcript…',async()=>{
-  const id=consoleSession?.sessionId;
-  if(!id){notice('No transcript yet.');return;}
-  await nativeDownload('/api/console/sessions/'+encodeURIComponent(id)+'/grant','terminal-'+id+'.vt');
-});
-function copyConsole(){
-  const t=consoleSession?.term;if(!t)return '';
-  if(t.hasSelection())return t.getSelection();
-  const b=t.buffer.active,lines=[];
-  for(let i=0;i<b.length;i++)lines.push(b.getLine(i)?.translateToString(true)||'');
-  return lines.join('\n');
-}
+  function terminalZoom(delta){terminalFontSize=Math.max(10,Math.min(24,delta===0?13:terminalFontSize+delta));updateTerminalZoom();}
+  node('zoom-out').onclick=()=>terminalZoom(-1);
+  node('zoom-reset').onclick=()=>terminalZoom(0);
+  node('zoom-in').onclick=()=>terminalZoom(1);
+  node('search-form').onsubmit=e=>{
+    e.preventDefault();
+    const s=consoleSession,t=s?.term,q=node('search').value;
+    if(!t||!q){node('search-status').textContent='Enter text to find.';return;}
+    const buffer=t.buffer.active,after=s.lastSearch?.query===q?s.lastSearch.row+1:buffer.viewportY;
+    // Search only rendered buffer rows, not raw VT bytes. Map UTF-16 indices
+    // to terminal cells so wide and combined glyphs select the right columns.
+    for(let n=0;n<buffer.length;n++){
+      const row=(after+n)%buffer.length,line=buffer.getLine(row);
+      let text='',cols=[];
+      for(let x=0;x<t.cols;x++){
+        const cell=line?.getCell(x);if(!cell||cell.getWidth()===0)continue;
+        const chars=cell.getChars()||' ';
+        for(let k=0;k<chars.length;k++)cols.push({x,width:cell.getWidth()});
+        text+=chars;
+      }
+      const index=text.indexOf(q);
+      if(index<0)continue;
+      const start=cols[index].x,last=cols[index+q.length-1];
+      s.follow=false;node('follow').setAttribute('aria-pressed','false');
+      t.select(start,row,last.x+last.width-start);t.scrollToLine(row);node('terminal').scrollTop=0;
+      s.lastSearch={query:q,row};
+      node('search-status').textContent='Match in displayed row '+(row+1)+' · follow paused';
+      return;
+    }
+    node('search-status').textContent='No match in displayed terminal rows.';
+  };
+  node('follow').onclick=()=>{
+    const s=consoleSession;if(!s)return;
+    s.follow=!s.follow;node('follow').setAttribute('aria-pressed',String(s.follow));
+    if(s.follow){s.term?.scrollToBottom();node('terminal').scrollTop=node('terminal').scrollHeight;}
+  };
+  node('fullscreen').onclick=async()=>{
+    try{if(document.fullscreenElement===root)await document.exitFullscreen();else await root.requestFullscreen();}
+    catch(e){notice('Full screen unavailable: '+e.message,'error');}
+  };
+  root.addEventListener('fullscreenchange',()=>{node('fullscreen').textContent=document.fullscreenElement===root?'Exit full screen':'Full screen';});
+  node('download').onclick=()=>exclusive('Preparing transcript…',async()=>{
+    const id=consoleSession?.sessionId;
+    if(!id){notice('No transcript yet.');return;}
+    await nativeDownload('/api/console/sessions/'+encodeURIComponent(id)+'/grant','terminal-'+id+'.vt');
+  });
+  function copyConsole(){
+    const t=consoleSession?.term;if(!t)return '';
+    if(t.hasSelection())return t.getSelection();
+    const b=t.buffer.active,lines=[];
+    for(let i=0;i<b.length;i++)lines.push(b.getLine(i)?.translateToString(true)||'');
+    return lines.join('\n');
+  }
+  node('terminal').addEventListener('scroll',()=>{
+    const s=consoleSession,viewport=node('terminal');
+    if(s?.follow&&!s.writing&&viewport.scrollTop+viewport.clientHeight<viewport.scrollHeight-2){
+      s.follow=false;node('follow').setAttribute('aria-pressed','false');
+    }
+  });
   node('reconnect').onclick=()=>{closeConsole();openConsole();};
   node('copy').onclick=()=>exclusive('Copying terminal…',async()=>{await navigator.clipboard.writeText(copyConsole());notice('Terminal copied.','success');});
-  return {close:closeConsole,open:openConsole,copy:copyConsole,processState:text=>{node('process-state').textContent=text;}};
+  return {close:closeConsole,open:openConsole,copy:copyConsole,processState:text=>{const state=node('process-state');if(state.textContent!==text)state.textContent=text;}};
 
 }
 const historyRoot=cloneConsole();
@@ -749,6 +764,7 @@ $('terminal-history').onchange=()=>{
   closeConsole();selectedHistory=$('terminal-history').value||null;
   $('diagnostic-log').hidden=!!selectedHistory;
   historyRoot.hidden=!selectedHistory;
+  $('refresh-log').hidden=$('copy-log').hidden=!!selectedHistory;
   $('log-title').textContent=selectedHistory?'Terminal history':'Diagnostics';
   historyViewer.processState(selectedHistory?'Historical session · independent of current process state':'');
   openConsole();
@@ -756,14 +772,14 @@ $('terminal-history').onchange=()=>{
 document.addEventListener('visibilitychange',()=>{if(document.hidden)closeAllConsoles();else resumeConsoles();});
 window.addEventListener('pagehide',()=>closeAllConsoles());
 
-function diagnostics(id=null){return navigate('diagnostics',id,true);}
+function diagnostics(){return navigate('diagnostics',true);}
 $('show-processes').onclick=()=>navigate('process');$('show-settings').onclick=()=>navigate('settings');
-$('reload-settings').onclick=()=>navigate('settings',null,true);
-$('show-service').onclick=()=>navigate('service');$('refresh-service').onclick=()=>navigate('service',null,true);
+$('reload-settings').onclick=()=>navigate('settings',true);
+$('show-service').onclick=()=>navigate('service');$('refresh-service').onclick=()=>navigate('service',true);
 $('show-about').onclick=()=>navigate('about');
-$('show-diagnostics').onclick=()=>diagnostics();$('monitor-log').onclick=()=>diagnostics();$('refresh-log').onclick=()=>{if(selectedHistory){closeConsole();openConsole();}else diagnostics();};
+$('show-diagnostics').onclick=()=>diagnostics();$('monitor-log').onclick=()=>diagnostics();$('refresh-log').onclick=()=>diagnostics();
 $('open-data').onclick=()=>exclusive('Opening monitor data folder…',async()=>{await request('/api/diagnostics/open-data','POST');notice('Data folder opened.','success');});
-$('copy-log').onclick=()=>exclusive('Copying log…',async()=>{await navigator.clipboard.writeText(selectedHistory?historyViewer.copy():$('diagnostic-log').textContent);notice('Log copied.','success');});
+$('copy-log').onclick=()=>exclusive('Copying log…',async()=>{await navigator.clipboard.writeText($('diagnostic-log').textContent);notice('Log copied.','success');});
 $('quit').onclick=()=>{
   if(busy||!confirm('Exit Process Monitor and stop all managed applications?'+(dirty()?' Unsaved changes will be discarded.':'')))return;
   exclusive('Requesting shutdown…',async()=>{

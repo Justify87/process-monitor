@@ -113,15 +113,10 @@ fn run(interactive: bool) -> anyhow::Result<()> {
             if interactive && !desktop::recover_config(&config)? { return Ok(()); }
             diagnostics::initialize(&config)?;
             if interactive {
-                let open_on_start = match mode.as_deref() {
-                    Some(flag) => flag == OsStr::new("--login-dashboard"),
-                    None => match std::fs::metadata(&config) {
-                        Ok(_) => config::Config::load(&config)?.open_dashboard_on_launch,
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-                        Err(e) => return Err(e).context("read launch preference"),
-                    },
-                };
-                return tray::run(config, lock, open_on_start, separate);
+                // Use the preference from the same configuration snapshot
+                // that the supervisor actually loads; login flags override it.
+                let launch_override = mode.as_deref().map(|flag| flag == OsStr::new("--login-dashboard"));
+                return tray::run(config, lock, launch_override, separate);
             }
             let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
             let (stop, _) = tokio::sync::watch::channel(false);
@@ -129,7 +124,7 @@ fn run(interactive: bool) -> anyhow::Result<()> {
             runtime.block_on(web::run(&config, stop, async move {
                 let _ = tokio::signal::ctrl_c().await;
                 stop_on_signal.send_replace(true);
-            }, |url| {
+            }, |url, _| {
                 config::record_url(&lock, url)?;
                 println!("Process Monitor is ready.");
                 Ok(())
