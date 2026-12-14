@@ -313,7 +313,11 @@ pub fn run(config: PathBuf, launch_override: Option<bool>, separate: bool) -> Re
                     OPEN => { open(&owner, &endpoint, None); continue; }
                     CLOSE_TRAY => { request_exit(&owner, &endpoint); continue; }
                     MENU => {
-                        match owner.menu(msg.wParam) {
+                        let selected = owner.menu(msg.wParam);
+                        // A supervisor exit may have cancelled the nested native
+                        // menu pump. Do not execute a stale menu action afterward.
+                        if PENDING.with(|p| p.get() & 2 != 0) { continue; }
+                        match selected {
                             Ok(4) => request_exit(&owner, &endpoint),
                             Ok(id @ 1..=3) => open(&owner, &endpoint, match id { 2 => Some("settings"), 3 => Some("diagnostics"), _ => None }),
                             Err(e) => owner.error(&format!("Could not open tray menu: {e:#}")),
