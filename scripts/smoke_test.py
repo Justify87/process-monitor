@@ -994,6 +994,39 @@ exit 0
 """).encode("ascii"))
         settings=api("/api/settings")
         update={k:settings[k] for k in ("instance","revision","port","debug","process")}
+        # Reproduce the original issue with the actual runner distribution;
+        # report keys, not configuration values. Do not edit the installed PS7.
+        ps7_runtime=Path(os.environ["ProgramFiles"])/"PowerShell"/"7"/"pwsh.exe"
+        ps7_configuration=ps7_runtime.parent/"powershell.config.json"
+        if ps7_configuration.exists():
+            print("ULR installed PowerShell 7 startup keys:",
+                  sorted(json.loads(ps7_configuration.read_text(encoding="utf-8-sig")).keys()),flush=True)
+        # Discriminating negative admission fixtures. No copied interpreter is
+        # ever executed: actual positive execution uses the installed engine.
+        rejected_runtime=staged/"rejected-pwsh"
+        protected_object(rejected_runtime)
+        protected_object(rejected_runtime/"Modules")
+        protected_object(rejected_runtime/"pwsh.exe",ps7_runtime.read_bytes())
+        rejected_config=rejected_runtime/"powershell.config.json"
+        for config_bytes,untrusted,marker in [
+                (json.dumps({"PSModulePath":str(staged/"untrusted-python")}).encode("utf-8"),False,"PSModulePath overrides"),
+                (b'{"Microsoft.PowerShell:ExecutionPolicy":"RemoteSigned"}',True,"untrusted service path")]:
+            protected_object(rejected_config,config_bytes,allow_file_write=untrusted)
+            settings=api("/api/settings")
+            update={k:settings[k] for k in ("instance","revision","port","debug","process")}
+            update["process"].append(dict(id="rejected-ps7",name="Rejected PS7 runtime",program=str(ps7_probe),
+                runtime=str(rejected_runtime/"pwsh.exe"),cwd=str(staged),args=[],autostart=False,autorestart=False))
+            try:
+                api("/api/settings","PUT",update)
+            except urllib.error.HTTPError as error:
+                detail=error.read(8192).decode("utf-8",errors="replace")
+                check(error.code==400 and marker in detail,f"unexpected PS7 startup rejection: {detail}")
+                print("ULR PowerShell startup denied as expected:",detail,flush=True)
+            else:
+                raise AssertionError("untrusted or unsupported PowerShell startup configuration accepted")
+            check(all(p["id"]!="rejected-ps7" for p in api("/api/settings")["process"]),
+                  "rejected runtime was persisted")
+            rejected_config.unlink()
         script_admission_errors=[]
         admitted=[]
         for id,target,runtime,marker in [

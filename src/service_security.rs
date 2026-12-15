@@ -383,6 +383,49 @@ enum AdmissionContext {
     CurrentService,
 }
 
+// PowerShell's own distribution contains this JSON file. Its presence is
+// not a trust failure. Check only the supported startup contract, never
+// interpret or change execution policy or emulate the engine's settings.
+// https://learn.microsoft.com/powershell/module/microsoft.powershell.core/about/about_powershell_config
+fn validate_powershell_config(text: &str) -> Result<()> {
+    let json: serde_json::Value = serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(text))
+        .context("invalid PowerShell startup JSON")?;
+    let object = json.as_object().context("PowerShell startup configuration must be a JSON object")?;
+    for (name, value) in object {
+        match name.to_ascii_lowercase().as_str() {
+            "microsoft.powershell:executionpolicy"
+            | "disableimplicitwincompat"
+            | "windowspowershellcompatibilitymoduledenylist"
+            | "windowspowershellcompatibilitynoclobbermodulelist"
+            | "logchannels" | "logidentity" | "logkeywords" | "loglevel" => {},
+            "psmodulepath" => anyhow::bail!("protected PowerShell does not support PSModulePath overrides in startup JSON; use trusted default module locations"),
+            "experimentalfeatures" => ensure!(value.as_array().is_some_and(|v| v.is_empty()),
+                "protected PowerShell does not support experimental startup features"),
+            "powershellpolicies" => {
+                let policies = value.as_object().context("invalid PowerShellPolicies object")?;
+                for policy in policies.keys() {
+                    match policy.to_ascii_lowercase().as_str() {
+                        "executionpolicy" | "scriptexecution" | "modulelogging" | "protectedeventlogging"
+                        | "scriptblocklogging" | "transcription" | "updatablehelp" => {},
+                        _ => anyhow::bail!("unsupported PowerShell startup policy: {policy}"),
+                    }
+                }
+            }
+            _ => anyhow::bail!("unsupported PowerShell startup setting: {name}"),
+        }
+    }
+    Ok(())
+}
+
+fn powershell_config(path: &Path, guards: &mut Vec<Guard>) -> Result<()> {
+    if guard_existing(path, guards)? {
+        let content = small_config(path, 64 * 1024)?;
+        validate_powershell_config(&content)
+            .with_context(|| format!("unsupported PowerShell startup configuration at {}", path.display()))?;
+    }
+    Ok(())
+}
+
 fn powershell_runtime(executable: &Path, guards: &mut Vec<Guard>, context: AdmissionContext) -> Result<()> {
     let runtime = executable.parent().context("missing PowerShell interpreter directory")?;
     let core = executable.file_name().is_some_and(|n| n.eq_ignore_ascii_case("pwsh.exe"));
@@ -396,10 +439,9 @@ fn powershell_runtime(executable: &Path, guards: &mut Vec<Guard>, context: Admis
     guard_existing(&program_files.join(product).join("Modules"), guards)
         .context("untrusted machine PowerShell module directory")?;
     if core {
-        // PowerShell 7 accepts JSON startup configuration with arbitrary
-        // PSModulePath overrides. Do not silently accept unsupported layouts.
-        ensure!(!guard_existing(&runtime.join("powershell.config.json"), guards)?,
-            "protected PowerShell requires standard startup configuration; custom powershell.config.json is not supported");
+        // Accept the installed, ACL-guarded distribution configuration.
+        // Reject overrides that invalidate the verified startup roots.
+        powershell_config(&runtime.join("powershell.config.json"), guards)?;
     }
     for name in if core { &["pwsh.exe.config", "pwsh.dll", "System.Management.Automation.dll"][..] }
         else { &["powershell.exe.config"][..] } {
@@ -420,8 +462,7 @@ fn powershell_runtime(executable: &Path, guards: &mut Vec<Guard>, context: Admis
         guard_existing(&docs.join(product).join("Modules"), guards)
             .context("untrusted current-account PowerShell module directory")?;
         if core {
-            ensure!(!guard_existing(&docs.join(product).join("powershell.config.json"), guards)?,
-                "protected PowerShell requires standard startup configuration; custom user powershell.config.json is not supported");
+            powershell_config(&docs.join(product).join("powershell.config.json"), guards)?;
         }
     }
     Ok(())
@@ -557,6 +598,30 @@ pub(crate) fn stage_test_image(dir: &Path, bytes: &[u8]) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn powershell_startup_accepts_distribution_and_preserves_policy() {
+        // Upstream v7.6.10 build.psm1 publishes these settings on Windows.
+        let distribution = r#"{
+            "Microsoft.PowerShell:ExecutionPolicy": "RemoteSigned",
+            "WindowsPowerShellCompatibilityModuleDenyList": ["PSScheduledJob", "BestPractices", "UpdateServices"]
+        }"#;
+        assert!(validate_powershell_config(distribution).is_ok());
+        assert!(validate_powershell_config(&format!("\u{feff}{distribution}")).is_ok());
+        assert!(validate_powershell_config(r#"{"Microsoft.PowerShell:ExecutionPolicy":"AllSigned","PowerShellPolicies":{"ScriptExecution":{"ExecutionPolicy":"Restricted"}}}"#).is_ok());
+        for invalid in [
+            r#"{"PSModulePath":"C:\\untrusted"}"#,
+            r#"{"psmodulepath":"%USERPROFILE%\\Modules"}"#,
+            r#"{"PSModule\u0050ath":""}"#,
+            r#"{"PowerShellPolicies":{"ConsoleSessionConfiguration":{"EnableConsoleSessionConfiguration":true}}}"#,
+            r#"{"ExperimentalFeatures":["PSSubsystemPluginModel"]}"#,
+            r#"{"FutureStartupRedirect":"C:\\untrusted"}"#,
+            r#"[]"#,
+            r#"{"#,
+        ] {
+            assert!(validate_powershell_config(invalid).is_err(), "{invalid}");
+        }
+    }
+
     #[test]
     fn venv_config_requires_unambiguous_absolute_home() {
         let (home, system) = venv_config("home = C:\\Python312\ninclude-system-site-packages = false\nversion = 3.12.10\n").unwrap();
