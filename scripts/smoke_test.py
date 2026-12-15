@@ -197,6 +197,108 @@ def service_state():
     match = re.search(r"STATE\s*:\s*(\d+)", result)
     return int(match.group(1)) if match else None
 
+def ulr_runtime_feasibility(root, system, api, act, find, base, token):
+    """Temporary M02 evidence through the existing EXE/Job/ConPTY path.
+    No runtime discovery, policy override or direct script support is implemented
+    by this fixture. Replace it with focused contract tests after the decision."""
+    ps_script=root/"ULR native probe.ps1"
+    ps_script.write_text("""param([string]$Named,[switch]$Flag)
+$ErrorActionPreference = 'Stop'
+$data = [ordered]@{Version=$PSVersionTable.PSVersion.ToString(); Named=$Named; Flag=[bool]$Flag; Arguments=@($args)}
+[System.IO.File]::WriteAllText($env:PM_ULR_RESULT, ($data | ConvertTo-Json -Compress -Depth 4), (New-Object System.Text.UTF8Encoding($false)))
+exit 23
+""",encoding="ascii")
+    py_script=root/"ULR native probe.py"
+    py_script.write_text("""import ctypes,json,os,sys,time
+from ctypes import wintypes
+from pathlib import Path
+k=ctypes.WinDLL('kernel32',use_last_error=True)
+k.GetCurrentProcess.restype=wintypes.HANDLE
+k.QueryFullProcessImageNameW.argtypes=[wintypes.HANDLE,wintypes.DWORD,wintypes.LPWSTR,ctypes.POINTER(wintypes.DWORD)]
+k.QueryFullProcessImageNameW.restype=wintypes.BOOL
+buffer=ctypes.create_unicode_buffer(32768)
+length=wintypes.DWORD(len(buffer))
+if not k.QueryFullProcessImageNameW(k.GetCurrentProcess(),0,buffer,ctypes.byref(length)):
+    raise ctypes.WinError(ctypes.get_last_error())
+result=Path(os.environ['PM_ULR_RESULT'])
+data=dict(argv=sys.argv[1:], executable=sys.executable, base_executable=sys._base_executable,
+          prefix=sys.prefix, base_prefix=sys.base_prefix, image=buffer.value, pid=os.getpid(), ppid=os.getppid())
+temp=result.with_suffix('.tmp')
+temp.write_text(json.dumps(data),encoding='utf-8')
+temp.replace(result)
+deadline=time.monotonic()+15
+while not result.with_suffix('.release').exists() and time.monotonic()<deadline:
+    time.sleep(.05)
+sys.exit(23)
+""",encoding="ascii")
+    venv=root/"ULR test venv"
+    subprocess.run([sys.executable,"-m","venv","--without-pip",str(venv)],check=True,timeout=30)
+    ps_candidates=[("ps51",system/"WindowsPowerShell"/"v1.0"/"powershell.exe"),
+                   ("ps7",Path(os.environ["ProgramFiles"])/"PowerShell"/"7"/"pwsh.exe")]
+    basic=["plain","two words","雪"]
+    edge=["","a\"b","trailing\\","-Literal"]
+    probes=[]
+    def add(id,program,args,expected,kind):
+        result=root/(id+".json")
+        check(program.is_file(),f"ULR native probe interpreter unavailable: {program}")
+        probes.append((dict(id=id,name=id,program=str(program),cwd=str(root),args=args,
+            autostart=False,autorestart=False,env={"PM_ULR_RESULT":str(result)}),result,expected,kind))
+    for label,program in ps_candidates:
+        for case,args in (("basic",basic),("edge",basic+edge)):
+            add("ulr-"+label+"-"+case,program,
+                ["-NoProfile","-NonInteractive","-File",str(ps_script),"-Named","value","-Flag"]+args,args,
+                "ps-basic" if case=="basic" else "ps-edge")
+    add("ulr-python-venv",venv/"Scripts"/"python.exe",[str(py_script)]+basic+edge,basic+edge,"python")
+    settings=api("/api/settings")
+    update={k:settings[k] for k in ("instance","revision","port","debug","process")}
+    original=list(update["process"])
+    update["process"]=original+[p for p,_,_,_ in probes]
+    api("/api/settings","PUT",update)
+    failures=[]
+    try:
+        for config,result,expected,kind in probes:
+            id=config["id"]
+            act("start",id)
+            native=None
+            if kind=="python":
+                def live_report():
+                    item=find(id)
+                    return item if result.is_file() and item.get("phase")=="running" and item.get("root_pid") and item.get("active_processes") else None
+                native=wait(live_report,timeout=15)
+                result.with_suffix(".release").touch()
+            def completed():
+                item=find(id)
+                return item if item.get("phase") in ("exited","failed") and item.get("editable") else None
+            end=wait(completed,timeout=15)
+            data=json.loads(result.read_text(encoding="utf-8-sig")) if result.is_file() else None
+            print("ULR feasibility:",json.dumps({"id":id,"requested":expected,"actual":data,
+                  "root_exit":end["last_exit"],"native":native},ensure_ascii=True),flush=True)
+            if data is None or end["last_exit"]!=23:
+                with urllib.request.urlopen(urllib.request.Request(base+f"/api/processes/{id}/console/download",
+                        headers={"Authorization":"Bearer "+token}),timeout=4) as response:
+                    print("ULR fixture console:",repr(response.read(4096)),flush=True)
+            if kind=="ps-basic" and (data is None or end["last_exit"]!=23 or
+                    data["Named"]!="value" or not data["Flag"] or data["Arguments"]!=expected):
+                failures.append(id+": baseline -File invocation did not round-trip")
+            if kind=="python" and (data is None or end["last_exit"]!=23 or data["argv"]!=expected or
+                    Path(data["executable"])!=Path(config["program"]) or
+                    Path(data["prefix"])!=venv or Path(data["base_prefix"])==venv):
+                failures.append(id+": venv identity or argument round-trip failed")
+        check(not failures,"; ".join(failures))
+    finally:
+        # The main smoke monitor owns the probe processes; release/stop before
+        # removing only these temporary configured applications.
+        for config,result,_,_ in probes:
+            result.with_suffix(".release").touch()
+            if not find(config["id"]).get("editable"):
+                act("stop",config["id"])
+                wait(lambda:find(config["id"]).get("editable"))
+        settings=api("/api/settings")
+        update={k:settings[k] for k in ("instance","revision","port","debug")}
+        update["process"]=original
+        api("/api/settings","PUT",update)
+
+
 def smoke(exe):
     with tempfile.TemporaryDirectory(prefix="pm-smoke-") as directory:
         root = Path(directory)
@@ -478,6 +580,7 @@ time.sleep(180)
                 print(f"20 finalized native generations: monitor handles before={before} after={after}")
                 check(after<=before,"monitor handles grew across finalized generations")
             finally:kernel.CloseHandle(monitor_handle)
+            ulr_runtime_feasibility(root,system,api,act,find,base,token)
             act("start","listener");listener=running("listener");wait(listener_ready)
             # An idle live HTTP stream must not retain its connection through
             # shutdown, even before native owned-process teardown completes.
