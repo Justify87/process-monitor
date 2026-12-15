@@ -10,6 +10,7 @@ use std::{ffi::c_void, mem::{size_of, transmute}, os::windows::io::{AsRawHandle,
     sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}, mpsc}, thread, time::{Duration, SystemTime, UNIX_EPOCH}};
 use windows_sys::Win32::{
     Foundation::{FILETIME, HANDLE, HMODULE, FreeLibrary, LocalFree, SYSTEMTIME, WAIT_TIMEOUT},
+    Globalization::{CompareStringOrdinal, CSTR_EQUAL},
     Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenSessionId, TokenUser},
     System::{LibraryLoader::{LoadLibraryExW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32},
         Threading::{GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
@@ -38,7 +39,9 @@ fn mi_ok(result: MI_Result, operation: &str) -> Result<()> {
 struct Library(HMODULE);
 impl Library {
     fn open() -> Result<Self> {
-        let path = wide("mi.dll");
+        let path = crate::launch::system_directory()
+            .map_err(|_| anyhow::anyhow!("Windows system directory unavailable"))?.join("mi.dll");
+        let path = wide(path.to_str().context("Windows system directory unavailable")?);
         let module = unsafe { LoadLibraryExW(path.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
         ensure!(!module.is_null(), "Windows Management Infrastructure is unavailable");
         Ok(Self(module))
@@ -307,15 +310,21 @@ fn local_path(path: &Path) -> bool {
     path.is_absolute() && matches!(path.components().next(), Some(Component::Prefix(p))
         if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
 }
+fn ordinal_case_equal(a: &str, b: &str) -> bool {
+    let a: Vec<u16> = a.encode_utf16().collect();
+    let b: Vec<u16> = b.encode_utf16().collect();
+    let (Ok(an), Ok(bn)) = (i32::try_from(a.len()), i32::try_from(b.len())) else { return false; };
+    unsafe { CompareStringOrdinal(a.as_ptr(), an, b.as_ptr(), bn, 1) == CSTR_EQUAL }
+}
 fn path_equal(a: &Path, b: &Path) -> bool {
-    a == b || a.to_str().zip(b.to_str()).is_some_and(|(a,b)| a.eq_ignore_ascii_case(b))
+    a == b || a.to_str().zip(b.to_str()).is_some_and(|(a,b)| ordinal_case_equal(a,b))
 }
 fn same_file(a: &Path, b: &Path) -> bool {
     local_path(a) && local_path(b) && FileIdentity::open(a).ok().zip(FileIdentity::open(b).ok())
         .is_some_and(|(a,b)| a.matches(&b))
 }
 fn file_name_eq(path: &Path, name: &str) -> bool {
-    path.file_name().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case(name))
+    path.file_name().and_then(|s| s.to_str()).is_some_and(|s| ordinal_case_equal(s,name))
 }
 fn args(command: &str) -> Option<Vec<String>> {
     let mut count = 0i32;
@@ -333,6 +342,7 @@ fn args(command: &str) -> Option<Vec<String>> {
         if len == 32768 { return None; }
         result.push(String::from_utf16(unsafe { std::slice::from_raw_parts(*ptr, len) }).ok()?);
     }
+    if result.first().is_none_or(String::is_empty) { return None; }
     Some(result)
 }
 
@@ -524,10 +534,11 @@ fn bounded<T: Send + 'static>(work: impl FnOnce(&AtomicBool) -> Result<T> + Send
     }).context("Native discovery worker unavailable")?;
     match rx.recv_timeout(WAIT) {
         Ok(result) => result,
-        Err(_) => {
+        Err(mpsc::RecvTimeoutError::Timeout) => {
             cancel.store(true, Ordering::Release);
             anyhow::bail!("Native discovery did not complete within its time limit");
         }
+        Err(mpsc::RecvTimeoutError::Disconnected) => anyhow::bail!("Native discovery worker ended without returning evidence"),
     }
 }
 pub(crate) fn inspect(config: ProcessConfig, service: bool) -> Evidence {
@@ -554,6 +565,19 @@ mod tests {
             Ok(())
         }).unwrap();
     }
+    #[test]
+    fn provider_timestamp_respects_offset_and_microsecond_precision() {
+        let stamp = |hour, utc| MI_Datetime { isTimestamp: 1, u: MI_Datetime_0 {
+            timestamp: MI_Timestamp { year: 2026, month: 12, day: 15, hour, minute: 5, second: 6,
+                microseconds: 123456, utc },
+        }};
+        let utc = timestamp(stamp(11, 0)).unwrap();
+        assert_eq!(timestamp(stamp(12, 60)), Some(utc));
+        assert_eq!(timestamp(stamp(6, -300)), Some(utc));
+        assert_eq!(utc % 10_000_000, 1_234_560);
+        assert!(ordinal_case_equal("Übung.PY", "übung.py"));
+    }
+
     #[test]
     fn script_entrypoints_use_positions_not_arbitrary_arguments() {
         let argv = |line: &str| args(line).unwrap();
