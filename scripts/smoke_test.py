@@ -499,7 +499,7 @@ time.sleep(180)
             for log in root.glob("*.log"):
                 print(log.name, log.read_text(encoding="utf-8",errors="replace")[-2000:])
 
-def protected_object(path,data=None,allow_sibling_creation=False):
+def protected_object(path,data=None,allow_sibling_creation=False,allow_file_write=False):
     import msvcrt
     class SecurityAttributes(ctypes.Structure):
         _fields_=[("nLength",wintypes.DWORD),("lpSecurityDescriptor",ctypes.c_void_p),
@@ -522,6 +522,9 @@ def protected_object(path,data=None,allow_sibling_creation=False):
     sddl=f"O:BAG:BAD:P(A;{flags};FA;;;SY)(A;{flags};FA;;;BA)(A;{flags};0x1200a9;;;LS)"
     if allow_sibling_creation:
         check(data is None,"creation ACE only applies to directories")
+        sddl+="(A;;0x2;;;BU)"
+    if allow_file_write:
+        check(data is not None,"write ACE fixture only applies to files")
         sddl+="(A;;0x2;;;BU)"
     if not convert(sddl,1,ctypes.byref(descriptor),None):raise ctypes.WinError(ctypes.get_last_error())
     try:
@@ -719,12 +722,44 @@ def protected_service_smoke(exe):
         check(settings["process"][1]["id"]=="removed","unavailable entry was discarded during save")
         blocked=wait(removed_failed)
         check(blocked["retries"]==0,"unavailable workload unexpectedly retried after service restart")
+        # Replace the missing file with a readable but untrusted one. No
+        # workload may run merely because it was admitted at import time.
+        protected_object(removed_script,b"@echo off\r\nexit /b 31\r\n",allow_file_write=True)
+        api("/api/processes/removed/start","POST")
+        denied=wait(removed_failed)
+        check(denied["root_pid"] is None and denied["active_processes"]==0 and denied["retries"]==0
+              and "untrusted service path" in denied["error"],"unsafe retained workload was not denied")
+        repaired=staged/"repaired.cmd"
+        protected_object(repaired,b"@echo off\r\necho REPAIRED_WORKLOAD\r\nexit /b 0\r\n")
+        update={k:settings[k] for k in ("instance","revision","port","debug","process")}
+        update["process"][1].update(program=str(repaired),autostart=False,autorestart=False)
+        api("/api/settings","PUT",update)
+        api("/api/processes/removed/start","POST")
+        def repaired_exited():
+            item=next(p for p in api("/api/processes") if p["id"]=="removed")
+            return item if item["phase"]=="exited" and item["editable"] else None
+        check(wait(repaired_exited)["last_exit"]==0,"repaired service workload did not complete successfully")
+        settings=api("/api/settings")
         update={k:settings[k] for k in ("instance","revision","port","debug","process")}
         update["process"]=[p for p in update["process"] if p["id"]!="removed"]
         api("/api/settings","PUT",update)
-        check(len(api("/api/processes"))==1,"unavailable entry could not be removed while sibling runs")
-        command(str(image),"uninstall-service");installed=False
+        check(len(api("/api/processes"))==1,"repaired entry could not be removed while sibling runs")
+        # The service integrity gate is independent of workload admission:
+        # grant an unauthorized principal access to the private config and
+        # require actual SCM startup to fail, not merely reject a workload.
+        command("sc.exe","stop","ProcessMonitor");wait(lambda:service_state()==1)
         ended(before_remove)
+        command("icacls",str(actual_config),"/grant","*S-1-5-32-545:(R)")
+        try:
+            raw("sc.exe","start","ProcessMonitor")
+            wait(lambda:service_state()==1)
+            try:
+                with socket.create_connection(("127.0.0.1",fixed_port),timeout=1):
+                    raise AssertionError("untrusted supervisor configuration exposed a listener")
+            except OSError:pass
+        finally:
+            command("icacls",str(actual_config),"/remove:g","*S-1-5-32-545")
+        command(str(image),"uninstall-service");installed=False
         check(actual_config.is_file(),"uninstall removed service data")
         check(raw("sc.exe","query","ProcessMonitor").returncode==1060,"own service not removed")
         print("Protected LocalService provisioning, image identity, SCM and ACL checks, workload denial, persistence and data retention passed")

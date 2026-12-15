@@ -177,8 +177,7 @@ fn apply_settings(state: &mut SettingsState, candidate: Config, path: &Path, his
             anyhow::ensure!(!history.contains_app(&p.id), "A removed application identity cannot be reused while terminal history exists; create a new application.");
         }
     }
-    for entry in &mut state.entries {
-        entry.observe();
+    for entry in &state.entries {
         if !candidate.process.iter().any(|p| p == entry.config()) {
             anyhow::ensure!(entry.editable(), "Stop {} before changing or removing it.", entry.id());
         }
@@ -231,8 +230,7 @@ async fn save_settings(State(app): State<Shared>, Json(update): Json<SettingsUpd
         }
         let mut guards = Vec::new();
         for p in &changed {
-            crate::launch::available(p)?;
-            if service { guards.extend(crate::service_security::workload(p)?); }
+            guards.extend(crate::launch::admit(&crate::launch::resolve(p)?, service)?);
         }
         Ok((permit, guards))
     }).await;
@@ -245,6 +243,7 @@ async fn save_settings(State(app): State<Shared>, Json(update): Json<SettingsUpd
     let Some(state) = guard.as_mut() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
     if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
     if instance != state.instance || revision != state.revision { return stale(); }
+    for entry in &mut state.entries { entry.observe(); }
     for (id, generation) in generations {
         if !state.entries.iter().any(|e| e.id() == id && e.generation() == generation) {
             return (StatusCode::CONFLICT, "An application restarted during validation. Try saving again.").into_response();

@@ -208,14 +208,15 @@ fn read_locked(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub fn workload(p: &crate::config::ProcessConfig) -> Result<Vec<Guard>> {
+pub fn workload(p: &crate::launch::ResolvedLaunch) -> Result<Vec<Guard>> {
     // Arbitrary PATH, runtime or DLL environment overrides can bypass protected
     // workload identity. Do not expose them through the service portal.
     ensure!(p.env.is_empty(), "environment overrides are supported only in desktop/foreground mode");
     // Keep path identities pinned through native process creation at the
     // launch call site rather than releasing all handles before CreateProcessW.
-    let mut guards = vec![protected(&p.program)?, protected(&p.cwd)?];
-    ensure!(p.program.is_file() && p.cwd.is_dir(), "service application or working directory is unavailable");
+    let mut guards = vec![protected(&p.target)?, protected(&p.cwd)?];
+    if p.executable != p.target { guards.push(protected(&p.executable).context("untrusted service runtime executable")?); }
+    ensure!(p.target.is_file() && p.executable.is_file() && p.cwd.is_dir(), "service application, runtime or working directory is unavailable");
     // Command arguments can carry application-specific script/configuration
     // references; reject explicit untrusted absolute paths. Other argument
     // semantics are an operator trust decision, not a generic shell parser.
@@ -248,7 +249,7 @@ pub fn prepare(source: &Path, source_config: Option<&Path>, sid: &str) -> Result
         let mut candidate = crate::config::Config::parse(&text)?;
         candidate.token = crate::config::random_token()?;
         candidate.validate_service_port()?;
-        for entry in &candidate.process { workload(entry)?; }
+        for entry in &candidate.process { crate::launch::admit(&crate::launch::resolve(entry)?, true)?; }
         Some(candidate)
     } else { None };
     let root = root()?;
@@ -273,7 +274,7 @@ pub fn prepare(source: &Path, source_config: Option<&Path>, sid: &str) -> Result
             }
         };
         candidate.validate_service_port()?;
-        for entry in &candidate.process { workload(entry)?; }
+        for entry in &candidate.process { crate::launch::admit(&crate::launch::resolve(entry)?, true)?; }
         let bytes = toml::to_string_pretty(&candidate)?;
         write_new(&config, bytes.as_bytes(), sid, true)?;
     } else {

@@ -33,6 +33,8 @@ pub(crate) fn validate(p: &ProcessConfig) -> Result<TargetKind> {
 /// Fully constructed native command for a single generation. Only the
 /// supervisor's job owner may execute this request.
 pub(crate) struct ResolvedLaunch {
+    pub(crate) target: PathBuf,
+    pub(crate) args: Vec<String>,
     pub(crate) executable: PathBuf,
     pub(crate) command_line: String,
     pub(crate) cwd: PathBuf,
@@ -65,11 +67,15 @@ pub(crate) fn quote(s: &str) -> String {
     out
 }
 
-/// Availability is a workload concern, never a supervisor integrity check.
-pub(crate) fn available(p: &ProcessConfig) -> Result<()> {
-    ensure!(p.program.is_file(), "{}: application file not found or inaccessible", p.name);
+/// Admission is a workload concern, never a supervisor integrity check.
+pub(crate) fn admit(p: &ResolvedLaunch, service: bool) -> Result<Vec<crate::service_security::Guard>> {
+    // Protected mode must reject UNC, reparse and unsafe paths BEFORE any
+    // ordinary filesystem availability query against user-provided paths.
+    if service { return crate::service_security::workload(p); }
+    ensure!(p.target.is_file(), "{}: application file not found or inaccessible", p.name);
+    ensure!(p.executable.is_file(), "{}: runtime executable not found or inaccessible", p.name);
     ensure!(p.cwd.is_dir(), "{}: working directory not found or inaccessible", p.name);
-    Ok(())
+    Ok(Vec::new())
 }
 
 pub(crate) fn resolve(p: &ProcessConfig) -> Result<ResolvedLaunch> {
@@ -91,7 +97,7 @@ pub(crate) fn resolve(p: &ProcessConfig) -> Result<ResolvedLaunch> {
             (exe, cmd)
         }
     };
-    Ok(ResolvedLaunch { executable, command_line, cwd: p.cwd.clone(), env: p.env.clone(),
+    Ok(ResolvedLaunch { target: p.program.clone(), args: p.args.clone(), executable, command_line, cwd: p.cwd.clone(), env: p.env.clone(),
         id: p.id.clone(), name: p.name.clone() })
 }
 
