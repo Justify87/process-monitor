@@ -230,7 +230,10 @@ async fn save_settings(State(app): State<Shared>, Json(update): Json<SettingsUpd
         }
         let mut guards = Vec::new();
         for p in &changed {
-            guards.extend(crate::launch::admit(&crate::launch::resolve(p, service)?, service)?);
+            let resolved = crate::launch::resolve(p, service)
+                .with_context(|| format!("application {}: invalid launch configuration", p.id))?;
+            guards.extend(crate::launch::admit(&resolved, service)
+                .with_context(|| format!("application {}: launch admission rejected", p.id))?);
         }
         Ok((permit, guards))
     }).await;

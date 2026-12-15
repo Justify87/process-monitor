@@ -299,13 +299,15 @@ fn site_root(root: &Path, guards: &mut Vec<Guard>) -> Result<()> {
     Ok(())
 }
 
-fn python_runtime(executable: &Path, guards: &mut Vec<Guard>) -> Result<()> {
+fn python_runtime(executable: &Path, guards: &mut Vec<Guard>, context: AdmissionContext) -> Result<()> {
     ensure!(executable.file_name().is_some_and(|n| n.eq_ignore_ascii_case("python.exe")),
         "protected Python requires the concrete CPython python.exe");
     // CPython's Windows venv launcher uses this variable before isolated
     // startup. Never accept a foreign inherited redirector context.
-    ensure!(std::env::var_os("__PYVENV_LAUNCHER__").is_none() && std::env::var_os("PYTHONEXECUTABLE").is_none(),
-        "unexpected inherited Python launcher environment");
+    if context == AdmissionContext::CurrentService {
+        ensure!(std::env::var_os("__PYVENV_LAUNCHER__").is_none() && std::env::var_os("PYTHONEXECUTABLE").is_none(),
+            "unexpected inherited Python launcher environment");
+    }
     let runtime = executable.parent().context("missing Python interpreter directory")?;
     let parent = runtime.parent().context("missing Python parent directory")?;
     let adjacent = runtime.join("pyvenv.cfg");
@@ -373,42 +375,63 @@ fn python_runtime(executable: &Path, guards: &mut Vec<Guard>) -> Result<()> {
     Ok(())
 }
 
-fn powershell_runtime(runtime: &Path, guards: &mut Vec<Guard>) -> Result<()> {
-    // The engine can augment inherited PSModulePath on startup. Guard the
-    // known machine and current-account module roots too, rather than assuming
-    // the environment overlay is the effective search path.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AdmissionContext {
+    // Provisioning runs under the elevated operator, not the SCM principal.
+    // Check installation-wide trust now and account-dependent trust in SCM.
+    Import,
+    CurrentService,
+}
+
+fn powershell_runtime(executable: &Path, guards: &mut Vec<Guard>, context: AdmissionContext) -> Result<()> {
+    let runtime = executable.parent().context("missing PowerShell interpreter directory")?;
+    let core = executable.file_name().is_some_and(|n| n.eq_ignore_ascii_case("pwsh.exe"));
+    let product = if core { "PowerShell" } else { "WindowsPowerShell" };
+    // These are the default startup roots for the selected engine, not a
+    // recursive module inventory or a trust requirement for other engines.
     let modules = runtime.join("Modules");
     guards.push(protected(&modules).context("protected PowerShell Modules directory required")?);
     ensure!(modules.is_dir(), "PowerShell Modules is not a directory");
     let program_files = root()?.parent().context("missing Program Files directory")?.to_owned();
-    for suffix in [r"PowerShell\Modules", r"WindowsPowerShell\Modules"] {
-        guard_existing(&program_files.join(suffix), guards)?;
+    guard_existing(&program_files.join(product).join("Modules"), guards)
+        .context("untrusted machine PowerShell module directory")?;
+    if core {
+        // PowerShell 7 accepts JSON startup configuration with arbitrary
+        // PSModulePath overrides. Do not silently accept unsupported layouts.
+        ensure!(!guard_existing(&runtime.join("powershell.config.json"), guards)?,
+            "protected PowerShell requires standard startup configuration; custom powershell.config.json is not supported");
     }
-    let mut value = null_mut();
-    let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_Documents, 0x4000, null_mut(), &mut value) }; // KF_FLAG_DONT_VERIFY
-    ensure!(hr == 0 && !value.is_null(), "cannot verify PowerShell current-account module location ({hr:#x})");
-    let docs = PathBuf::from(unsafe { from_wide(value) });
-    unsafe { CoTaskMemFree(value.cast()); }
-    ensure!(docs.is_absolute() && matches!(docs.components().next(),
-        Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_))),
-        "PowerShell module location must be on a local drive");
-    // This is checked again by the actual service identity at launch.
-    for suffix in [r"PowerShell\Modules", r"WindowsPowerShell\Modules"] {
-        guard_existing(&docs.join(suffix), guards)
-            .context("untrusted current-account PowerShell module directory")?;
-    }
-    // A custom engine configuration can redirect startup module paths. Do
-    // not silently treat an unknown configuration as the standard layout.
-    for path in [runtime.join("powershell.config.json"), docs.join(r"PowerShell\powershell.config.json")] {
-        ensure!(!guard_existing(&path, guards)?, "protected PowerShell requires standard startup configuration; custom powershell.config.json is not supported");
-    }
-    for name in ["powershell.exe.config", "pwsh.exe.config", "pwsh.dll", "System.Management.Automation.dll"] {
+    for name in if core { &["pwsh.exe.config", "pwsh.dll", "System.Management.Automation.dll"][..] }
+        else { &["powershell.exe.config"][..] } {
         guard_existing(&runtime.join(name), guards)?;
+    }
+    if context == AdmissionContext::CurrentService {
+        // At portal admission and at launch this is the actual SCM account.
+        // Never inspect the elevated installer's Documents as if it were the
+        // future service user's startup environment.
+        let mut value = null_mut();
+        let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_Documents, 0x4000, null_mut(), &mut value) }; // KF_FLAG_DONT_VERIFY
+        ensure!(hr == 0 && !value.is_null(), "cannot verify PowerShell current-account module location ({hr:#x})");
+        let docs = PathBuf::from(unsafe { from_wide(value) });
+        unsafe { CoTaskMemFree(value.cast()); }
+        ensure!(docs.is_absolute() && matches!(docs.components().next(),
+            Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_))),
+            "PowerShell module location must be on a local drive");
+        guard_existing(&docs.join(product).join("Modules"), guards)
+            .context("untrusted current-account PowerShell module directory")?;
+        if core {
+            ensure!(!guard_existing(&docs.join(product).join("powershell.config.json"), guards)?,
+                "protected PowerShell requires standard startup configuration; custom user powershell.config.json is not supported");
+        }
     }
     Ok(())
 }
 
 pub fn workload(p: &crate::launch::ResolvedLaunch) -> Result<Vec<Guard>> {
+    workload_with_context(p, AdmissionContext::CurrentService)
+}
+
+fn workload_with_context(p: &crate::launch::ResolvedLaunch, context: AdmissionContext) -> Result<Vec<Guard>> {
     // The resolver rejects operator environment overrides in protected
     // mode. Only its explicit script startup environment may be nonempty.
     ensure!(p.protected_script || p.env.is_empty(), "unexpected protected launch environment");
@@ -424,9 +447,9 @@ pub fn workload(p: &crate::launch::ResolvedLaunch) -> Result<Vec<Guard>> {
         let runtime = p.executable.parent().context("missing runtime directory")?;
         guards.push(protected(runtime)?);
         if p.kind == TargetKind::Python {
-            python_runtime(&p.executable, &mut guards)?;
+            python_runtime(&p.executable, &mut guards, context)?;
         } else {
-            powershell_runtime(runtime, &mut guards)?;
+            powershell_runtime(&p.executable, &mut guards, context)?;
         }
     }
     // Command arguments can carry application-specific script/configuration
@@ -461,7 +484,11 @@ pub fn prepare(source: &Path, source_config: Option<&Path>, sid: &str) -> Result
         let mut candidate = crate::config::Config::parse(&text)?;
         candidate.token = crate::config::random_token()?;
         candidate.validate_service_port()?;
-        for entry in &candidate.process { crate::launch::admit(&crate::launch::resolve(entry, true)?, true)?; }
+        for entry in &candidate.process {
+            let resolved = crate::launch::resolve(entry, true)?;
+            workload_with_context(&resolved, AdmissionContext::Import)
+                .with_context(|| format!("service application {} rejected during import", entry.id))?;
+        }
         Some(candidate)
     } else { None };
     let root = root()?;
@@ -486,7 +513,11 @@ pub fn prepare(source: &Path, source_config: Option<&Path>, sid: &str) -> Result
             }
         };
         candidate.validate_service_port()?;
-        for entry in &candidate.process { crate::launch::admit(&crate::launch::resolve(entry, true)?, true)?; }
+        for entry in &candidate.process {
+            let resolved = crate::launch::resolve(entry, true)?;
+            workload_with_context(&resolved, AdmissionContext::Import)
+                .with_context(|| format!("service application {} rejected during import", entry.id))?;
+        }
         let bytes = toml::to_string_pretty(&candidate)?;
         write_new(&config, bytes.as_bytes(), sid, true)?;
     } else {

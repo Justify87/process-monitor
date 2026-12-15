@@ -994,13 +994,29 @@ exit 0
 """).encode("ascii"))
         settings=api("/api/settings")
         update={k:settings[k] for k in ("instance","revision","port","debug","process")}
-        for id,target,runtime in [
-                ("service-wmi",probe,system/"WindowsPowerShell"/"v1.0"/"powershell.exe"),
-                ("service-ps7",ps7_probe,Path(os.environ["ProgramFiles"])/"PowerShell"/"7"/"pwsh.exe")]:
+        script_admission_errors=[]
+        admitted=[]
+        for id,target,runtime,marker in [
+                ("service-wmi",probe,system/"WindowsPowerShell"/"v1.0"/"powershell.exe",b"ULR_WMI_SELF_OK"),
+                ("service-ps7",ps7_probe,Path(os.environ["ProgramFiles"])/"PowerShell"/"7"/"pwsh.exe",b"ULR_PROTECTED_PS7_OK")]:
+            # Isolate each engine's admission result so the first rejection
+            # cannot obscure the other engine's contract. Never launch a
+            # rejected script or accept the rejection as a passing test.
+            settings=api("/api/settings")
+            update={k:settings[k] for k in ("instance","revision","port","debug","process")}
             update["process"].append(dict(id=id,name=id,program=str(target),runtime=str(runtime),
                 cwd=str(staged),args=[],autostart=False,autorestart=False))
-        api("/api/settings","PUT",update)
-        for id,marker in [("service-wmi",b"ULR_WMI_SELF_OK"),("service-ps7",b"ULR_PROTECTED_PS7_OK")]:
+            try:
+                api("/api/settings","PUT",update)
+            except urllib.error.HTTPError as error:
+                detail=error.read(8192).decode("utf-8",errors="replace")
+                message=f"{id}: HTTP {error.code}: {detail}"
+                print("ULR protected PowerShell admission rejection:",message,flush=True)
+                script_admission_errors.append(message)
+                continue
+            print("ULR protected PowerShell admission accepted:",id,str(runtime),flush=True)
+            admitted.append((id,marker))
+        for id,marker in admitted:
             api("/api/processes/"+id+"/start","POST")
             item=wait(lambda:next((p for p in api("/api/processes") if p["id"]==id
                 and p["phase"] in ("failed","exited") and p["editable"]),None))
@@ -1014,6 +1030,7 @@ exit 0
         update={k:settings[k] for k in ("instance","revision","port","debug","process")}
         update["process"]=[p for p in update["process"] if p["id"] not in ("service-wmi","service-ps7")]
         api("/api/settings","PUT",update)
+        check(not script_admission_errors,"; ".join(script_admission_errors))
         # The service integrity gate is independent of workload admission:
         # grant an unauthorized principal access to the private config and
         # require actual SCM startup to fail, not merely reject a workload.
