@@ -387,6 +387,85 @@ def ulr_managed_claims(root,api,act,find):
         save(original)
 
 
+def ulr_native_observation(root,system,api):
+    """Native provider against real external same-user processes.
+    No WMI script or mocked provider in this explicit application check."""
+    target=root/"Observed entry.py"
+    distinct=root/"Different entry.py"
+    for path in (target,distinct):
+        path.write_text("import time\ntime.sleep(90)\n",encoding="ascii")
+    ps=root/"Observed entry.ps1"
+    ps.write_text("Start-Sleep -Seconds 90\n",encoding="ascii")
+    batch=root/"Observed launcher.cmd"
+    batch.write_text("@echo off\r\nping -n 90 127.0.0.1 >nul\r\n",encoding="ascii")
+    ps51=system/"WindowsPowerShell"/"v1.0"/"powershell.exe"
+    ps7=Path(os.environ["ProgramFiles"])/"PowerShell"/"7"/"pwsh.exe"
+    configs=[
+        dict(id="observe-python",name="Observed Python",program=str(target),runtime=sys.executable,cwd=str(root)),
+        dict(id="observe-ps",name="Observed PowerShell",program=str(ps),runtime=str(ps7),cwd=str(root)),
+        dict(id="observe-exe",name="Observed EXE",program=str(system/"PING.EXE"),cwd=str(system),args=["-n","61","127.0.0.1"]),
+        dict(id="observe-batch",name="Observed batch",program=str(batch),cwd=str(root)),
+    ]
+    original=api("/api/settings")["process"]
+    def save(process):
+        settings=api("/api/settings")
+        update={k:settings[k] for k in ("instance","revision","port","debug")}
+        update["process"]=process
+        api("/api/settings","PUT",update)
+    save(original+configs)
+    children=[]
+    def check_state(id,expected,pid=None):
+        row=api("/api/processes/"+id+"/refresh","POST")
+        evidence=row["identity"]
+        print("ULR native MI observation:",id,json.dumps(evidence),flush=True)
+        check(evidence["state"]==expected and (pid is None or pid in evidence["pids"]),
+              f"unexpected native identity evidence for {id}: {evidence!r}")
+        check(row["editable"] and row["root_pid"] is None,"read-only observation changed managed lifecycle")
+        check(set(evidence)<= {"state","pids","checked_at","reason"},"raw observation data leaked")
+    def spawn(command,**kwargs):
+        process=subprocess.Popen(command,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,stdin=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW,**kwargs)
+        children.append(process)
+        return process
+    def end(process):
+        if process.poll() is None: process.terminate()
+        process.wait(timeout=10)
+    try:
+        # A matching script name in a later ordinary argument is not an
+        # entry-point match; distinct scripts on one runtime remain distinct.
+        different=spawn([sys.executable,str(distinct),str(target)])
+        check_state("observe-python","clear")
+        end(different)
+        relative=spawn([sys.executable,target.name],cwd=root)
+        check_state("observe-python","possible_duplicate",relative.pid)
+        end(relative)
+        exact=spawn([sys.executable,str(target),"different-port"])
+        check_state("observe-python","running_elsewhere",exact.pid)
+        check(exact.poll() is None,"inspection affected external process")
+        end(exact)
+        check_state("observe-python","clear")
+        shell=spawn([str(ps51),"-NoProfile","-NonInteractive","-File",str(ps)])
+        check_state("observe-ps","running_elsewhere",shell.pid)
+        end(shell)
+        ping=spawn([str(system/"PING.EXE"),"-n","61","127.0.0.1"])
+        check_state("observe-exe","running_elsewhere",ping.pid)
+        end(ping)
+        check_state("observe-batch","unconfigured")
+        cmd=system/"cmd.exe"
+        # This is the exact resolver grammar. The child is only the
+        # disposable fixture ping; kill its tree explicitly in cleanup.
+        launcher=spawn(f'"{cmd}" /D /V:OFF /S /C ""{batch}""',executable=str(cmd),cwd=root)
+        check_state("observe-batch","running_elsewhere",launcher.pid)
+        print("ULR native MI desktop: exact entrypoints, alternate runtime, relative ambiguity, ended PID and read-only state verified",flush=True)
+    finally:
+        for process in children:
+            if process.poll() is None:
+                subprocess.run([str(system/"taskkill.exe"),"/PID",str(process.pid),"/T","/F"],
+                    stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=False,timeout=10)
+            end(process)
+        save(original)
+
+
 def ulr_restart_policies(root,api,act,find):
     """Actual root exit codes exercise the canonical recovery policy."""
     script=root/"restart policy.py"
@@ -716,6 +795,7 @@ time.sleep(180)
             ulr_runtime_feasibility(root,system,api,act,find,base,token)
             ulr_managed_claims(root,api,act,find)
             ulr_restart_policies(root,api,act,find)
+            ulr_native_observation(root,system,api)
             act("start","listener");listener=running("listener");wait(listener_ready)
             # An idle live HTTP stream must not retain its connection through
             # shutdown, even before native owned-process teardown completes.
@@ -1040,6 +1120,7 @@ def protected_service_smoke(exe):
             runtime=str(venv/"Scripts"/"python.exe"),cwd=str(staged),args=[str(venv),str(runtime)],
             autostart=False,autorestart=True)
         update["process"].append(entry)
+        update["process"].append({**entry,"id":"protected-python-check","name":"Protected Python check"})
         api("/api/settings","PUT",update)
         def python_row():
             return next(p for p in api("/api/processes") if p["id"]=="protected-python")
@@ -1060,7 +1141,14 @@ def protected_service_smoke(exe):
             check(denied["root_pid"] is None and denied["active_processes"]==0 and denied["retries"]==0
                 and marker in denied["error"],"protected runtime did not fail closed: "+str(denied))
             check(child() is not None,"blocked runtime interrupted healthy sibling")
-        start_python();stop_python()
+        start_python()
+        native=api("/api/processes/protected-python-check/refresh","POST")["identity"]
+        print("ULR native MI LocalService:",json.dumps(native),flush=True)
+        check(native["state"]=="running_elsewhere" and python_row()["root_pid"] in native["pids"],
+              "native MI did not verify real protected venv root: "+str(native))
+        stop_python()
+        ended_evidence=api("/api/processes/protected-python-check/refresh","POST")["identity"]
+        check(ended_evidence["state"]=="clear","native MI retained ended protected process: "+str(ended_evidence))
         # Explicitly make base home untrusted, independently of hosted-tool ACL.
         untrusted=staged/"untrusted-python"
         protected_object(untrusted,allow_sibling_creation=True)
@@ -1080,7 +1168,7 @@ def protected_service_smoke(exe):
         start_python();stop_python()
         settings=api("/api/settings")
         update={k:settings[k] for k in ("instance","revision","port","debug","process")}
-        update["process"]=[p for p in update["process"] if p["id"]!="protected-python"]
+        update["process"]=[p for p in update["process"] if p["id"] not in ("protected-python","protected-python-check")]
         api("/api/settings","PUT",update)
         print("ULR protected Python: real venv/base tree, isolated startup, trusted site package, changed base/config/.pth denied, recovery passed",flush=True)
         # Direct PowerShell on the real LocalService identity. This also

@@ -201,6 +201,7 @@ function createApplicationRow(id){
       unconfigured:'Launcher child identity not configured',disabled:'Instance protection disabled'};
     setText(identity,p.allow_multiple_instances?'Instance protection disabled':evidence?
       (evidenceLabels[evidence.state]??'Unknown evidence')+(evidence.pids.length?' · PID '+evidence.pids.join(', '):'')+
+      (evidence.reason?' · '+evidence.reason:'')+
       ' · Last checked '+new Date(evidence.checked_at*1000).toLocaleTimeString():'Other instances not checked');
     check.disabled=!p.editable||p.allow_multiple_instances;
     setText(error,p.error||'');error.hidden=!p.error;

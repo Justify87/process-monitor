@@ -352,6 +352,8 @@ def main():
             expect(page.get_by_role("heading",name="Direct script from UI")).to_be_visible()
             configured=tomllib.loads(path.read_text(encoding="utf-8"))["process"]
             assert len(configured)==1 and Path(configured[0]["program"])==script and Path(configured[0]["runtime"])==ps7
+            page.get_by_role("button",name="Check other instances",exact=True).click()
+            expect(page.get_by_text("No matching instance found",exact=False)).to_be_visible(timeout=8000)
             page.get_by_role("button",name="Start",exact=True).click()
             def script_done():
                 response=page.request.get(urllib.parse.urljoin(page.url,"/api/processes"),

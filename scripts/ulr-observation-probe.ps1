@@ -1,7 +1,7 @@
 # Temporary M03 native feasibility fixture, never an application backend.
 # Query only owned/disposable fixture PIDs and metadata availability for PID 4.
 # Do not emit foreign command lines, environment, SID or user paths.
-param([int]$TargetPid = 0, [int]$ChildPid = 0, [string]$ExpectedPath = '')
+param([int]$TargetPid = 0, [int]$ChildPid = 0, [string]$ExpectedPath = '', [switch]$KeepAlive)
 $ErrorActionPreference = 'Stop'
 $clock = [Diagnostics.Stopwatch]::StartNew()
 $selfSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
@@ -65,4 +65,5 @@ if ($ExpectedPath -ne '' -and @($result | Where-Object { -not $_.expectedPathPre
     throw 'WMI did not expose the expected fixture script invocation'
 }
 Write-Output 'ULR_WMI_SELF_OK'
+if ($KeepAlive) { Start-Sleep -Seconds 90 }
 exit 0

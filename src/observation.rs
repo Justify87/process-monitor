@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use std::{ffi::c_void, mem::{size_of, transmute}, os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::{Component, Path, PathBuf, Prefix}, ptr::{null, null_mut},
-    sync::{atomic::{AtomicUsize, Ordering}, mpsc}, thread, time::{Duration, SystemTime, UNIX_EPOCH}};
+    sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}, mpsc}, thread, time::{Duration, SystemTime, UNIX_EPOCH}};
 use windows_sys::Win32::{
     Foundation::{FILETIME, HANDLE, LocalFree, SYSTEMTIME, WAIT_TIMEOUT},
     Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenSessionId, TokenUser},
@@ -97,7 +97,7 @@ impl Drop for Operation {
     }
 }
 
-fn query(session_id: u32) -> Result<Vec<Row>> {
+fn query(session_id: u32, cancelled: &AtomicBool) -> Result<Vec<Row>> {
     let mut application = Application(MI_Application::default());
     mi_ok(unsafe { MI_Application_InitializeV1(0, null(), null_mut(), &mut application.0) }, "initialize")?;
     ensure!(!application.0.ft.is_null(), "native MI missing application table");
@@ -129,11 +129,17 @@ fn query(session_id: u32) -> Result<Vec<Row>> {
         &mut session.0, MI_OPERATIONFLAGS_STANDARD_RTTI, &mut options.0, namespace.as_ptr(),
         dialect.as_ptr(), expression.as_ptr(), null_mut(), &mut operation.handle); }
     let mut rows = Vec::new();
+    let mut text_bytes = 0usize;
     while !operation.finished {
+        ensure!(!cancelled.load(Ordering::Acquire), "native observation cancelled");
         let instance = operation.next()?;
         if !instance.is_null() {
             ensure!(rows.len() < 2048, "native MI process inventory exceeds observation bound");
-            rows.push(Row::copy(instance)?);
+            let row = Row::copy(instance)?;
+            text_bytes += row.name.len() + row.command.as_ref().map_or(0, String::len)
+                + row.image.as_ref().map_or(0, |p| p.as_os_str().len());
+            ensure!(text_bytes <= 2 * 1024 * 1024, "native MI text inventory exceeds observation bound");
+            rows.push(row);
         }
     }
     Ok(rows)
@@ -340,10 +346,21 @@ fn entrypoint(kind: TargetKind, argv: &[String]) -> Entrypoint<'_> {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum State { Clear, RunningElsewhere, PossibleDuplicate, DiscoveryUnavailable, Unconfigured, Disabled }
 #[derive(Clone, Serialize)]
-pub(crate) struct Evidence { pub(crate) state: State, pub(crate) checked_at: u64, pub(crate) pids: Vec<u32> }
+pub(crate) struct Evidence {
+    pub(crate) state: State,
+    pub(crate) checked_at: u64,
+    pub(crate) pids: Vec<u32>,
+    // Fixed stage or numeric MI error, never a provider string or raw argv.
+    pub(crate) reason: Option<String>,
+}
 impl Evidence {
     fn new(state: State, pids: Vec<u32>) -> Self {
-        Self { state, pids, checked_at: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() }
+        Self { state, pids, reason: None, checked_at: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() }
+    }
+    fn unavailable(reason: &str) -> Self {
+        let mut evidence = Self::new(State::DiscoveryUnavailable, vec![]);
+        evidence.reason = Some(reason.to_owned());
+        evidence
     }
 }
 enum Match { None, Possible, Definite }
@@ -406,16 +423,21 @@ fn matching(launch: &ResolvedLaunch, claim: &Claim, runtimes: &[FileIdentity], r
     }
 }
 
-fn inspect_inner(config: &ProcessConfig, service: bool) -> Result<Evidence> {
-    let launch = crate::launch::resolve(config, service)?;
+fn inspect_inner(config: &ProcessConfig, service: bool, cancelled: &AtomicBool) -> Result<Evidence> {
+    let launch = crate::launch::resolve(config, service)
+        .map_err(|_| anyhow::anyhow!("Application configuration cannot be resolved"))?;
     if launch.allow_multiple_instances { return Ok(Evidence::new(State::Disabled, vec![])); }
-    let _guards = crate::launch::admit(&launch, service)?;
-    let claim = Claim::from_launch(&launch)?;
+    let _guards = crate::launch::admit(&launch, service)
+        .map_err(|_| anyhow::anyhow!("Application or interpreter is unavailable or untrusted"))?;
+    let claim = Claim::from_launch(&launch)
+        .map_err(|_| anyhow::anyhow!("Application file identity cannot be verified"))?;
     let mut runtimes = Vec::new();
     if launch.kind != TargetKind::Exe {
-        runtimes.push(FileIdentity::open(&launch.executable)?);
+        runtimes.push(FileIdentity::open(&launch.executable)
+            .map_err(|_| anyhow::anyhow!("Interpreter file identity cannot be verified"))?);
         if matches!(launch.kind, TargetKind::PowerShell | TargetKind::Python) {
-            for path in crate::launch::runtime_candidates(&launch.target)? {
+            for path in crate::launch::runtime_candidates(&launch.target)
+                .map_err(|_| anyhow::anyhow!("Interpreter discovery unavailable"))? {
                 if let Ok(runtime) = FileIdentity::open(&path) { runtimes.push(runtime); }
             }
         }
@@ -423,7 +445,8 @@ fn inspect_inner(config: &ProcessConfig, service: bool) -> Result<Evidence> {
     let scope = Scope::process(unsafe { GetCurrentProcess() })?;
     let mut definite = Vec::new();
     let mut possible = Vec::new();
-    for row in query(scope.session)? {
+    for row in query(scope.session, cancelled)? {
+        ensure!(!cancelled.load(Ordering::Acquire), "native observation cancelled");
         // The current supervisor itself cannot be an external instance.
         if row.pid == std::process::id() { continue; }
         if launch.kind != TargetKind::Exe && !relevant(&launch, &row.name) { continue; }
@@ -464,18 +487,30 @@ impl Permit {
     }
 }
 impl Drop for Permit { fn drop(&mut self) { SCANS.fetch_sub(1, Ordering::AcqRel); } }
-pub(crate) fn inspect(config: ProcessConfig, service: bool) -> Evidence {
-    let unavailable = || Evidence::new(State::DiscoveryUnavailable, vec![]);
-    let Some(permit) = Permit::acquire() else { return unavailable(); };
+fn bounded<T: Send + 'static>(work: impl FnOnce(&AtomicBool) -> Result<T> + Send + 'static) -> Result<T> {
+    let permit = Permit::acquire().context("Native discovery is busy")?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancelled = cancel.clone();
     let (tx, rx) = mpsc::sync_channel(1);
-    if thread::Builder::new().name("application-observation".into()).spawn(move || {
+    thread::Builder::new().name("application-observation".into()).spawn(move || {
         let _permit = permit;
-        let result = inspect_inner(&config, service);
-        // Never log provider error strings or command lines; the public
-        // evidence is state, check time and bounded PID list only.
-        let _ = tx.send(result.ok());
-    }).is_err() { return unavailable(); }
-    rx.recv_timeout(WAIT).ok().flatten().unwrap_or_else(unavailable)
+        let _ = tx.send(work(&cancelled));
+    }).context("Native discovery worker unavailable")?;
+    match rx.recv_timeout(WAIT) {
+        Ok(result) => result,
+        Err(_) => {
+            cancel.store(true, Ordering::Release);
+            anyhow::bail!("Native discovery did not complete within its time limit");
+        }
+    }
+}
+pub(crate) fn inspect(config: ProcessConfig, service: bool) -> Evidence {
+    match bounded(move |cancel| inspect_inner(&config, service, cancel)) {
+        Ok(evidence) => evidence,
+        // All errors from inspect_inner are fixed stage messages or native
+        // numeric error codes. No provider error text, paths or argv.
+        Err(error) => Evidence::unavailable(&error.to_string()),
+    }
 }
 
 #[cfg(test)]
@@ -483,11 +518,15 @@ mod tests {
     use super::*;
     #[test]
     fn native_mi_self_matches_handle_scope_and_creation() {
-        let scope = Scope::process(unsafe { GetCurrentProcess() }).unwrap();
-        let rows = query(scope.session).unwrap();
-        let row = rows.iter().find(|r| r.pid == std::process::id()).expect("native MI did not return current process");
-        assert!(row.command.as_deref().and_then(args).is_some());
-        assert!(matches!(live(row, &scope), Live::Verified { .. }), "MI self creation, image or account identity could not be verified");
+        bounded(|cancel| {
+            let scope = Scope::process(unsafe { GetCurrentProcess() })?;
+            let rows = query(scope.session, cancel)?;
+            let row = rows.iter().find(|r| r.pid == std::process::id()).context("native MI did not return current process")?;
+            ensure!(row.command.as_deref().and_then(args).is_some(), "native MI self command line missing");
+            ensure!(matches!(live(row, &scope), Live::Verified { .. }),
+                "MI self creation, image or account identity could not be verified");
+            Ok(())
+        }).unwrap();
     }
     #[test]
     fn script_entrypoints_use_positions_not_arbitrary_arguments() {
