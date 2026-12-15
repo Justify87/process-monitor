@@ -1,4 +1,4 @@
-use crate::{config::{Config, ProcessConfig}, manager::Entry};
+use crate::{config::{Config, ProcessConfig}, manager::{Entry, Reservations}};
 use serde::{Deserialize, Serialize};
 use anyhow::{Context, Result};
 use axum::{
@@ -34,6 +34,7 @@ struct SettingsState {
     revision: u64,
     instance: String,
     entries: Vec<Entry>,
+    reservations: Arc<Reservations>,
 }
 #[derive(Serialize)]
 struct Settings {
@@ -185,10 +186,11 @@ fn apply_settings(state: &mut SettingsState, candidate: Config, path: &Path, his
     // Persist first. A failed write does not modify the active configuration.
     candidate.save(path)?;
     let mut previous = std::mem::take(&mut state.entries);
+    let reservations = state.reservations.clone();
     state.entries = candidate.process.iter().map(|p| {
         if let Some(i) = previous.iter().position(|e| e.config() == p) {
             previous.swap_remove(i)
-        } else { Entry::new_idle(p.clone(), history.clone()).for_service(service) }
+        } else { Entry::new_idle(p.clone(), history.clone()).for_service(service).with_reservations(reservations.clone()) }
     }).collect();
     state.config = candidate;
     state.revision += 1;
@@ -772,9 +774,11 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
     let session_token = crate::config::random_token()?;
     let url = format!("http://{host}/#{session_token}");
     let desktop_exit = if mode.desktop() { Some(crate::desktop_session::ExitEvent::create(&session_token)?) } else { None };
+    let reservations = Arc::new(Reservations::default());
     let entries = config.process.iter().cloned().map(|p| {
-        if mode.separate() { Entry::new_idle(p, history.clone()) }
-        else { Entry::new(p, history.clone()).for_service(mode == Mode::Service) }
+        let entry = if mode.separate() { Entry::new_idle(p, history.clone()) }
+            else { Entry::new(p, history.clone()).for_service(mode == Mode::Service) };
+        entry.with_reservations(reservations.clone())
     }).collect();
     if mode.separate() { tracing::info!("Separate desktop session: automatic workload startup suppressed"); }
     let open_dashboard_on_launch = config.open_dashboard_on_launch;
@@ -784,7 +788,7 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         active_port,
         host,
         localhost: format!("localhost:{active_port}"),
-        state: Mutex::new(Some(SettingsState { config, revision: 0, instance: crate::config::random_token()?, entries })),
+        state: Mutex::new(Some(SettingsState { config, revision: 0, instance: crate::config::random_token()?, entries, reservations })),
         config_path: config_path.to_owned(),
         history,
         viewers: Arc::new(tokio::sync::Semaphore::new(CONSOLE_VIEWER_LIMIT)),

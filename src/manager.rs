@@ -29,8 +29,51 @@ enum LaunchFailure {
     Permanent(anyhow::Error),
     Transient(anyhow::Error),
 }
+// One reservation set per supervisor. A generation acquires its claim
+// after resolution on the native worker and holds it through Job destruction
+// and terminal cleanup. No filesystem calls or provider work under this lock.
+#[derive(Default)]
+pub(crate) struct Reservations(Mutex<Vec<Arc<ReservedClaim>>>);
+struct ReservedClaim {
+    owner: String,
+    claim: crate::identity::Claim,
+}
+struct Reservation {
+    registry: Arc<Reservations>,
+    claim: Arc<ReservedClaim>,
+}
+impl Reservations {
+    fn acquire(self: &Arc<Self>, launch: &crate::launch::ResolvedLaunch) -> anyhow::Result<Reservation> {
+        let claim = crate::identity::Claim::from_launch(launch)?;
+        let mut live = self.0.lock().map_err(|_| anyhow::anyhow!("application reservation unavailable"))?;
+        if !launch.allow_multiple_instances {
+            if let Some(other) = live.iter().find(|other| other.claim.matches(&claim)) {
+                anyhow::bail!("Application already reserved by {}. Stop that application or explicitly allow multiple instances.", other.owner);
+            }
+        }
+        let claim = Arc::new(ReservedClaim { owner: launch.id.clone(), claim });
+        live.push(claim.clone());
+        Ok(Reservation { registry: self.clone(), claim })
+    }
+}
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let mut live = self.registry.0.lock().unwrap_or_else(|e| e.into_inner());
+        live.retain(|claim| !Arc::ptr_eq(claim, &self.claim));
+    }
+}
+// Rust drops fields in declaration order. The job and terminal boundary are
+// destroyed before the reservation is released, even on cancellation/panic.
+struct Generation {
+    job: Job,
+    _reservation: Reservation,
+}
+impl std::ops::Deref for Generation {
+    type Target = Job;
+    fn deref(&self) -> &Job { &self.job }
+}
 enum Worker {
-    Launch { task: JoinHandle<Result<Job, LaunchFailure>>, cancel: Arc<AtomicBool> },
+    Launch { task: JoinHandle<Result<Generation, LaunchFailure>>, cancel: Arc<AtomicBool> },
     Close(JoinHandle<()>),
 }
 impl Worker {
@@ -58,8 +101,9 @@ pub struct Entry {
     config: ProcessConfig,
     history: Arc<crate::history::History>,
     output: crate::terminal::Output,
-    job: Option<Job>,
+    job: Option<Generation>,
     worker: Option<Worker>,
+    reservations: Arc<Reservations>,
     phase: Phase,
     started: Option<Instant>,
     pending: Option<Instant>,
@@ -77,11 +121,15 @@ pub struct Entry {
 impl Entry {
     pub fn new(config: ProcessConfig, history: Arc<crate::history::History>) -> Self {
         let desired = config.autostart;
-        let mut e = Self { config, history, output:crate::terminal::output(), job:None, worker:None, phase:Phase::Stopped, started:None, pending:None, desired, stopping:false, retries:0, exit:None, error:None, observation_error:None, active:Some(0), pid:None, service:false };
+        let mut e = Self { config, history, output:crate::terminal::output(), job:None, worker:None, reservations:Arc::new(Reservations::default()), phase:Phase::Stopped, started:None, pending:None, desired, stopping:false, retries:0, exit:None, error:None, observation_error:None, active:Some(0), pid:None, service:false };
         if desired { e.pending = Some(Instant::now()); e.phase = Phase::RestartWait; }
         e
     }
     pub fn for_service(mut self, service: bool) -> Self { self.service = service; self }
+    pub(crate) fn with_reservations(mut self, reservations: Arc<Reservations>) -> Self {
+        self.reservations = reservations;
+        self
+    }
     pub fn id(&self) -> &str { &self.config.id }
     pub fn terminal(&self) -> tokio::sync::watch::Receiver<crate::terminal::OutputState> {
         self.output.subscribe()
@@ -138,6 +186,7 @@ impl Entry {
         let history = self.history.clone();
         let updates = self.output.clone();
         let service = self.service;
+        let reservations = self.reservations.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancelled = cancel.clone();
         // Native process creation and failure cleanup may block. Do not do
@@ -149,7 +198,14 @@ impl Entry {
             if cancelled.load(Ordering::Acquire) {
                 return Err(LaunchFailure::Permanent(anyhow::anyhow!("launch cancelled")));
             }
-            let job = Job::launch(&resolved, &history, updates).map_err(LaunchFailure::Transient)?;
+            let reservation = reservations.acquire(&resolved).map_err(LaunchFailure::Permanent)?;
+            if cancelled.load(Ordering::Acquire) {
+                return Err(LaunchFailure::Permanent(anyhow::anyhow!("launch cancelled")));
+            }
+            let job = Generation {
+                job: Job::launch(&resolved, &history, updates).map_err(LaunchFailure::Transient)?,
+                _reservation: reservation,
+            };
             if cancelled.load(Ordering::Acquire) {
                 let _ = job.stop();
                 // Job's kill-on-close and terminal drain complete before this
@@ -349,7 +405,7 @@ mod tests {
             id: "state-test".into(), name: "State test".into(),
             program: PathBuf::from(r"C:\nonexistent-pm-test\missing.exe"),
             runtime: None, cwd: PathBuf::from(r"C:\nonexistent-pm-test"),
-            args: vec![], autostart, autorestart: true, env:Default::default(),
+            args: vec![], autostart, autorestart: true, allow_multiple_instances: false, env:Default::default(),
         };
         Entry::new(config, crate::history::History::open(std::env::temp_dir().join(format!("pm-intent-store-{}", crate::config::random_token().unwrap())), 256))
     }
@@ -386,7 +442,7 @@ mod tests {
             id: "queued".into(), name: "Queued restart".into(),
             program: system.join("PING.EXE"), runtime: None, cwd: system,
             args: vec!["-n".into(), "60".into(), "127.0.0.1".into()],
-            autostart: false, autorestart: true, env:Default::default(),
+            autostart: false, autorestart: true, allow_multiple_instances: false, env:Default::default(),
         }, crate::history::History::open(dir.join("terminal-history"), 256));
         e.action("start").unwrap();
         let launch_deadline = Instant::now() + Duration::from_secs(10);
@@ -441,7 +497,7 @@ mod tests {
         let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
         let make = |id: &str, program: PathBuf, cwd: PathBuf, args: Vec<String>| {
             Entry::new(ProcessConfig { id: id.into(), name: id.into(), program, runtime: None, cwd,
-                args, autostart: false, autorestart: false, env: Default::default() }, history.clone())
+                args, autostart: false, autorestart: false, allow_multiple_instances: false, env: Default::default() }, history.clone())
         };
         let mut stalled = make("stall", system.join("PING.EXE"), system.clone(),
             vec!["-n".into(), "60".into(), "127.0.0.1".into()]);

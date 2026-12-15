@@ -355,6 +355,8 @@ function addEditor(p){
   item.append(el('h3','Startup and recovery','form-section'));
   field(item,'Start when monitor starts','autostart',p.autostart,'checkbox');
   field(item,'Restart automatically after exit','autorestart',p.autorestart,'checkbox');
+  field(item,'Allow multiple instances','allow_multiple_instances',p.allow_multiple_instances??false,'checkbox');
+  item.append(el('p','By default, the monitor blocks another managed instance of the same script or launcher, or the same EXE with identical arguments. Enable only for intentional concurrent instances.','muted'));
   const batchNotice=el('p','Batch files cannot receive arguments directly. Remove all arguments or use an EXE.','muted note');item.append(batchNotice);
   const updateBatch=()=>{batchNotice.hidden=!/\.(bat|cmd)$/i.test(unquote(program.value.trim()));};
   const updateRuntime=()=>{
@@ -368,7 +370,7 @@ function addEditor(p){
   $('edit-processes').replaceChildren(item);return name;
 }
 function renderEditor(s,id){
-  const p=id?s.process.find(p=>p.id===id):{id:crypto.randomUUID(),name:'',program:'',cwd:'',args:[],autostart:false,autorestart:false};
+  const p=id?s.process.find(p=>p.id===id):{id:crypto.randomUUID(),name:'',program:'',cwd:'',args:[],autostart:false,autorestart:false,allow_multiple_instances:false};
   if(!p)throw new Error('Application no longer exists. Your draft was not discarded.');
   clearDraft();base=s;editorId=id;canQuit(s);addEditor(p);
   $('editor-heading').textContent=id?'Edit application':'Add application';showPanel('editor');

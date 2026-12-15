@@ -330,6 +330,63 @@ sys.exit(23)
         api("/api/settings","PUT",update)
 
 
+def ulr_managed_claims(root,api,act,find):
+    """Competing script generations, opt-out direction and full cleanup."""
+    script=root/"managed claims.py"
+    script.write_text("import time\nprint('CLAIM_RUNNING',flush=True)\ntime.sleep(120)\n",encoding="ascii")
+    distinct=root/"distinct claims.py"
+    distinct.write_bytes(script.read_bytes())
+    # Same script through another absolute pathname, independent of args.
+    alias=root/"alias claims.py"
+    os.link(script,alias)
+    configs=[]
+    for id,target,allow in [("claim-a",script,False),("claim-b",alias,False),
+                             ("claim-optout",script,True),("claim-distinct",distinct,False)]:
+        configs.append(dict(id=id,name=id,program=str(target),runtime=sys.executable,cwd=str(root),
+            args=[id],autostart=False,autorestart=True,allow_multiple_instances=allow))
+    original=api("/api/settings")["process"]
+    def save(process):
+        settings=api("/api/settings")
+        update={k:settings[k] for k in ("instance","revision","port","debug")}
+        update["process"]=process
+        api("/api/settings","PUT",update)
+    save(original+configs)
+    def running(id):
+        return wait(lambda:find(id) if find(id).get("phase")=="running" and find(id).get("root_pid") else None)
+    def blocked(id):
+        row=wait(lambda:find(id) if find(id).get("phase")=="failed" and find(id).get("editable") else None)
+        check(row["root_pid"] is None and row["active_processes"]==0 and row["retries"]==0
+              and "already reserved by" in row["error"],"duplicate was not blocked permanently: "+str(row))
+    def stop(id):
+        act("stop",id)
+        wait(lambda:find(id).get("editable"))
+    try:
+        # Concurrent admission requests, without relying on winning order.
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(lambda id:act("start",id),("claim-a","claim-b")))
+        def pair_ready():
+            rows=[find(id) for id in ("claim-a","claim-b")]
+            return rows if sorted(r["phase"] for r in rows)==["failed","running"] else None
+        rows=wait(pair_ready)
+        winner=next(r["id"] for r in rows if r["phase"]=="running")
+        loser=next(r["id"] for r in rows if r["phase"]=="failed")
+        blocked(loser)
+        act("start","claim-distinct");running("claim-distinct")
+        act("start","claim-optout");running("claim-optout")
+        stop(winner)
+        act("start",loser);blocked(loser) # opt-out is still a reserved identity
+        stop("claim-optout")
+        act("start",loser);running(loser)
+        check(find("claim-distinct")["phase"]=="running","distinct script was interrupted")
+        print("ULR internal reservations: concurrent admission, file alias, distinct scripts, directional opt-out and cleanup verified",flush=True)
+    finally:
+        for config in configs:
+            if not find(config["id"]).get("editable"):
+                stop(config["id"])
+        save(original)
+
+
 def smoke(exe):
     with tempfile.TemporaryDirectory(prefix="pm-smoke-") as directory:
         root = Path(directory)
@@ -612,6 +669,7 @@ time.sleep(180)
                 check(after<=before,"monitor handles grew across finalized generations")
             finally:kernel.CloseHandle(monitor_handle)
             ulr_runtime_feasibility(root,system,api,act,find,base,token)
+        ulr_managed_claims(root,api,act,find)
             act("start","listener");listener=running("listener");wait(listener_ready)
             # An idle live HTTP stream must not retain its connection through
             # shutdown, even before native owned-process teardown completes.

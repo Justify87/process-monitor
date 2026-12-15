@@ -34,6 +34,8 @@ pub struct ProcessConfig {
     pub autostart: bool,
     #[serde(default)]
     pub autorestart: bool,
+    #[serde(default)]
+    pub allow_multiple_instances: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
 }

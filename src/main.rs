@@ -11,6 +11,8 @@ mod job;
 #[cfg(windows)]
 mod launch;
 #[cfg(windows)]
+mod identity;
+#[cfg(windows)]
 mod terminal;
 #[cfg(windows)]
 mod history;

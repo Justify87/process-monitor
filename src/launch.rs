@@ -61,6 +61,7 @@ pub(crate) struct ResolvedLaunch {
     pub(crate) cwd: PathBuf,
     pub(crate) env: BTreeMap<String, String>,
     pub(crate) protected_script: bool,
+    pub(crate) allow_multiple_instances: bool,
     pub(crate) id: String,
     pub(crate) name: String,
 }
@@ -153,7 +154,7 @@ pub(crate) fn resolve(p: &ProcessConfig, service: bool) -> Result<ResolvedLaunch
         env
     } else { p.env.clone() };
     Ok(ResolvedLaunch { kind, target: p.program.clone(), args: p.args.clone(), executable, command_line, cwd: p.cwd.clone(), env, protected_script,
-        id: p.id.clone(), name: p.name.clone() })
+        allow_multiple_instances: p.allow_multiple_instances, id: p.id.clone(), name: p.name.clone() })
 }
 
 /// Suggestions are advisory and are evaluated only on an explicit editor
@@ -241,7 +242,7 @@ mod tests {
     use super::*;
     fn entry(program: &str, args: Vec<String>) -> ProcessConfig {
         ProcessConfig { id: "resolver".into(), name: "Resolver".into(), program: program.into(),
-            runtime: None, cwd: r"C:\Program Files".into(), args, autostart: false, autorestart: false, env: Default::default() }
+            runtime: None, cwd: r"C:\Program Files".into(), args, autostart: false, autorestart: false, allow_multiple_instances: false, env: Default::default() }
     }
 
     #[test]
