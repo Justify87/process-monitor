@@ -1,4 +1,4 @@
-use crate::{config::ProcessConfig, job::Job};
+use crate::{config::{ProcessConfig, RestartPolicy}, job::Job};
 use serde::Serialize;
 use std::{time::{Duration, Instant},
     sync::{Arc, Mutex, atomic::{AtomicBool, AtomicUsize, Ordering}},
@@ -7,6 +7,21 @@ use std::{time::{Duration, Instant},
 const MAX_RETRIES: u8 = 5;
 const RETRY_DELAY: Duration = Duration::from_secs(5);
 const STABLE: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy)]
+enum RetryCause { Exit(Option<u32>), TransientLaunch }
+
+impl RestartPolicy {
+    fn permits(self, cause: RetryCause) -> bool {
+        match (self, cause) {
+            (Self::Never, _) => false,
+            (Self::Always, _) => true,
+            (Self::OnFailure, RetryCause::Exit(Some(code))) => code != 0,
+            (Self::OnFailure, RetryCause::TransientLaunch) => true,
+            (Self::OnFailure, RetryCause::Exit(None)) => false,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Serialize, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
@@ -92,7 +107,7 @@ pub struct Snapshot {
     uptime_seconds: Option<u64>,
     last_exit: Option<u32>,
     error: Option<String>,
-    autorestart: bool,
+    restart_policy: RestartPolicy,
     retries: u8,
     editable: bool,
 }
@@ -144,9 +159,9 @@ impl Entry {
         entry.phase = Phase::Stopped;
         entry
     }
-    fn retry(&mut self, now: Instant) {
+    fn retry(&mut self, now: Instant, cause: RetryCause) {
         self.pending = None;
-        if self.desired && self.config.autorestart && self.retries < MAX_RETRIES {
+        if self.desired && self.config.restart_policy.permits(cause) && self.retries < MAX_RETRIES {
             self.retries += 1;
             self.pending = Some(now + RETRY_DELAY);
             self.phase = Phase::RestartWait;
@@ -166,7 +181,7 @@ impl Entry {
             tracing::warn!(process = %self.config.id, error = %e, "launch failed");
             self.error = Some(format!("{e:#}"));
             self.phase = Phase::Failed;
-            if retryable { self.retry(Instant::now()); }
+            if retryable { self.retry(Instant::now(), RetryCause::TransientLaunch); }
             else { self.pending = None; self.desired = false; }
         }
     }
@@ -228,8 +243,12 @@ impl Entry {
             self.phase = Phase::Stopped;
             if self.desired { self.pending = Some(now); self.phase = Phase::RestartWait; }
         } else {
-            self.phase = if self.exit == Some(0) { Phase::Exited } else { Phase::Failed };
-            self.retry(now);
+            self.phase = match self.exit {
+                Some(0) => Phase::Exited,
+                Some(_) => Phase::Failed,
+                None => Phase::Unknown,
+            };
+            self.retry(now, RetryCause::Exit(self.exit));
         }
     }
     fn close_generation(&mut self) {
@@ -389,7 +408,7 @@ impl Entry {
             id:self.config.id.clone(), name:self.config.name.clone(), phase:self.phase,
             root_pid:self.pid, active_processes:self.active,
             uptime_seconds:self.started.map(|s| s.elapsed().as_secs()),
-            last_exit:self.exit, error:self.observation_error.clone().or_else(|| self.error.clone()), autorestart:self.config.autorestart,
+            last_exit:self.exit, error:self.observation_error.clone().or_else(|| self.error.clone()), restart_policy:self.config.restart_policy,
             retries:self.retries, editable:self.editable(),
         }
     }
@@ -405,7 +424,7 @@ mod tests {
             id: "state-test".into(), name: "State test".into(),
             program: PathBuf::from(r"C:\nonexistent-pm-test\missing.exe"),
             runtime: None, cwd: PathBuf::from(r"C:\nonexistent-pm-test"),
-            args: vec![], autostart, autorestart: true, allow_multiple_instances: false, env:Default::default(),
+            args: vec![], autostart, restart_policy: crate::config::RestartPolicy::Always, allow_multiple_instances: false, env:Default::default(),
         };
         Entry::new(config, crate::history::History::open(std::env::temp_dir().join(format!("pm-intent-store-{}", crate::config::random_token().unwrap())), 256))
     }
@@ -430,7 +449,7 @@ mod tests {
     fn stop_cancels_due_retry_without_launching() {
         let mut e = entry(false);
         e.desired = true;
-        e.retry(Instant::now() - RETRY_DELAY);
+        e.retry(Instant::now() - RETRY_DELAY, RetryCause::Exit(Some(1)));
         assert_stop_cancels_pending(e, "retry");
     }
     #[test]
@@ -442,7 +461,7 @@ mod tests {
             id: "queued".into(), name: "Queued restart".into(),
             program: system.join("PING.EXE"), runtime: None, cwd: system,
             args: vec!["-n".into(), "60".into(), "127.0.0.1".into()],
-            autostart: false, autorestart: true, allow_multiple_instances: false, env:Default::default(),
+            autostart: false, restart_policy: crate::config::RestartPolicy::Always, allow_multiple_instances: false, env:Default::default(),
         }, crate::history::History::open(dir.join("terminal-history"), 256));
         e.action("start").unwrap();
         let launch_deadline = Instant::now() + Duration::from_secs(10);
@@ -497,7 +516,7 @@ mod tests {
         let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
         let make = |id: &str, program: PathBuf, cwd: PathBuf, args: Vec<String>| {
             Entry::new(ProcessConfig { id: id.into(), name: id.into(), program, runtime: None, cwd,
-                args, autostart: false, autorestart: false, allow_multiple_instances: false, env: Default::default() }, history.clone())
+                args, autostart: false, restart_policy: crate::config::RestartPolicy::Never, allow_multiple_instances: false, env: Default::default() }, history.clone())
         };
         let mut stalled = make("stall", system.join("PING.EXE"), system.clone(),
             vec!["-n".into(), "60".into(), "127.0.0.1".into()]);
@@ -598,19 +617,61 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
+    fn restart_policy_distinguishes_exit_unknown_transient_and_stop() {
+        for policy in [RestartPolicy::Never, RestartPolicy::OnFailure, RestartPolicy::Always] {
+            for exit in [Some(0), Some(1), None] {
+                let mut e = entry(false);
+                e.config.restart_policy = policy;
+                e.desired = true;
+                e.exit = exit;
+                e.complete_generation(Instant::now());
+                let expected = policy == RestartPolicy::Always
+                    || (policy == RestartPolicy::OnFailure && exit == Some(1));
+                assert_eq!(e.pending.is_some(), expected, "{policy:?}, {exit:?}");
+                assert_eq!(e.retries, u8::from(expected));
+                if !expected {
+                    assert_eq!(e.phase, match exit {
+                        Some(0) => Phase::Exited, Some(_) => Phase::Failed, None => Phase::Unknown,
+                    });
+                    assert!(!e.desired);
+                }
+            }
+            let mut transient = entry(false);
+            transient.config.restart_policy = policy;
+            transient.desired = true;
+            transient.launch_failed(LaunchFailure::Transient(anyhow::anyhow!("transient")));
+            assert_eq!(transient.pending.is_some(), policy != RestartPolicy::Never);
+            let mut permanent = entry(false);
+            permanent.config.restart_policy = policy;
+            permanent.desired = true;
+            permanent.launch_failed(LaunchFailure::Permanent(anyhow::anyhow!("permanent")));
+            assert!(permanent.pending.is_none() && !permanent.desired);
+            for restart in [false, true] {
+                let mut stopped = entry(false);
+                stopped.config.restart_policy = policy;
+                stopped.stopping = true;
+                stopped.desired = restart;
+                stopped.complete_generation(Instant::now());
+                assert_eq!(stopped.pending.is_some(), restart);
+                assert_eq!(stopped.retries, 0);
+            }
+        }
+    }
+
+    #[test]
     fn retry_budget_is_capped_and_resets_after_stable_run() {
         let mut e = entry(false);
         let now = Instant::now();
         e.desired = true;
         for attempt in 1..=MAX_RETRIES {
             e.pending = None;
-            e.retry(now);
+            e.retry(now, RetryCause::Exit(Some(1)));
             assert_eq!(e.retries, attempt);
             assert_eq!(e.pending, Some(now + RETRY_DELAY));
         }
         e.pending = None;
         e.phase = Phase::Failed;
-        e.retry(now);
+        e.retry(now, RetryCause::Exit(Some(1)));
         assert!(!e.desired && e.pending.is_none());
         e.started = Some(now);
         e.reset_retry_budget(now + STABLE - Duration::from_secs(1));

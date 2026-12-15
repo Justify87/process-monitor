@@ -242,7 +242,7 @@ mod tests {
     use super::*;
     fn entry(program: &str, args: Vec<String>) -> ProcessConfig {
         ProcessConfig { id: "resolver".into(), name: "Resolver".into(), program: program.into(),
-            runtime: None, cwd: r"C:\Program Files".into(), args, autostart: false, autorestart: false, allow_multiple_instances: false, env: Default::default() }
+            runtime: None, cwd: r"C:\Program Files".into(), args, autostart: false, restart_policy: crate::config::RestartPolicy::Never, allow_multiple_instances: false, env: Default::default() }
     }
 
     #[test]

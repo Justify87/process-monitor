@@ -480,6 +480,10 @@ time.sleep(180)
             settings=api("/api/settings")
             check("token" not in settings,"token leaked")
             check(settings["terminal_retention_mib"]==256,"legacy configuration default retention missing")
+            policies={p["id"]:p for p in settings["process"]}
+            check(policies["ping"]["restart_policy"]=="always" and policies["listener"]["restart_policy"]=="never",
+                  "legacy restart policy migration changed intent")
+            check(all("autorestart" not in p for p in settings["process"]),"legacy policy leaked into canonical settings")
             denied("/api/console/legacy","GET",401,auth=False)
             denied("/api/console/sessions","GET",403,origin="http://example.org")
             check(api("/api/console/legacy")==[{"name":"process-old.log","bytes":len(original)}],"legacy inventory incorrect")
@@ -973,7 +977,7 @@ def protected_service_smoke(exe):
         repaired=staged/"repaired.cmd"
         protected_object(repaired,b"@echo off\r\necho REPAIRED_WORKLOAD\r\nexit /b 0\r\n")
         update={k:settings[k] for k in ("instance","revision","port","debug","process")}
-        update["process"][1].update(program=str(repaired),autostart=False,autorestart=False)
+        update["process"][1].update(program=str(repaired),autostart=False,restart_policy="never")
         api("/api/settings","PUT",update)
         api("/api/processes/removed/start","POST")
         def repaired_exited():

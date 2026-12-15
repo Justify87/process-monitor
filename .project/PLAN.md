@@ -60,7 +60,9 @@ Acceptance: distinct scripts coexist; default same-script duplicate blocked even
 
 ## M04 — Lifecycle, persistence and contextual UI
 
-Dependencies: M01–M03.
+Dependencies: M01–M03 for full integration; the independent restart state machine and migration can be implemented while M03 native evidence is being established.
+
+Implementation progress: canonical RestartPolicy enum and one-way legacy input migration, explicit root-exit/transient policy matrix, unknown exit stays unknown, existing explicit stop/restart and retry budget preserved. Contextual native select and canonical status metadata replace the checkbox; migration and policy matrix tests plus existing smoke/browser fixtures updated. Native validation pending; M03 profile/learning, external status, contextual preview and normative documentation remain open.
 
 - T01: one canonical restart_policy enum never / on_failure / always, legacy autorestart false -> never, true -> always, absent -> never; reject contradictory old/new fields, serialize only canonical field. Preserve existing TOML IDs/settings/history and relevant API input compatibility without duplicate policy state. No implicit start/restart on configuration change. Target/runtime/arguments/cwd/env changes require stopped entry; profile-only edits follow M03.
 - T02: root exit after entire job ends: zero -> always only; nonzero -> on_failure/always; unknown -> honest unknown, always may retry, on_failure does not fabricate failure. Transient native launch error -> on_failure/always. Invalid config, missing/denied runtime or workload, blocked/unavailable observation and explicit stop -> no automatic retry. Keep existing maximum five retries, five-second delay and 60-second stable-run reset; explicit Restart queues a new generation only after teardown regardless of policy. Do not infer child health from successful launcher exit. Add focused matrix tests including cancellation, transient vs permanent error and legacy migration.

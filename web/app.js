@@ -189,7 +189,8 @@ function createApplicationRow(id){
       status.replaceChildren(icon(phaseIcons[phase]||'unknown'),document.createTextNode(phases[phase]||phase));
     }
     const pid='Root PID: '+(p.root_pid??'—')+' · Tree: '+(p.active_processes??'—');
-    setText(metadata,pid+' · Uptime: '+uptime(p.uptime_seconds)+' · Last exit: '+(p.last_exit??'—')+' · Auto-restart: '+(p.autorestart?'On ('+p.retries+'/5)':'Off'));
+    const recovery={never:'Never',on_failure:'On failure',always:'Always'}[p.restart_policy]??'Unknown';
+    setText(metadata,pid+' · Uptime: '+uptime(p.uptime_seconds)+' · Last exit: '+(p.last_exit??'—')+' · Restart: '+recovery+(p.restart_policy==='never'?'':' ('+p.retries+'/5)'));
     setText(error,p.error||'');error.hidden=!p.error;
     const canStart=!['starting','running','stopping','unknown'].includes(phase);
     const canStop=!['stopped','exited'].includes(phase);
@@ -354,7 +355,13 @@ function addEditor(p){
   item.append(environment);
   item.append(el('h3','Startup and recovery','form-section'));
   field(item,'Start when monitor starts','autostart',p.autostart,'checkbox');
-  field(item,'Restart automatically after exit','autorestart',p.autorestart,'checkbox');
+  const restartLabel=el('label','Restart policy');restartLabel.htmlFor='edit-restart_policy';
+  const restart=el('select');restart.id=restartLabel.htmlFor;restart.dataset.key='restart_policy';
+  for(const [key,label] of [['never','Never'],['on_failure','On failure'],['always','Always']]){
+    const option=el('option',label);option.value=key;restart.append(option);
+  }
+  restart.value=p.restart_policy??'never';
+  item.append(restartLabel,restart,el('p','On failure restarts after a nonzero exit or a transient start error. Always also restarts after a normal exit. Explicit stops and rejected launches never retry.','muted'));
   field(item,'Allow multiple instances','allow_multiple_instances',p.allow_multiple_instances??false,'checkbox');
   item.append(el('p','By default, the monitor blocks another managed instance of the same script or launcher, or the same EXE with identical arguments. Enable only for intentional concurrent instances.','muted'));
   const batchNotice=el('p','Batch files cannot receive arguments directly. Remove all arguments or use an EXE.','muted note');item.append(batchNotice);
@@ -370,7 +377,7 @@ function addEditor(p){
   $('edit-processes').replaceChildren(item);return name;
 }
 function renderEditor(s,id){
-  const p=id?s.process.find(p=>p.id===id):{id:crypto.randomUUID(),name:'',program:'',cwd:'',args:[],autostart:false,autorestart:false,allow_multiple_instances:false};
+  const p=id?s.process.find(p=>p.id===id):{id:crypto.randomUUID(),name:'',program:'',cwd:'',args:[],autostart:false,restart_policy:'never',allow_multiple_instances:false};
   if(!p)throw new Error('Application no longer exists. Your draft was not discarded.');
   clearDraft();base=s;editorId=id;canQuit(s);addEditor(p);
   $('editor-heading').textContent=id?'Edit application':'Add application';showPanel('editor');

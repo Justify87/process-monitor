@@ -69,7 +69,7 @@ mod tests {
         std::fs::write(&b, b"# fixture").unwrap();
         let config = |program: PathBuf, runtime: &str, arg: &str| ProcessConfig {
             id: "fixture".into(), name: "fixture".into(), program, runtime: Some(runtime.into()),
-            cwd: root.clone(), args: vec![arg.into()], autostart: false, autorestart: false,
+            cwd: root.clone(), args: vec![arg.into()], autostart: false, restart_policy: crate::config::RestartPolicy::Never,
             allow_multiple_instances: false, env: Default::default(),
         };
         let claim = |p: ProcessConfig| Claim::from_launch(&launch::resolve(&p, false).unwrap()).unwrap();

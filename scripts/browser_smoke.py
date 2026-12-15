@@ -869,13 +869,14 @@ def main():
                         page.get_by_role("button",name="Add argument").click()
                         page.locator("[data-arg]").last.fill(argument)
                     page.locator('[data-key="autostart"]').check()
-                    page.locator('[data-key="autorestart"]').check()
+                    page.locator('[data-key="restart_policy"]').select_option("on_failure")
                     page.get_by_role("button",name="Save application").click()
                     expect(page.get_by_role("heading",name="Parallel check")).to_be_visible()
                     expect(page.locator(".phase.stopped")).to_have_text("Stopped")
                     seeded=tomllib.loads(path.read_text(encoding="utf-8"))
                     assert seeded["port"]==8787 and len(seeded["process"])==1
-                    assert seeded["process"][0]["autostart"] and seeded["process"][0]["autorestart"]
+                    assert seeded["process"][0]["autostart"] and seeded["process"][0]["restart_policy"]=="on_failure"
+                    assert "autorestart" not in seeded["process"][0]
                     # Exit only the old desktop. Exercise clean activation while
                     # the service stays live and continues owning its port.
                     exit_monitor(page,proc)

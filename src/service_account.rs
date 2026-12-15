@@ -404,7 +404,7 @@ mod tests {
         candidate.process.push(crate::config::ProcessConfig {
             id: "dedicated-observation".into(), name: "Dedicated observation fixture".into(),
             program: script, runtime: Some(crate::launch::system_directory()?.join(r"WindowsPowerShell\v1.0\powershell.exe")),
-            cwd: cleanup.stage.clone(), args: vec![], autostart: true, autorestart: false, allow_multiple_instances: false, env: Default::default(),
+            cwd: cleanup.stage.clone(), args: vec![], autostart: true, restart_policy: crate::config::RestartPolicy::Never, allow_multiple_instances: false, env: Default::default(),
         });
         service_security::stage_test_file(&source, toml::to_string_pretty(&candidate)?.as_bytes())?;
         crate::service::install_as(&image, Some(&source), account).context("provision and register dedicated account")?;
