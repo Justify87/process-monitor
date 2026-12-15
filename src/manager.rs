@@ -133,9 +133,10 @@ impl Entry {
         // either on the manager mutex or an HTTP executor thread.
         match thread::Builder::new().name("process-launch".into()).spawn(move || {
             let _permit = permit;
+            let resolved = crate::launch::resolve(&config)?;
             let _guards = if service { crate::service_security::workload(&config)? } else { Vec::new() };
             anyhow::ensure!(!cancelled.load(Ordering::Acquire), "launch cancelled");
-            let job = Job::launch(&config, &history, updates)?;
+            let job = Job::launch(&resolved, &history, updates)?;
             if cancelled.load(Ordering::Acquire) {
                 let _ = job.stop();
                 // Job's kill-on-close and terminal drain complete before this

@@ -327,8 +327,7 @@ fn show(kind: Kind) -> Result<Option<String>> {
     if folder { ensure!(path.is_dir(), "selected folder is no longer available"); }
     else {
         ensure!(path.is_file(), "selected application is no longer available");
-        ensure!(path.extension().is_some_and(|ext|
-            ["exe", "bat", "cmd"].iter().any(|allowed| ext.eq_ignore_ascii_case(allowed))),
+        ensure!(crate::launch::TargetKind::classify(path).is_some(),
             "select an EXE, BAT or CMD application");
     }
     Ok(Some(path.to_str().context("selected path is not valid Unicode")?.to_owned()))

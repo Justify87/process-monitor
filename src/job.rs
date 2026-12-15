@@ -1,6 +1,6 @@
 //! Windows 10 1809+ atomic job assignment and native ConPTY.
 //! All raw handles are scoped here; the rest of the app uses safe OwnedHandle.
-use crate::{config::ProcessConfig, terminal::{Output, Terminal}};
+use crate::{launch::{ResolvedLaunch, quote}, terminal::{Output, Terminal}};
 use anyhow::{Result, Context, ensure};
 use std::{
     ffi::{OsStr, c_void},
@@ -8,7 +8,6 @@ use std::{
     io,
     mem::{size_of, size_of_val, zeroed},
     os::windows::{ffi::OsStrExt, io::{AsRawHandle, FromRawHandle, OwnedHandle}},
-    path::PathBuf,
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
@@ -18,7 +17,6 @@ use windows_sys::Win32::{
     System::{
         JobObjects::*,
         Pipes::CreatePipe,
-        SystemInformation::GetSystemDirectoryW,
         Threading::*,
     },
 };
@@ -38,46 +36,6 @@ fn owned(h: HANDLE) -> io::Result<OwnedHandle> {
     if h.is_null() || h as isize == -1 { return Err(io::Error::last_os_error()); }
     // SAFETY: caller transfers a newly acquired, non-pseudo handle.
     Ok(unsafe { OwnedHandle::from_raw_handle(h) })
-}
-
-// Standard Windows CRT argument quoting, including trailing backslashes.
-fn quote(s: &str) -> String {
-    let mut out = String::from("\"");
-    let mut slashes = 0;
-    for c in s.chars() {
-        match c {
-            '\\' => slashes += 1,
-            '"' => {
-                out.extend(std::iter::repeat_n('\\', slashes * 2 + 1));
-                out.push('"');
-                slashes = 0;
-            }
-            _ => {
-                out.extend(std::iter::repeat_n('\\', slashes));
-                slashes = 0;
-                out.push(c);
-            }
-        }
-    }
-    out.extend(std::iter::repeat_n('\\', slashes * 2));
-    out.push('"');
-    out
-}
-
-fn command(p: &ProcessConfig) -> Result<(PathBuf, String)> {
-    let path = p.program.to_str().context("non-Unicode program path")?;
-    if p.program.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
-        let mut cmd = quote(path);
-        for arg in &p.args { cmd.push(' '); cmd.push_str(&quote(arg)); }
-        return Ok((p.program.clone(), cmd));
-    }
-    // Never resolve cmd.exe through PATH or a user-controlled COMSPEC.
-    let mut buf = vec![0u16; 32768];
-    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
-    ensure!(len > 0 && len < buf.len(), "cannot resolve Windows system directory");
-    let exe = PathBuf::from(String::from_utf16(&buf[..len])?).join("cmd.exe");
-    let cmd = format!("{} /D /V:OFF /S /C \"\"{}\"\"", quote(exe.to_str().context("system path")?), path);
-    Ok((exe, cmd))
 }
 
 struct Attributes {
@@ -200,10 +158,9 @@ pub struct Job {
     _terminal: Terminal,
 }
 impl Job {
-    pub fn launch(p: &ProcessConfig, history: &std::sync::Arc<crate::history::History>, updates: Output) -> Result<Self> {
-        let (exe, cmd) = command(p)?;
-        let mut cmd = wide(OsStr::new(&cmd));
-        let exe = wide(exe.as_os_str());
+    pub fn launch(p: &ResolvedLaunch, history: &std::sync::Arc<crate::history::History>, updates: Output) -> Result<Self> {
+        let mut cmd = wide(OsStr::new(&p.command_line));
+        let exe = wide(p.executable.as_os_str());
         let cwd = wide(p.cwd.as_os_str());
         let env = crate::environment::block(&p.env)?;
         let (env_ptr, env_flag) = env.as_ref().map_or((null(), 0), |block| (block.as_ptr().cast::<c_void>(), CREATE_UNICODE_ENVIRONMENT));
@@ -287,9 +244,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let script = dir.join("child.cmd");
         std::fs::write(&script, "@echo off\r\nstart \"\" /b ping.exe -n 60 127.0.0.1\r\nexit /b 0\r\n").unwrap();
-        let p = ProcessConfig { id:"test".into(), name:"Test".into(), program:script, cwd:dir.clone(), args:vec![], autostart:false, autorestart:false, env:Default::default() };
+        let p = crate::config::ProcessConfig { id:"test".into(), name:"Test".into(), program:script, cwd:dir.clone(), args:vec![], autostart:false, autorestart:false, env:Default::default() };
         let history = crate::history::History::open(dir.join("terminal-history"), 256);
-        let job = Job::launch(&p, &history, crate::terminal::output()).unwrap();
+        let job = Job::launch(&crate::launch::resolve(&p).unwrap(), &history, crate::terminal::output()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         while job.root_pid().unwrap().is_some() && Instant::now() < deadline { thread::sleep(Duration::from_millis(50)); }
         assert!(job.root_pid().unwrap().is_none());
