@@ -273,6 +273,15 @@ sys.exit(23)
                     item=find(id)
                     return item if result.is_file() and item.get("phase")=="running" and item.get("root_pid") and item.get("active_processes") else None
                 native=wait(live_report,timeout=15)
+                python_report=json.loads(result.read_text(encoding="utf-8"))
+                # Temporary WMI provider experiment through the actual caller
+                # account. The test script is not an inspection backend.
+                observation=Path(__file__).with_name("ulr-observation-probe.ps1")
+                observed=subprocess.run([str(ps_candidates[0][1]),"-NoProfile","-NonInteractive","-File",str(observation),
+                    "-TargetPid",str(native["root_pid"]),"-ChildPid",str(python_report["pid"]),"-ExpectedPath",str(py_script)],
+                    capture_output=True,text=True,encoding="utf-8",errors="replace",timeout=15)
+                print("ULR desktop WMI experiment:",observed.stdout,observed.stderr,flush=True)
+                check(observed.returncode==0 and "ULR_WMI_SELF_OK" in observed.stdout,"desktop WMI fixture observation failed")
                 result.with_suffix(".release").touch()
             def completed():
                 item=find(id)
@@ -960,6 +969,34 @@ def protected_service_smoke(exe):
         update["process"]=[p for p in update["process"] if p["id"]!="protected-python"]
         api("/api/settings","PUT",update)
         print("ULR protected Python: real venv/base tree, isolated startup, trusted site package, changed base/config/.pth denied, recovery passed",flush=True)
+        # Direct PowerShell on the real LocalService identity. This also
+        # records native WMI provider capability before selecting a backend.
+        probe=staged/"ulr-observation-probe.ps1"
+        protected_object(probe,Path(__file__).with_name("ulr-observation-probe.ps1").read_bytes())
+        ps7_probe=staged/"ps7-native.ps1"
+        protected_object(ps7_probe,b"Write-Output 'ULR_PROTECTED_PS7_OK'\r\nexit 0\r\n")
+        settings=api("/api/settings")
+        update={k:settings[k] for k in ("instance","revision","port","debug","process")}
+        for id,target,runtime in [
+                ("service-wmi",probe,system/"WindowsPowerShell"/"v1.0"/"powershell.exe"),
+                ("service-ps7",ps7_probe,Path(os.environ["ProgramFiles"])/"PowerShell"/"7"/"pwsh.exe")]:
+            update["process"].append(dict(id=id,name=id,program=str(target),runtime=str(runtime),
+                cwd=str(staged),args=[],autostart=False,autorestart=False))
+        api("/api/settings","PUT",update)
+        for id,marker in [("service-wmi",b"ULR_WMI_SELF_OK"),("service-ps7",b"ULR_PROTECTED_PS7_OK")]:
+            api("/api/processes/"+id+"/start","POST")
+            item=wait(lambda:next((p for p in api("/api/processes") if p["id"]==id
+                and p["phase"] in ("failed","exited") and p["editable"]),None))
+            with urllib.request.urlopen(urllib.request.Request(
+                    f"http://127.0.0.1:{fixed_port}/api/processes/{id}/console/download",
+                    headers={"Authorization":"Bearer "+token}),timeout=4) as response:
+                transcript=response.read()
+            print("ULR protected PowerShell experiment:",id,repr(transcript[:8192]),flush=True)
+            check(item["last_exit"]==0 and marker in transcript,"protected PowerShell fixture failed: "+str(item))
+        settings=api("/api/settings")
+        update={k:settings[k] for k in ("instance","revision","port","debug","process")}
+        update["process"]=[p for p in update["process"] if p["id"] not in ("service-wmi","service-ps7")]
+        api("/api/settings","PUT",update)
         # The service integrity gate is independent of workload admission:
         # grant an unauthorized principal access to the private config and
         # require actual SCM startup to fail, not merely reject a workload.

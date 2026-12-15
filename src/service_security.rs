@@ -483,6 +483,11 @@ pub fn verify_runtime(path: &Path, sid: &str) -> Result<()> {
 // The native integration test stages the exact release bytes in a protected
 // operator folder; the production installation still provisions its own root.
 #[cfg(test)]
+pub(crate) fn stage_test_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_new(path, bytes, LOCAL_SERVICE, false)
+}
+
+#[cfg(test)]
 pub(crate) fn stage_test_image(dir: &Path, bytes: &[u8]) -> Result<PathBuf> {
     ensure!(create_dir(dir, LOCAL_SERVICE, false)?, "test staging already exists");
     let image = dir.join("process-monitor.exe");

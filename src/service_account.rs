@@ -394,7 +394,20 @@ mod tests {
         let check_account = Account::from_credentials(
             account.local_user.as_ref().unwrap().to_str().unwrap(),
             Password(account.password.as_ref().unwrap().0.clone()))?;
-        crate::service::install_as(&image, None, account).context("provision and register dedicated account")?;
+        // Use the real tested executable, actual SCM account and the same
+        // protected PS1 resolver. No additional product process role.
+        let script = cleanup.stage.join("ulr-observation-probe.ps1");
+        service_security::stage_test_file(&script, include_bytes!("../scripts/ulr-observation-probe.ps1"))?;
+        let source = cleanup.stage.join("source.toml");
+        let mut candidate = crate::config::Config::initial()?;
+        candidate.port = 8787;
+        candidate.process.push(crate::config::ProcessConfig {
+            id: "dedicated-observation".into(), name: "Dedicated observation fixture".into(),
+            program: script, runtime: Some(crate::launch::system_directory()?.join(r"WindowsPowerShell\v1.0\powershell.exe")),
+            cwd: cleanup.stage.clone(), args: vec![], autostart: true, autorestart: false, env: Default::default(),
+        });
+        service_security::stage_test_file(&source, toml::to_string_pretty(&candidate)?.as_bytes())?;
+        crate::service::install_as(&image, Some(&source), account).context("provision and register dedicated account")?;
         cleanup.installed = true;
         check_account.logon(LOGON32_LOGON_SERVICE)?;
         let actual_image = service_security::image()?;
@@ -432,6 +445,19 @@ mod tests {
         ensure!(unsafe { OpenProcessToken(process.as_raw_handle(), TOKEN_QUERY, &mut token) } != 0, "query actual service token");
         let token = unsafe { OwnedHandle::from_raw_handle(token) };
         ensure!(non_admin_sid(token.as_raw_handle())? == sid, "SCM process ran under wrong principal");
+        let history_dir = config.parent().context("missing service data directory")?.join("logs").join("terminal-history");
+        let observation_deadline = Instant::now()+Duration::from_secs(30);
+        loop {
+            let evidence = fs::read_dir(&history_dir).ok().into_iter().flatten().filter_map(|e| e.ok())
+                .filter_map(|e| fs::read(e.path().join("output.vt")).ok()).find(|bytes|
+                    bytes.windows(b"ULR_WMI_SELF_OK".len()).any(|w| w == b"ULR_WMI_SELF_OK"));
+            if let Some(bytes) = evidence {
+                println!("ULR dedicated native WMI evidence: {}", String::from_utf8_lossy(&bytes));
+                break;
+            }
+            ensure!(Instant::now()<observation_deadline, "dedicated native WMI fixture did not establish live same-account evidence");
+            std::thread::sleep(Duration::from_millis(100));
+        }
         crate::service::manage_registered(Stop)?;
         ensure!(service.query_status()?.current_state == ServiceState::Stopped, "dedicated stop failed");
         drop(service);
