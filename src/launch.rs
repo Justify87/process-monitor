@@ -109,6 +109,7 @@ pub(crate) fn system_directory() -> Result<PathBuf> {
 
 pub(crate) fn resolve(p: &ProcessConfig, service: bool) -> Result<ResolvedLaunch> {
     let kind = validate(p)?;
+    ensure!(!service || p.env.is_empty(), "environment overrides are supported only in desktop/foreground mode");
     let protected_script = service && matches!(kind, TargetKind::PowerShell | TargetKind::Python);
     let path = p.program.to_str().context("non-Unicode program path")?;
     let (executable, command_line) = match kind {
@@ -140,24 +141,19 @@ pub(crate) fn resolve(p: &ProcessConfig, service: bool) -> Result<ResolvedLaunch
             (exe, cmd)
         }
     };
-    Ok(ResolvedLaunch { kind, target: p.program.clone(), args: p.args.clone(), executable, command_line, cwd: p.cwd.clone(), env: p.env.clone(), protected_script,
-        id: p.id.clone(), name: p.name.clone() })
-}
-
-impl ResolvedLaunch {
-    pub(crate) fn environment(&self) -> Result<BTreeMap<String, String>> {
-        if !self.protected_script { return Ok(self.env.clone()); }
-        ensure!(self.env.is_empty(), "protected service does not allow environment overrides");
+    let env = if protected_script {
         // The default SCM PATH can contain third-party writable directories.
         // Do not feed them into interpreter DLL or module startup discovery.
         let system = system_directory()?;
         let mut env = BTreeMap::from([("PATH".into(), system.to_str().context("non-Unicode system directory")?.to_owned())]);
-        if self.kind == TargetKind::PowerShell {
-            let modules = self.executable.parent().context("missing interpreter directory")?.join("Modules");
+        if kind == TargetKind::PowerShell {
+            let modules = executable.parent().context("missing interpreter directory")?.join("Modules");
             env.insert("PSModulePath".into(), modules.to_str().context("non-Unicode module directory")?.to_owned());
         }
-        Ok(env)
-    }
+        env
+    } else { p.env.clone() };
+    Ok(ResolvedLaunch { kind, target: p.program.clone(), args: p.args.clone(), executable, command_line, cwd: p.cwd.clone(), env, protected_script,
+        id: p.id.clone(), name: p.name.clone() })
 }
 
 /// Suggestions are advisory and are evaluated only on an explicit editor

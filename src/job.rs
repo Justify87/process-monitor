@@ -162,7 +162,7 @@ impl Job {
         let mut cmd = wide(OsStr::new(&p.command_line));
         let exe = wide(p.executable.as_os_str());
         let cwd = wide(p.cwd.as_os_str());
-        let env = crate::environment::block(&p.environment()?)?;
+        let env = crate::environment::block(&p.env)?;
         let (env_ptr, env_flag) = env.as_ref().map_or((null(), 0), |block| (block.as_ptr().cast::<c_void>(), CREATE_UNICODE_ENVIRONMENT));
         let handle = kill_on_close_job()?;
 

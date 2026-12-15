@@ -248,6 +248,8 @@ sys.exit(23)
                 ["-Named","value","-Flag"]+args,args,
                 "ps-basic" if case=="basic" else "ps-edge")
     add("ulr-python-venv",venv/"Scripts"/"python.exe",basic+edge,basic+edge,"python")
+    add("ulr-policy",ps_candidates[0][1],["-Named","policy"],[],"ps-policy")
+    probes[-1][0]["env"]["PSExecutionPolicyPreference"]="AllSigned"
     settings=api("/api/settings")
     update={k:settings[k] for k in ("instance","revision","port","debug","process")}
     original=list(update["process"])
@@ -258,6 +260,8 @@ sys.exit(23)
         check(next(p for p in saved["process"] if p["id"]==config["id"])["runtime"]==config["runtime"],"selected runtime changed")
     available=api("/api/runtime-candidates","POST",{"target":str(py_script)})
     check(str(venv/"Scripts"/"python.exe") in available,"project venv runtime not suggested")
+    available=api("/api/runtime-candidates","POST",{"target":str(ps_script)})
+    check(all(str(path) in available for _,path in ps_candidates),"installed PowerShell runtimes not suggested")
     failures=[]
     try:
         for config,result,expected,kind in probes:
@@ -281,12 +285,16 @@ sys.exit(23)
                 with urllib.request.urlopen(urllib.request.Request(base+f"/api/processes/{id}/console/download",
                         headers={"Authorization":"Bearer "+token}),timeout=4) as response:
                     print("ULR fixture console:",repr(response.read(4096)),flush=True)
-            if kind.startswith("ps-") and (data is None or end["last_exit"]!=23 or
+            if kind in ("ps-basic","ps-edge") and (data is None or end["last_exit"]!=23 or
                     data["Named"]!="value" or not data["Flag"] or data["Arguments"]!=expected):
                 failures.append(id+": baseline -File invocation did not round-trip")
+            if kind=="ps-policy" and (data is not None or end["last_exit"] in (None,0,23)):
+                failures.append(id+": unsigned script executed despite restrictive process policy")
             if kind=="python" and (data is None or end["last_exit"]!=23 or data["argv"]!=expected or
                     Path(data["executable"])!=Path(config["runtime"]) or
-                    Path(data["prefix"])!=venv or Path(data["base_prefix"])==venv):
+                    Path(data["prefix"])!=venv or Path(data["base_prefix"])==venv or
+                    native["active_processes"]<2 or data["pid"]==native["root_pid"] or
+                    data["ppid"]!=native["root_pid"]):
                 failures.append(id+": venv identity or argument round-trip failed")
         check(not failures,"; ".join(failures))
     finally:
@@ -645,6 +653,55 @@ def protected_object(path,data=None,allow_sibling_creation=False,allow_file_writ
     finally:local_free(descriptor)
 
 
+def protected_python_fixture(staged):
+    import shutil
+    base=Path(sys.base_prefix)
+    source_venv=staged.parent/("pm-venv-source-"+uuid.uuid4().hex)
+    runtime=staged/"Python base"
+    env=staged/"Python environment"
+    protected_object(runtime)
+    protected_object(env)
+    protected_object(env/"Scripts")
+    protected_object(env/"Lib")
+    protected_object(env/"Lib"/"site-packages")
+    try:
+        # Stage genuine installed CPython runtime, not a mock executable.
+        # Avoid copying unrelated packages and tooling.
+        for path in base.iterdir():
+            if path.is_file() and (path.name.lower()=="python.exe" or path.suffix.lower() in (".dll",".zip")):
+                protected_object(runtime/path.name,path.read_bytes())
+        for name in ("Lib","DLLs"):
+            source=base/name
+            dest=runtime/name
+            protected_object(dest)
+            for path in source.rglob("*"):
+                rel=path.relative_to(source)
+                if any(part.lower() in ("site-packages","__pycache__","test","tests","idlelib","tkinter","turtledemo","ensurepip","venv") for part in rel.parts):
+                    continue
+                target=dest/rel
+                if path.is_dir():protected_object(target)
+                elif path.is_file() and path.suffix.lower() in (".py",".pyd",".dll",".zip",".txt",".pem",".dat"):
+                    protected_object(target,path.read_bytes())
+        subprocess.run([sys.executable,"-m","venv","--without-pip",str(source_venv)],check=True,timeout=30)
+        protected_object(env/"Scripts"/"python.exe",(source_venv/"Scripts"/"python.exe").read_bytes())
+    finally:
+        if source_venv.exists():shutil.rmtree(source_venv)
+    cfg=env/"pyvenv.cfg"
+    content=("home = "+str(runtime)+"\ninclude-system-site-packages = false\nversion = "+sys.version.split()[0]+"\n").encode("utf-8")
+    protected_object(cfg,content)
+    protected_object(env/"Lib"/"site-packages"/"ulr_fixture.py",b"VALUE = 'PROTECTED_VENV_SITE_PACKAGE'\n")
+    script=staged/"trusted.py"
+    protected_object(script,("""import sys,site,os,ulr_fixture,time
+assert sys.flags.isolated and sys.flags.ignore_environment and not site.ENABLE_USER_SITE
+assert os.path.normcase(sys.prefix)==os.path.normcase(sys.argv[1])
+assert os.path.normcase(sys.base_prefix)==os.path.normcase(sys.argv[2])
+assert os.path.normcase(os.path.dirname(__file__)) not in [os.path.normcase(p) for p in sys.path]
+print(ulr_fixture.VALUE,flush=True)
+time.sleep(180)
+""").encode("utf-8"))
+    return runtime,env,cfg,content,script
+
+
 def protected_service_smoke(exe):
     """Actual protected product-owned service provisioning and ownership.
     Only the external operator staging directory is prepared by this test."""
@@ -851,6 +908,58 @@ def protected_service_smoke(exe):
         update["process"]=[p for p in update["process"] if p["id"]!="removed"]
         api("/api/settings","PUT",update)
         check(len(api("/api/processes"))==1,"repaired entry could not be removed while sibling runs")
+        # A venv redirector is not a complete trust boundary. Exercise the
+        # actual protected runtime, then change its base and startup paths.
+        runtime,venv,venv_cfg,venv_content,python_script=protected_python_fixture(staged)
+        settings=api("/api/settings")
+        update={k:settings[k] for k in ("instance","revision","port","debug","process")}
+        entry=dict(id="protected-python",name="Protected Python",program=str(python_script),
+            runtime=str(venv/"Scripts"/"python.exe"),cwd=str(staged),args=[str(venv),str(runtime)],
+            autostart=False,autorestart=True)
+        update["process"].append(entry)
+        api("/api/settings","PUT",update)
+        def python_row():
+            return next(p for p in api("/api/processes") if p["id"]=="protected-python")
+        def stop_python():
+            api("/api/processes/protected-python/stop","POST")
+            wait(lambda:python_row()["editable"])
+        def start_python():
+            api("/api/processes/protected-python/start","POST")
+            with urllib.request.urlopen(urllib.request.Request(
+                    f"http://127.0.0.1:{fixed_port}/api/processes/protected-python/console",
+                    headers={"Authorization":"Bearer "+token}),timeout=10) as response:
+                terminal_data(response,b"PROTECTED_VENV_SITE_PACKAGE")
+            running=wait(lambda:python_row() if python_row()["active_processes"]>=2 else None)
+            check(running["phase"]=="running","protected Python tree not running")
+        def expect_denial(marker):
+            api("/api/processes/protected-python/start","POST")
+            denied=wait(lambda:python_row() if python_row()["phase"]=="failed" and python_row()["editable"] else None)
+            check(denied["root_pid"] is None and denied["active_processes"]==0 and denied["retries"]==0
+                and marker in denied["error"],"protected runtime did not fail closed: "+str(denied))
+            check(child() is not None,"blocked runtime interrupted healthy sibling")
+        start_python();stop_python()
+        # Explicitly make base home untrusted, independently of hosted-tool ACL.
+        untrusted=staged/"untrusted-python"
+        protected_object(untrusted,allow_sibling_creation=True)
+        venv_cfg.unlink()
+        protected_object(venv_cfg,("home = "+str(untrusted)+"\ninclude-system-site-packages = false\n").encode("utf-8"))
+        expect_denial("untrusted Python base installation")
+        venv_cfg.unlink();protected_object(venv_cfg,venv_content,allow_file_write=True)
+        expect_denial("untrusted service path")
+        venv_cfg.unlink();protected_object(venv_cfg,venv_content)
+        pth=venv/"Lib"/"site-packages"/"unsafe.pth"
+        protected_object(pth,(str(staged)+"\n").encode("utf-8"))
+        expect_denial(".pth paths must stay inside")
+        pth.unlink()
+        protected_object(pth,b"import ulr_fixture\n")
+        expect_denial("executable .pth startup hooks")
+        pth.unlink()
+        start_python();stop_python()
+        settings=api("/api/settings")
+        update={k:settings[k] for k in ("instance","revision","port","debug","process")}
+        update["process"]=[p for p in update["process"] if p["id"]!="protected-python"]
+        api("/api/settings","PUT",update)
+        print("ULR protected Python: real venv/base tree, isolated startup, trusted site package, changed base/config/.pth denied, recovery passed",flush=True)
         # The service integrity gate is independent of workload admission:
         # grant an unauthorized principal access to the private config and
         # require actual SCM startup to fail, not merely reject a workload.

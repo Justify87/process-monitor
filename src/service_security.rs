@@ -237,9 +237,13 @@ fn venv_config(text: &str) -> Result<(PathBuf, bool)> {
         let (key, value) = (key.trim(), value.trim());
         // Require conventional CPython spelling and unambiguous single values
         // across the native redirector and Python's startup config parser.
-        ensure!(!value.contains(['\0', '\r', '"']), "unsupported pyvenv.cfg value");
+        ensure!(!value.contains(['\0', '\r']), "unsupported pyvenv.cfg value");
         match key {
-            "home" => { ensure!(home.is_none() && !value.is_empty(), "ambiguous Python base home"); home = Some(PathBuf::from(value)); }
+            "home" => {
+                ensure!(home.is_none() && !value.is_empty() && !value.contains('"'), "ambiguous Python base home");
+                ensure!(line == format!("home = {value}"), "unsupported Python home syntax");
+                home = Some(PathBuf::from(value));
+            }
             "include-system-site-packages" => {
                 ensure!(system_site.is_none(), "ambiguous Python system-site-packages setting");
                 system_site = Some(match value { "true" => true, "false" => false, _ => anyhow::bail!("unsupported Python system-site-packages setting") });
@@ -267,8 +271,8 @@ fn site_root(root: &Path, guards: &mut Vec<Guard>) -> Result<()> {
         ensure!(path.is_file(), "Python .pth entry is not a file");
         let content = small_config(&path, 64 * 1024)?;
         for line in content.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') { continue; }
+            if line.trim().is_empty() || line.starts_with('#') { continue; }
+            ensure!(line == line.trim() && line.is_ascii(), "unsupported Python .pth path encoding or whitespace");
             ensure!(!line.starts_with("import ") && !line.starts_with("import\t"),
                 "protected Python does not support executable .pth startup hooks; use a trusted environment without them");
             let path = Path::new(line);
@@ -282,6 +286,11 @@ fn site_root(root: &Path, guards: &mut Vec<Guard>) -> Result<()> {
             // absolute paths or links into another installation.
             ensure!(resolved.starts_with(root), "protected Python .pth paths must stay inside site-packages");
             guards.push(protected(&resolved).context("untrusted Python .pth search path")?);
+            if resolved.is_dir() {
+                for name in ["sitecustomize.py", "sitecustomize.pyc", "sitecustomize"] {
+                    guard_existing(&resolved.join(name), guards)?;
+                }
+            }
         }
     }
     for name in ["sitecustomize.py", "sitecustomize.pyc", "sitecustomize"] {
@@ -335,7 +344,17 @@ fn python_runtime(executable: &Path, guards: &mut Vec<Guard>) -> Result<()> {
             }
         }
     }
-    guard_existing(&base.join("DLLs"), guards)?;
+    let dlls = base.join("DLLs");
+    if guard_existing(&dlls, guards)? {
+        ensure!(dlls.is_dir(), "Python DLLs is not a directory");
+        for (count, entry) in fs::read_dir(&dlls)?.enumerate() {
+            ensure!(count < 1024, "unsupported Python DLL inventory");
+            let entry = entry?;
+            if entry.path().extension().is_some_and(|e| e.eq_ignore_ascii_case("dll") || e.eq_ignore_ascii_case("pyd")) {
+                guards.push(protected(&entry.path()).context("untrusted Python runtime extension")?);
+            }
+        }
+    }
     for dir in [&base, &lib] {
         for name in ["sitecustomize.py", "sitecustomize.pyc", "sitecustomize"] {
             guard_existing(&dir.join(name), guards)?;
@@ -343,18 +362,21 @@ fn python_runtime(executable: &Path, guards: &mut Vec<Guard>) -> Result<()> {
     }
     if let Some((venv, system_site)) = venv {
         guards.push(protected(&venv.join("Lib"))?);
+        // Windows site.py processes both the prefix and Lib/site-packages.
+        site_root(&venv, guards)?;
         site_root(&venv.join("Lib").join("site-packages"), guards)?;
-        if system_site { site_root(&lib.join("site-packages"), guards)?; }
+        if system_site { site_root(&base, guards)?; site_root(&lib.join("site-packages"), guards)?; }
     } else {
+        site_root(&base, guards)?;
         site_root(&lib.join("site-packages"), guards)?;
     }
     Ok(())
 }
 
 pub fn workload(p: &crate::launch::ResolvedLaunch) -> Result<Vec<Guard>> {
-    // Arbitrary PATH, runtime or DLL environment overrides can bypass protected
-    // workload identity. Do not expose them through the service portal.
-    ensure!(p.env.is_empty(), "environment overrides are supported only in desktop/foreground mode");
+    // The resolver rejects operator environment overrides in protected
+    // mode. Only its explicit script startup environment may be nonempty.
+    ensure!(p.protected_script || p.env.is_empty(), "unexpected protected launch environment");
     // Keep path identities pinned through native process creation at the
     // launch call site rather than releasing all handles before CreateProcessW.
     let mut guards = vec![protected(&p.target)?, protected(&p.cwd)?];
