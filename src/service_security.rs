@@ -209,6 +209,10 @@ fn read_locked(path: &Path) -> Result<Vec<u8>> {
 }
 
 pub fn workload(p: &crate::launch::ResolvedLaunch) -> Result<Vec<Guard>> {
+    // M02: fail closed until the effective script runtime layout is verified.
+    // Desktop script execution is independent of protected SCM admission.
+    ensure!(!matches!(p.kind, crate::launch::TargetKind::PowerShell | crate::launch::TargetKind::Python),
+        "Direct script runtime in protected service mode is not yet supported; use desktop mode");
     // Arbitrary PATH, runtime or DLL environment overrides can bypass protected
     // workload identity. Do not expose them through the service portal.
     ensure!(p.env.is_empty(), "environment overrides are supported only in desktop/foreground mode");

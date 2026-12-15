@@ -1,6 +1,6 @@
 use crate::{config::ProcessConfig, job::Job};
 use serde::Serialize;
-use std::{path::PathBuf, time::{Duration, Instant},
+use std::{time::{Duration, Instant},
     sync::{Arc, Mutex, atomic::{AtomicBool, AtomicUsize, Ordering}},
     thread::{self, JoinHandle}};
 
@@ -342,12 +342,13 @@ impl Entry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     fn entry(autostart: bool) -> Entry {
         // Intentionally invalid executable; tests exercise intent and budget without spawning.
         let config = ProcessConfig {
             id: "state-test".into(), name: "State test".into(),
             program: PathBuf::from(r"C:\nonexistent-pm-test\missing.exe"),
-            cwd: PathBuf::from(r"C:\nonexistent-pm-test"),
+            runtime: None, cwd: PathBuf::from(r"C:\nonexistent-pm-test"),
             args: vec![], autostart, autorestart: true, env:Default::default(),
         };
         Entry::new(config, crate::history::History::open(std::env::temp_dir().join(format!("pm-intent-store-{}", crate::config::random_token().unwrap())), 256))
@@ -383,7 +384,7 @@ mod tests {
         let system = PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot")).join("System32");
         let mut e = Entry::new(ProcessConfig {
             id: "queued".into(), name: "Queued restart".into(),
-            program: system.join("PING.EXE"), cwd: system,
+            program: system.join("PING.EXE"), runtime: None, cwd: system,
             args: vec!["-n".into(), "60".into(), "127.0.0.1".into()],
             autostart: false, autorestart: true, env:Default::default(),
         }, crate::history::History::open(dir.join("terminal-history"), 256));
@@ -439,7 +440,7 @@ mod tests {
         let history = crate::history::History::open(dir.join("terminal-history"), 256);
         let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
         let make = |id: &str, program: PathBuf, cwd: PathBuf, args: Vec<String>| {
-            Entry::new(ProcessConfig { id: id.into(), name: id.into(), program, cwd,
+            Entry::new(ProcessConfig { id: id.into(), name: id.into(), program, runtime: None, cwd,
                 args, autostart: false, autorestart: false, env: Default::default() }, history.clone())
         };
         let mut stalled = make("stall", system.join("PING.EXE"), system.clone(),

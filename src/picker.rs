@@ -20,12 +20,12 @@ const IID_FILE_DIALOG: GUID = GUID::from_u128(0x42f85136_db7e_439c_85f1_e4075d13
 const MAX_PAYLOAD: usize = 128 * 1024;
 
 #[derive(Clone, Copy)]
-pub enum Kind { File, Folder }
+pub enum Kind { File, Folder, Runtime }
 impl Kind {
     pub fn parse(value: &str) -> Option<Self> {
-        match value { "file" => Some(Self::File), "folder" => Some(Self::Folder), _ => None }
+        match value { "file" => Some(Self::File), "folder" => Some(Self::Folder), "runtime" => Some(Self::Runtime), _ => None }
     }
-    fn argument(self) -> &'static str { match self { Self::File => "file", Self::Folder => "folder" } }
+    fn argument(self) -> &'static str { match self { Self::File => "file", Self::Folder => "folder", Self::Runtime => "runtime" } }
 }
 pub enum Error { Busy, Unavailable, HostLost(u32), Native(anyhow::Error) }
 
@@ -283,14 +283,17 @@ fn prepare(kind: Kind) -> Result<Com> {
     let folder = matches!(kind, Kind::Folder);
     let options = FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR | FOS_PATHMUSTEXIST | FOS_DONTADDTORECENT
         | if folder { FOS_PICKFOLDERS } else { FOS_FILEMUSTEXIST };
-    let title = wide(if folder { "Process Monitor - select working directory" } else { "Process Monitor - select application" });
+    let title = wide(match kind { Kind::Folder => "Process Monitor - select working directory", Kind::File => "Process Monitor - select application", Kind::Runtime => "Process Monitor - select interpreter" });
     let label = wide("Path:");
     let select = wide("Select");
     unsafe {
         hr((vtbl.set_options)(ptr, options), "set native dialog options")?;
         if !folder {
-            let name = wide("Applications (*.exe; *.bat; *.cmd)");
-            let spec = wide("*.exe;*.bat;*.cmd");
+            let (name, spec) = if matches!(kind, Kind::Runtime) {
+                ("Interpreter (*.exe)", "*.exe")
+            } else { ("Applications (*.exe; *.bat; *.cmd; *.ps1; *.py)", "*.exe;*.bat;*.cmd;*.ps1;*.py") };
+            let name = wide(name);
+            let spec = wide(spec);
             let filters = [Filter { name: name.as_ptr(), spec: spec.as_ptr() }];
             hr((vtbl.set_types)(ptr, 1, filters.as_ptr()), "set application file filter")?;
         }
@@ -327,8 +330,9 @@ fn show(kind: Kind) -> Result<Option<String>> {
     if folder { ensure!(path.is_dir(), "selected folder is no longer available"); }
     else {
         ensure!(path.is_file(), "selected application is no longer available");
-        ensure!(crate::launch::TargetKind::classify(&path).is_some(),
-            "select an EXE, BAT or CMD application");
+        let kind_found = crate::launch::TargetKind::classify(&path);
+        ensure!(if matches!(kind, Kind::Runtime) { kind_found == Some(crate::launch::TargetKind::Exe) } else { kind_found.is_some() },
+            "select a supported application or interpreter executable");
     }
     Ok(Some(path.to_str().context("selected path is not valid Unicode")?.to_owned()))
 }

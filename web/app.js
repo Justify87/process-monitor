@@ -282,7 +282,25 @@ function addEditor(p){
   item.append(el('h3','Application identity'));
   const name=field(item,'Display name','name',p.name);
   item.append(el('h3','Program and working directory','form-section'));
-  const program=field(item,'Executable or batch file','program',p.program);
+  const program=field(item,'Application file (EXE, BAT, CMD, PS1, PY)','program',p.program);
+  const runtimeSection=el('div',undefined,'arguments');
+  runtimeSection.append(el('h3','Script runtime','form-section'));
+  const runtime=field(runtimeSection,'Interpreter executable','runtime',p.runtime);
+  const hint=el('p','','muted');runtimeSection.append(hint);
+  const discover=el('button','Find installed interpreters');discover.type='button';
+  const choices=el('select');choices.setAttribute('aria-label','Available interpreters');choices.hidden=true;
+  const choose=el('button','Use selected interpreter');choose.type='button';choose.hidden=true;
+  if(base.can_quit){runtimeSection.append(discover,choices,choose);}
+  discover.onclick=()=>exclusive('Looking for installed interpreters…',async()=>{
+    const target=unquote(program.value.trim());
+    const candidates=await request('/api/runtime-candidates','POST',{target});
+    choices.replaceChildren();
+    for(const path of candidates){const option=el('option',path);option.value=path;choices.append(option);}
+    choices.hidden=!candidates.length;choose.hidden=!candidates.length;
+    hint.textContent=candidates.length?'Select the intended interpreter. The saved path will not change automatically.':'No interpreter found. Enter its absolute path or browse manually.';
+  });
+  choose.onclick=()=>{if(choices.value){runtime.value=choices.value;runtime.dispatchEvent(new Event('input',{bubbles:true}));}};
+  item.append(runtimeSection);
   const cwd=field(item,'Working directory','cwd',p.cwd);
   let suggested=parentDirectory(p.program||'');
   if(cwd.value!==suggested)suggested=null;
@@ -292,7 +310,7 @@ function addEditor(p){
   program.onchange=()=>{program.value=unquote(program.value.trim());};
   cwd.oninput=()=>{suggested=null;};
   if(base.desktop){
-    for(const [label,kind,input] of [['Browse application…','file',program],['Browse folder…','folder',cwd]]){
+    for(const [label,kind,input] of [['Browse application…','file',program],['Browse interpreter…','runtime',runtime],['Browse folder…','folder',cwd]]){
       const b=withIcon(el('button',label),'folder');b.type='button';input.parentElement.append(b);
       b.onclick=()=>exclusive('Waiting for the native Windows selection dialog…',async()=>{
         pickerPending=true;
@@ -303,7 +321,7 @@ function addEditor(p){
       });
     }
   }
-  const args=el('div',undefined,'arguments');args.append(el('h3','Arguments','form-section'),el('p','One field per argument (EXE only)','muted'));
+  const args=el('div',undefined,'arguments');args.append(el('h3','Arguments','form-section'),el('p','One field per argument (EXE, PS1 or PY)','muted'));
   const add=withIcon(el('button','Add argument'),'add');add.type='button';
   function arg(value=''){
     const row=el('div',undefined,'arg-row'),input=el('input'),remove=withIcon(el('button','Remove'),'remove');
@@ -339,7 +357,14 @@ function addEditor(p){
   field(item,'Restart automatically after exit','autorestart',p.autorestart,'checkbox');
   const batchNotice=el('p','Batch files cannot receive arguments directly. Remove all arguments or use an EXE.','muted note');item.append(batchNotice);
   const updateBatch=()=>{batchNotice.hidden=!/\.(bat|cmd)$/i.test(unquote(program.value.trim()));};
-  program.addEventListener('input',updateBatch);updateBatch();
+  const updateRuntime=()=>{
+    const script=/\.(ps1|py)$/i.test(unquote(program.value.trim()));
+    runtimeSection.hidden=!script;runtime.disabled=!script;runtime.required=script;
+    choices.hidden=true;choose.hidden=true;
+    hint.textContent=base.can_quit?'Select the exact interpreter executable. Original launch scripts are never changed.':'Direct scripts in protected service mode are not yet supported. Use desktop mode.';
+  };
+  program.addEventListener('input',()=>{updateBatch();updateRuntime();});
+  updateBatch();updateRuntime();
   $('edit-processes').replaceChildren(item);return name;
 }
 function renderEditor(s,id){
@@ -359,6 +384,7 @@ function readEditor(){
     names.add(name.toUpperCase());
   }
   value.env=Object.fromEntries(variables);
+  if(!/\.(ps1|py)$/i.test(value.program))delete value.runtime;
   if(/\.(bat|cmd)$/i.test(value.program)&&value.args.length)throw new Error('Batch files require an empty argument list.');
   return value;
 }

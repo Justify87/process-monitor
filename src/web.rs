@@ -167,7 +167,7 @@ fn settings_candidate(state: &SettingsState, update: SettingsUpdate, mode: Mode)
 // Only execution-relevant changes require re-admission of a retained service
 // entry. An unavailable old entry must not prevent unrelated settings repairs.
 fn same_workload(a: &ProcessConfig, b: &ProcessConfig) -> bool {
-    a.id == b.id && a.program == b.program && a.cwd == b.cwd && a.args == b.args && a.env == b.env
+    a.id == b.id && a.program == b.program && a.runtime == b.runtime && a.cwd == b.cwd && a.args == b.args && a.env == b.env
 }
 
 fn apply_settings(state: &mut SettingsState, candidate: Config, path: &Path, history: &Arc<crate::history::History>, mode: Mode) -> Result<()> {
@@ -584,6 +584,7 @@ async fn choose_path(State(app): State<Shared>, RoutePath(kind): RoutePath<Strin
     if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
     let kind = match kind.as_str() {
         "file" => crate::picker::Kind::File,
+        "runtime" => crate::picker::Kind::Runtime,
         "folder" => crate::picker::Kind::Folder,
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
@@ -602,6 +603,28 @@ async fn choose_path(State(app): State<Shared>, RoutePath(kind): RoutePath<Strin
         Err(crate::picker::Error::Unavailable) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         Err(crate::picker::Error::HostLost(code)) => (StatusCode::BAD_GATEWAY, format!("Native picker host exited unexpectedly ({code}).")).into_response(),
         Err(crate::picker::Error::Native(e)) => (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuntimeQuery { target: PathBuf }
+
+async fn runtime_candidates(State(app): State<Shared>, Json(query): Json<RuntimeQuery>) -> Response {
+    if app.mode == Mode::Service { return StatusCode::NOT_FOUND.into_response(); }
+    if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
+    let Ok(permit) = app.settings_admission.clone().try_acquire_owned() else {
+        return (StatusCode::CONFLICT, "Another validation is in progress. Try again.").into_response();
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        crate::launch::runtime_candidates(&query.target)
+    }).await;
+    if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
+    match result {
+        Ok(Ok(paths)) => Json(paths).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 
@@ -794,6 +817,7 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         .route("/api/console/legacy", get(legacy_inventory))
         .route("/api/console/legacy/{name}/grant", post(legacy_grant))
         .route("/api/picker/{kind}", post(choose_path))
+        .route("/api/runtime-candidates", post(runtime_candidates))
         .route("/api/service", get(service_view))
         .route("/api/service/{action}", post(service_action))
         .route("/api/startup", get(get_startup).put(set_startup))

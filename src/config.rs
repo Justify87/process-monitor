@@ -25,6 +25,8 @@ pub struct ProcessConfig {
     pub id: String,
     pub name: String,
     pub program: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<PathBuf>,
     pub cwd: PathBuf,
     #[serde(default)]
     pub args: Vec<String>,

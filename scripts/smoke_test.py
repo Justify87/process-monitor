@@ -198,9 +198,7 @@ def service_state():
     return int(match.group(1)) if match else None
 
 def ulr_runtime_feasibility(root, system, api, act, find, base, token):
-    """Temporary M02 evidence through the existing EXE/Job/ConPTY path.
-    No runtime discovery, policy override or direct script support is implemented
-    by this fixture. Replace it with focused contract tests after the decision."""
+    """Native direct-script contract through the shared resolver and job path."""
     ps_script=root/"ULR native probe.ps1"
     ps_script.write_text("""param([string]$Named,[switch]$Flag)
 $ErrorActionPreference = 'Stop'
@@ -241,19 +239,25 @@ sys.exit(23)
     def add(id,program,args,expected,kind):
         result=root/(id+".json")
         check(program.is_file(),f"ULR native probe interpreter unavailable: {program}")
-        probes.append((dict(id=id,name=id,program=str(program),cwd=str(root),args=args,
+        target=ps_script if kind.startswith("ps-") else py_script
+        probes.append((dict(id=id,name=id,program=str(target),runtime=str(program),cwd=str(root),args=args,
             autostart=False,autorestart=False,env={"PM_ULR_RESULT":str(result)}),result,expected,kind))
     for label,program in ps_candidates:
         for case,args in (("basic",basic),("edge",basic+edge)):
             add("ulr-"+label+"-"+case,program,
-                ["-NoProfile","-NonInteractive","-File",str(ps_script),"-Named","value","-Flag"]+args,args,
+                ["-Named","value","-Flag"]+args,args,
                 "ps-basic" if case=="basic" else "ps-edge")
-    add("ulr-python-venv",venv/"Scripts"/"python.exe",[str(py_script)]+basic+edge,basic+edge,"python")
+    add("ulr-python-venv",venv/"Scripts"/"python.exe",basic+edge,basic+edge,"python")
     settings=api("/api/settings")
     update={k:settings[k] for k in ("instance","revision","port","debug","process")}
     original=list(update["process"])
     update["process"]=original+[p for p,_,_,_ in probes]
     api("/api/settings","PUT",update)
+    saved=api("/api/settings")
+    for config,_,_,_ in probes:
+        check(next(p for p in saved["process"] if p["id"]==config["id"])["runtime"]==config["runtime"],"selected runtime changed")
+    available=api("/api/runtime-candidates","POST",{"target":str(py_script)})
+    check(str(venv/"Scripts"/"python.exe") not in available or Path(venv/"Scripts"/"python.exe").is_file(),"invalid runtime discovery")
     failures=[]
     try:
         for config,result,expected,kind in probes:
@@ -277,11 +281,11 @@ sys.exit(23)
                 with urllib.request.urlopen(urllib.request.Request(base+f"/api/processes/{id}/console/download",
                         headers={"Authorization":"Bearer "+token}),timeout=4) as response:
                     print("ULR fixture console:",repr(response.read(4096)),flush=True)
-            if kind=="ps-basic" and (data is None or end["last_exit"]!=23 or
+            if kind.startswith("ps-") and (data is None or end["last_exit"]!=23 or
                     data["Named"]!="value" or not data["Flag"] or data["Arguments"]!=expected):
                 failures.append(id+": baseline -File invocation did not round-trip")
             if kind=="python" and (data is None or end["last_exit"]!=23 or data["argv"]!=expected or
-                    Path(data["executable"])!=Path(config["program"]) or
+                    Path(data["executable"])!=Path(config["runtime"]) or
                     Path(data["prefix"])!=venv or Path(data["base_prefix"])==venv):
                 failures.append(id+": venv identity or argument round-trip failed")
         check(not failures,"; ".join(failures))

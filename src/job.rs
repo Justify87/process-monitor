@@ -86,7 +86,7 @@ pub(crate) struct PickerJob {
 }
 impl PickerJob {
     pub fn launch(kind: &str) -> Result<(Self, File)> {
-        ensure!(matches!(kind, "file" | "folder"), "invalid native picker role");
+        ensure!(matches!(kind, "file" | "folder" | "runtime"), "invalid native picker role");
         let exe = std::env::current_exe().context("resolve native picker executable")?;
         let command = format!("{} --native-picker {kind}", quote(exe.to_str().context("non-Unicode executable path")?));
         let mut command = wide(OsStr::new(&command));
@@ -244,7 +244,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let script = dir.join("child.cmd");
         std::fs::write(&script, "@echo off\r\nstart \"\" /b ping.exe -n 60 127.0.0.1\r\nexit /b 0\r\n").unwrap();
-        let p = crate::config::ProcessConfig { id:"test".into(), name:"Test".into(), program:script, cwd:dir.clone(), args:vec![], autostart:false, autorestart:false, env:Default::default() };
+        let p = crate::config::ProcessConfig { id:"test".into(), name:"Test".into(), program:script, runtime: None, cwd:dir.clone(), args:vec![], autostart:false, autorestart:false, env:Default::default() };
         let history = crate::history::History::open(dir.join("terminal-history"), 256);
         let job = Job::launch(&crate::launch::resolve(&p).unwrap(), &history, crate::terminal::output()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
