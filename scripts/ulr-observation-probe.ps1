@@ -43,7 +43,7 @@ $foreignResult = [ordered]@{
     imageAvailable = ($null -ne $foreign -and -not [string]::IsNullOrWhiteSpace($foreign.ExecutablePath))
     commandLineAvailable = ($null -ne $foreign -and -not [string]::IsNullOrWhiteSpace($foreign.CommandLine))
 }
-$gone = Start-Process -FilePath "$env:SystemRoot\System32\PING.EXE" -ArgumentList '-n','1','127.0.0.1' -NoNewWindow -PassThru
+$gone = Start-Process -FilePath "$env:SystemRoot\System32\PING.EXE" -ArgumentList '-n','3','127.0.0.1' -NoNewWindow -PassThru
 try {
     $oldPid = $gone.Id
     $oldTime = $gone.StartTime.ToUniversalTime()
@@ -52,7 +52,11 @@ try {
     $endedRejected = ($null -eq $old -or $old.ConvertToDateTime($old.CreationDate).ToUniversalTime() -ne $oldTime)
 } finally { $gone.Dispose() }
 $clock.Stop()
-$report = [ordered]@{ rows = $result; foreign = $foreignResult; endedRejected = $endedRejected; elapsedMs = $clock.ElapsedMilliseconds }
+$moduleRoots = @($env:PSModulePath -split ';' | Where-Object { $_ } | ForEach-Object {
+    [ordered]@{ exists = [IO.Directory]::Exists($_); inEngine = $_.StartsWith($PSHOME,[StringComparison]::OrdinalIgnoreCase);
+        inProgramFiles = $_.StartsWith($env:ProgramFiles,[StringComparison]::OrdinalIgnoreCase) }
+})
+$report = [ordered]@{ rows = $result; foreign = $foreignResult; endedRejected = $endedRejected; elapsedMs = $clock.ElapsedMilliseconds; moduleRoots = $moduleRoots }
 Write-Output ("ULR_WMI_EVIDENCE " + ($report | ConvertTo-Json -Compress -Depth 5))
 if ($result.Count -eq 0 -or @($result | Where-Object { -not $_.sameUser -or -not $_.sessionMatches -or -not $_.commandLineAvailable -or -not $_.imageAvailable -or $_.creationDelta100ns -gt 10000000 }).Count -ne 0 -or -not $endedRejected) {
     throw 'WMI could not establish required live same-account fixture evidence'

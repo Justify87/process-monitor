@@ -320,6 +320,49 @@ def main():
             workdir.mkdir()
             program=page.locator('[data-key="program"]')
             cwd=page.locator('[data-key="cwd"]')
+            runtime=page.locator('[data-key="runtime"]')
+            expect(runtime).to_be_hidden()
+            script=appdir/"Script ü 雪.ps1"
+            script.write_text("Write-Output 'UI_SCRIPT_OK'\nexit 0\n",encoding="ascii")
+            page.get_by_role("button",name="Browse application…").click()
+            choose_picker(owner_pid,"file",script)
+            expect(program).to_have_value(str(script))
+            expect(runtime).to_be_visible()
+            expect(runtime).to_be_empty()
+            page.get_by_role("button",name="Find installed interpreters").click()
+            choices=page.get_by_role("combobox",name="Available interpreters")
+            expect(choices).to_be_visible()
+            ps51=system/"WindowsPowerShell"/"v1.0"/"powershell.exe"
+            choices.select_option(str(ps51))
+            page.get_by_role("button",name="Use selected interpreter").click()
+            expect(runtime).to_have_value(str(ps51))
+            ps7=Path(os.environ["ProgramFiles"])/"PowerShell"/"7"/"pwsh.exe"
+            page.get_by_role("button",name="Browse interpreter…").click()
+            choose_picker(owner_pid,"runtime",ps7)
+            expect(runtime).to_have_value(str(ps7))
+            page.get_by_role("button",name="Browse interpreter…").click()
+            choose_picker(owner_pid,"runtime")
+            expect(runtime).to_have_value(str(ps7))
+            page.locator('[data-key="name"]').fill("Direct script from UI")
+            page.get_by_role("button",name="Save application").click()
+            expect(page.get_by_role("heading",name="Direct script from UI")).to_be_visible()
+            configured=tomllib.loads(path.read_text(encoding="utf-8"))["process"]
+            assert len(configured)==1 and Path(configured[0]["program"])==script and Path(configured[0]["runtime"])==ps7
+            page.get_by_role("button",name="Start",exact=True).click()
+            def script_done():
+                response=page.request.get(urllib.parse.urljoin(page.url,"/api/processes"),
+                    headers={"Authorization":"Bearer "+url.split("#")[1]},timeout=4000)
+                assert response.ok
+                item=response.json()[0]
+                assert item["phase"]!="failed",f"direct script UI launch failed: {item}"
+                return item if item["phase"]=="exited" and item["editable"] else None
+            assert wait(script_done)["last_exit"]==0
+            page.once("dialog",lambda dialog:dialog.accept())
+            page.get_by_role("button",name="Remove",exact=True).click()
+            expect(page.locator("#total")).to_have_text("0")
+            page.get_by_role("button",name="Add application").click()
+            page.locator('[data-key="name"]').fill("Ping from UI")
+            expect(runtime).to_be_hidden()
             page.get_by_role("button",name="Browse application…").click()
             choose_picker(owner_pid,"file",selected)
             expect(program).to_have_value(str(selected))
@@ -789,6 +832,8 @@ def main():
                     expect(service_page.locator("#editor-panel")).to_be_visible()
                     expect(service_page.get_by_role("button",name="Browse application…")).to_have_count(0)
                     expect(service_page.get_by_role("button",name="Browse folder…")).to_have_count(0)
+                    expect(service_page.get_by_role("button",name="Browse interpreter…")).to_have_count(0)
+                    expect(service_page.get_by_role("button",name="Find installed interpreters")).to_have_count(0)
                     service_page.get_by_role("button",name="Back to applications").click()
                     service_page.get_by_role("button",name="Settings",exact=True).click()
                     expect(service_page.locator("#startup-settings")).to_be_hidden()

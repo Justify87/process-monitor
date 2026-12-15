@@ -224,7 +224,7 @@ data=dict(argv=sys.argv[1:], executable=sys.executable, base_executable=sys._bas
 temp=result.with_suffix('.tmp')
 temp.write_text(json.dumps(data),encoding='utf-8')
 temp.replace(result)
-deadline=time.monotonic()+15
+deadline=time.monotonic()+45
 while not result.with_suffix('.release').exists() and time.monotonic()<deadline:
     time.sleep(.05)
 sys.exit(23)
@@ -974,7 +974,14 @@ def protected_service_smoke(exe):
         probe=staged/"ulr-observation-probe.ps1"
         protected_object(probe,Path(__file__).with_name("ulr-observation-probe.ps1").read_bytes())
         ps7_probe=staged/"ps7-native.ps1"
-        protected_object(ps7_probe,b"Write-Output 'ULR_PROTECTED_PS7_OK'\r\nexit 0\r\n")
+        protected_object(ps7_probe,("""$roots = @($env:PSModulePath -split ';' | Where-Object { $_ } | ForEach-Object {
+  [ordered]@{ exists=[IO.Directory]::Exists($_); inEngine=$_.StartsWith($PSHOME,[StringComparison]::OrdinalIgnoreCase);
+  inProgramFiles=$_.StartsWith($env:ProgramFiles,[StringComparison]::OrdinalIgnoreCase) }
+})
+Write-Output ('ULR_PS7_STARTUP ' + ($roots | ConvertTo-Json -Compress))
+Write-Output 'ULR_PROTECTED_PS7_OK'
+exit 0
+""").encode("ascii"))
         settings=api("/api/settings")
         update={k:settings[k] for k in ("instance","revision","port","debug","process")}
         for id,target,runtime in [

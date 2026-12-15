@@ -15,7 +15,7 @@ use windows_sys::Win32::{
             ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW}},
     Storage::FileSystem::{CreateDirectoryW, CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL,
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT},
-    UI::Shell::{SHGetKnownFolderPath, FOLDERID_ProgramFiles},
+    UI::Shell::{SHGetKnownFolderPath, FOLDERID_ProgramFiles, FOLDERID_Documents},
     System::Com::CoTaskMemFree,
 };
 
@@ -230,8 +230,8 @@ fn small_config(path: &Path, limit: u64) -> Result<String> {
 fn venv_config(text: &str) -> Result<(PathBuf, bool)> {
     let mut home = None;
     let mut system_site = None;
-    for line in text.lines() {
-        let line = line.trim();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
         if line.is_empty() { continue; }
         let (key, value) = line.split_once('=').context("unsupported pyvenv.cfg syntax")?;
         let (key, value) = (key.trim(), value.trim());
@@ -241,7 +241,7 @@ fn venv_config(text: &str) -> Result<(PathBuf, bool)> {
         match key {
             "home" => {
                 ensure!(home.is_none() && !value.is_empty() && !value.contains('"'), "ambiguous Python base home");
-                ensure!(line == format!("home = {value}"), "unsupported Python home syntax");
+                ensure!(raw_line == format!("home = {value}"), "unsupported Python home syntax");
                 home = Some(PathBuf::from(value));
             }
             "include-system-site-packages" => {
@@ -373,6 +373,41 @@ fn python_runtime(executable: &Path, guards: &mut Vec<Guard>) -> Result<()> {
     Ok(())
 }
 
+fn powershell_runtime(runtime: &Path, guards: &mut Vec<Guard>) -> Result<()> {
+    // The engine can augment inherited PSModulePath on startup. Guard the
+    // known machine and current-account module roots too, rather than assuming
+    // the environment overlay is the effective search path.
+    let modules = runtime.join("Modules");
+    guards.push(protected(&modules).context("protected PowerShell Modules directory required")?);
+    ensure!(modules.is_dir(), "PowerShell Modules is not a directory");
+    let program_files = root()?.parent().context("missing Program Files directory")?.to_owned();
+    for suffix in [r"PowerShell\Modules", r"WindowsPowerShell\Modules"] {
+        guard_existing(&program_files.join(suffix), guards)?;
+    }
+    let mut value = null_mut();
+    let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_Documents, 0x4000, null_mut(), &mut value) }; // KF_FLAG_DONT_VERIFY
+    ensure!(hr == 0 && !value.is_null(), "cannot verify PowerShell current-account module location ({hr:#x})");
+    let docs = PathBuf::from(unsafe { from_wide(value) });
+    unsafe { CoTaskMemFree(value.cast()); }
+    ensure!(docs.is_absolute() && matches!(docs.components().next(),
+        Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_))),
+        "PowerShell module location must be on a local drive");
+    // This is checked again by the actual service identity at launch.
+    for suffix in [r"PowerShell\Modules", r"WindowsPowerShell\Modules"] {
+        guard_existing(&docs.join(suffix), guards)
+            .context("untrusted current-account PowerShell module directory")?;
+    }
+    // A custom engine configuration can redirect startup module paths. Do
+    // not silently treat an unknown configuration as the standard layout.
+    for path in [runtime.join("powershell.config.json"), docs.join(r"PowerShell\powershell.config.json")] {
+        ensure!(!guard_existing(&path, guards)?, "protected PowerShell requires standard startup configuration; custom powershell.config.json is not supported");
+    }
+    for name in ["powershell.exe.config", "pwsh.exe.config", "pwsh.dll", "System.Management.Automation.dll"] {
+        guard_existing(&runtime.join(name), guards)?;
+    }
+    Ok(())
+}
+
 pub fn workload(p: &crate::launch::ResolvedLaunch) -> Result<Vec<Guard>> {
     // The resolver rejects operator environment overrides in protected
     // mode. Only its explicit script startup environment may be nonempty.
@@ -391,14 +426,7 @@ pub fn workload(p: &crate::launch::ResolvedLaunch) -> Result<Vec<Guard>> {
         if p.kind == TargetKind::Python {
             python_runtime(&p.executable, &mut guards)?;
         } else {
-            // Profile-free PowerShell with a protected module root and
-            // explicit module search path. Do not change execution policy.
-            let modules = runtime.join("Modules");
-            guards.push(protected(&modules).context("protected PowerShell Modules directory required")?);
-            ensure!(modules.is_dir(), "PowerShell Modules is not a directory");
-            for name in ["powershell.config.json", "powershell.exe.config", "pwsh.exe.config", "pwsh.dll", "System.Management.Automation.dll"] {
-                guard_existing(&runtime.join(name), &mut guards)?;
-            }
+            powershell_runtime(runtime, &mut guards)?;
         }
     }
     // Command arguments can carry application-specific script/configuration

@@ -614,7 +614,7 @@ def choose_picker(pid, kind, selection=None):
     """Drive the actual IFileDialog opened by the running Rust product."""
     EVIDENCE.mkdir(exist_ok=True)
     label = f"product-picker-{kind}-{'select' if selection else 'cancel'}"
-    title = "Process Monitor - select " + ("application" if kind == "file" else "working directory")
+    title = "Process Monitor - select " + {"file":"application","folder":"working directory","runtime":"interpreter"}[kind]
     def locate():
         hwnd = find_window("#32770", title)
         if hwnd and visible(hwnd):

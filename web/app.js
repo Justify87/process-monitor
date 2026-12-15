@@ -361,7 +361,7 @@ function addEditor(p){
     const script=/\.(ps1|py)$/i.test(unquote(program.value.trim()));
     runtimeSection.hidden=!script;runtime.disabled=!script;runtime.required=script;
     choices.hidden=true;choose.hidden=true;
-    hint.textContent=base.can_quit?'Select the exact interpreter executable. Original launch scripts are never changed.':'Protected service requires administrator-trusted runtime paths and restricts PATH. Python uses isolated mode: user site, script-directory imports and executable .pth hooks are not supported.';
+    hint.textContent=base.can_quit?'Select the exact interpreter executable. Original launch scripts are never changed.':(program.value.trim().toLowerCase().endsWith('.py')?'Protected service Python uses isolated mode and trusted paths. User site, script-directory imports and executable .pth hooks are not supported.':'Protected PowerShell requires trusted interpreter/module paths and standard startup configuration. Execution policy remains in effect.');
   };
   program.addEventListener('input',()=>{updateBatch();updateRuntime();});
   updateBatch();updateRuntime();
