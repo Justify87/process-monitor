@@ -24,8 +24,13 @@ impl LifecyclePermit {
 impl Drop for LifecyclePermit {
     fn drop(&mut self) { LIFECYCLE_WORKERS.fetch_sub(1, Ordering::AcqRel); }
 }
+// Permanent admission failures require operator repair, not automatic retry.
+enum LaunchFailure {
+    Permanent(anyhow::Error),
+    Transient(anyhow::Error),
+}
 enum Worker {
-    Launch { task: JoinHandle<anyhow::Result<Job>>, cancel: Arc<AtomicBool> },
+    Launch { task: JoinHandle<Result<Job, LaunchFailure>>, cancel: Arc<AtomicBool> },
     Close(JoinHandle<()>),
 }
 impl Worker {
@@ -83,6 +88,7 @@ impl Entry {
     }
     pub fn config(&self) -> &ProcessConfig { &self.config }
     pub fn editable(&self) -> bool { !self.has_job() && self.pending.is_none() }
+    pub fn generation(&self) -> u64 { self.output.borrow().generation }
     pub fn new_idle(config: ProcessConfig, history: Arc<crate::history::History>) -> Self {
         let mut entry = Self::new(config, history);
         entry.pending = None;
@@ -101,14 +107,19 @@ impl Entry {
             self.desired = false;
         }
     }
-    fn launch_failed(&mut self, e: anyhow::Error) {
+    fn launch_failed(&mut self, failure: LaunchFailure) {
         if self.stopping {
             self.complete_generation(Instant::now());
         } else {
+            let (e, retryable) = match failure {
+                LaunchFailure::Permanent(e) => (e, false),
+                LaunchFailure::Transient(e) => (e, true),
+            };
             tracing::warn!(process = %self.config.id, error = %e, "launch failed");
             self.error = Some(format!("{e:#}"));
             self.phase = Phase::Failed;
-            self.retry(Instant::now());
+            if retryable { self.retry(Instant::now()); }
+            else { self.pending = None; self.desired = false; }
         }
     }
     fn launch(&mut self) {
@@ -133,21 +144,26 @@ impl Entry {
         // either on the manager mutex or an HTTP executor thread.
         match thread::Builder::new().name("process-launch".into()).spawn(move || {
             let _permit = permit;
-            let resolved = crate::launch::resolve(&config)?;
-            let _guards = if service { crate::service_security::workload(&config)? } else { Vec::new() };
-            anyhow::ensure!(!cancelled.load(Ordering::Acquire), "launch cancelled");
-            let job = Job::launch(&resolved, &history, updates)?;
+            let resolved = crate::launch::resolve(&config).map_err(LaunchFailure::Permanent)?;
+            crate::launch::available(&config).map_err(LaunchFailure::Permanent)?;
+            let _guards = if service {
+                crate::service_security::workload(&config).map_err(LaunchFailure::Permanent)?
+            } else { Vec::new() };
+            if cancelled.load(Ordering::Acquire) {
+                return Err(LaunchFailure::Permanent(anyhow::anyhow!("launch cancelled")));
+            }
+            let job = Job::launch(&resolved, &history, updates).map_err(LaunchFailure::Transient)?;
             if cancelled.load(Ordering::Acquire) {
                 let _ = job.stop();
                 // Job's kill-on-close and terminal drain complete before this
                 // worker resolves; no replacement can overlap this generation.
                 drop(job);
-                anyhow::bail!("launch cancelled");
+                return Err(LaunchFailure::Permanent(anyhow::anyhow!("launch cancelled")));
             }
             Ok(job)
         }) {
             Ok(task) => self.worker = Some(Worker::Launch { task, cancel }),
-            Err(e) => self.launch_failed(e.into()),
+            Err(e) => self.launch_failed(LaunchFailure::Transient(e.into())),
         }
     }
     fn complete_generation(&mut self, now: Instant) {

@@ -349,7 +349,6 @@ pub(crate) fn manage_registered(action: AdminAction) -> Result<bool> {
             let _config = crate::service_security::private(&config, &data, &sid)?;
             let candidate = crate::config::Config::load(&config)?;
             candidate.validate_service_port()?;
-            for entry in &candidate.process { crate::service_security::workload(entry)?; }
         }
         _ => {}
     }

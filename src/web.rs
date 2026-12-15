@@ -21,6 +21,7 @@ struct App {
     config_path: PathBuf,
     history: Arc<crate::history::History>,
     viewers: Arc<tokio::sync::Semaphore>,
+    settings_admission: Arc<tokio::sync::Semaphore>,
     exports: Arc<tokio::sync::Semaphore>,
     grants: Mutex<std::collections::HashMap<String, DownloadGrant>>,
     shutdown: tokio::sync::watch::Sender<bool>,
@@ -158,18 +159,22 @@ async fn get_settings(State(app): State<Shared>) -> Response {
     Json(settings_view(&app, state)).into_response()
 }
 
-fn apply_settings(state: &mut SettingsState, update: SettingsUpdate, path: &Path, history: &Arc<crate::history::History>, mode: Mode) -> Result<()> {
+fn settings_candidate(state: &SettingsState, update: SettingsUpdate, mode: Mode) -> Config {
     let service = mode == Mode::Service;
-    let candidate = Config { port: update.port, token: state.config.token.clone(), debug: update.debug, open_dashboard_on_launch: if service { state.config.open_dashboard_on_launch } else { update.open_dashboard_on_launch.unwrap_or(state.config.open_dashboard_on_launch) }, stop_managed_on_exit: if mode.desktop() { update.stop_managed_on_exit.unwrap_or(state.config.stop_managed_on_exit) } else { state.config.stop_managed_on_exit }, terminal_retention_mib: update.terminal_retention_mib.unwrap_or(state.config.terminal_retention_mib), process: update.process };
-    candidate.validate()?;
+    Config { port: update.port, token: state.config.token.clone(), debug: update.debug, open_dashboard_on_launch: if service { state.config.open_dashboard_on_launch } else { update.open_dashboard_on_launch.unwrap_or(state.config.open_dashboard_on_launch) }, stop_managed_on_exit: if mode.desktop() { update.stop_managed_on_exit.unwrap_or(state.config.stop_managed_on_exit) } else { state.config.stop_managed_on_exit }, terminal_retention_mib: update.terminal_retention_mib.unwrap_or(state.config.terminal_retention_mib), process: update.process }
+}
+
+// Only execution-relevant changes require re-admission of a retained service
+// entry. An unavailable old entry must not prevent unrelated settings repairs.
+fn same_workload(a: &ProcessConfig, b: &ProcessConfig) -> bool {
+    a.id == b.id && a.program == b.program && a.cwd == b.cwd && a.args == b.args && a.env == b.env
+}
+
+fn apply_settings(state: &mut SettingsState, candidate: Config, path: &Path, history: &Arc<crate::history::History>, mode: Mode) -> Result<()> {
+    let service = mode == Mode::Service;
     for p in &candidate.process {
         if !state.config.process.iter().any(|old| old.id == p.id) {
             anyhow::ensure!(!history.contains_app(&p.id), "A removed application identity cannot be reused while terminal history exists; create a new application.");
-        }
-        if service { crate::service_security::workload(p)?; }
-        if !state.config.process.iter().any(|old| old == p) {
-            anyhow::ensure!(p.program.is_file(), "{}: application file not found.", p.name);
-            anyhow::ensure!(p.cwd.is_dir(), "{}: working directory not found.", p.name);
         }
     }
     for entry in &mut state.entries {
@@ -193,20 +198,59 @@ fn apply_settings(state: &mut SettingsState, update: SettingsUpdate, path: &Path
 }
 
 async fn save_settings(State(app): State<Shared>, Json(update): Json<SettingsUpdate>) -> Response {
+    let Ok(permit) = app.settings_admission.clone().try_acquire_owned() else {
+        return (StatusCode::CONFLICT, "Another settings save is in progress. Try again.").into_response();
+    };
+    let (instance, revision) = (update.instance.clone(), update.revision);
+    let stale = || (StatusCode::CONFLICT, "Settings changed in another tab or monitor instance. Reload explicitly before saving.").into_response();
+    let service = app.mode == Mode::Service;
+    let (candidate, changed, generations, check_port) = {
+        let Ok(guard) = app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
+        let Some(state) = guard.as_ref() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
+        if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
+        if instance != state.instance || revision != state.revision { return stale(); }
+        if service && update.port == 0 {
+            return (StatusCode::BAD_REQUEST, "Windows service requires a fixed nonzero dashboard port.").into_response();
+        }
+        let check_port = update.port != 0 && update.port != state.config.port && update.port != app.active_port;
+        let candidate = settings_candidate(state, update, app.mode);
+        if let Err(e) = candidate.validate() { return (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(); }
+        let changed: Vec<_> = candidate.process.iter().filter(|p| !state.config.process.iter().any(|old|
+            if service { same_workload(old, p) } else { old == *p })).cloned().collect();
+        let generations: Vec<_> = state.entries.iter().filter(|e| !candidate.process.iter().any(|p| p == e.config()))
+            .map(|e| (e.id().to_owned(), e.generation())).collect();
+        (candidate, changed, generations, check_port)
+    };
+    let port = candidate.port;
+    // Keep the sole admission permit even if the request disconnects. Native
+    // path checks run outside the shared state lock and HTTP executor.
+    let admission = tokio::task::spawn_blocking(move || -> Result<_> {
+        if check_port {
+            anyhow::ensure!(std::net::TcpListener::bind(("127.0.0.1", port)).is_ok(),
+                "The selected port is already in use. Choose another.");
+        }
+        let mut guards = Vec::new();
+        for p in &changed {
+            crate::launch::available(p)?;
+            if service { guards.extend(crate::service_security::workload(p)?); }
+        }
+        Ok((permit, guards))
+    }).await;
+    let (_permit, _guards) = match admission {
+        Ok(Ok(value)) => value,
+        Ok(Err(e)) => return (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(),
+        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "Settings validation failed.").into_response(),
+    };
     let Ok(mut guard) = app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
     let Some(state) = guard.as_mut() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
     if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
-    if update.instance != state.instance || update.revision != state.revision {
-        return (StatusCode::CONFLICT, "Settings changed in another tab or monitor instance. Reload explicitly before saving.").into_response();
+    if instance != state.instance || revision != state.revision { return stale(); }
+    for (id, generation) in generations {
+        if !state.entries.iter().any(|e| e.id() == id && e.generation() == generation) {
+            return (StatusCode::CONFLICT, "An application restarted during validation. Try saving again.").into_response();
+        }
     }
-    if !app.mode.can_quit() && update.port == 0 {
-        return (StatusCode::BAD_REQUEST, "Windows service requires a fixed nonzero dashboard port.").into_response();
-    }
-    if update.port != 0 && update.port != state.config.port && update.port != app.active_port
-        && std::net::TcpListener::bind(("127.0.0.1", update.port)).is_err() {
-        return (StatusCode::BAD_REQUEST, "The selected port is already in use. Choose another.").into_response();
-    }
-    if let Err(e) = apply_settings(state, update, &app.config_path, &app.history, app.mode) {
+    if let Err(e) = apply_settings(state, candidate, &app.config_path, &app.history, app.mode) {
         return (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response();
     }
     Json(settings_view(&app, state)).into_response()
@@ -681,7 +725,6 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
     let history = crate::history::History::open(logs.join("terminal-history"), config.terminal_retention_mib);
     if !interactive {
         config.validate_service_port()?;
-        for entry in &config.process { crate::service_security::workload(entry)?; }
     }
     let requested_port = if mode.separate() { 0 } else { config.port };
     let listener = match tokio::net::TcpListener::bind(("127.0.0.1", requested_port)).await {
@@ -720,6 +763,7 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         config_path: config_path.to_owned(),
         history,
         viewers: Arc::new(tokio::sync::Semaphore::new(CONSOLE_VIEWER_LIMIT)),
+        settings_admission: Arc::new(tokio::sync::Semaphore::new(1)),
         exports: Arc::new(tokio::sync::Semaphore::new(CONSOLE_EXPORT_LIMIT)),
         grants: Mutex::new(std::collections::HashMap::new()),
         shutdown: stop.clone(),

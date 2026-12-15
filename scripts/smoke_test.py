@@ -557,11 +557,13 @@ def protected_service_smoke(exe):
     source=staged/"config.toml"
     fixed_port=port()
     script=staged/"child.cmd"
+    removed_script=staged/"removed.cmd"
     child_name="pm-child-"+uuid.uuid4().hex+".exe"
     protected_object(staged)
     try:
         protected_object(staged/child_name,(system/"PING.EXE").read_bytes())
         protected_object(script,('@echo off\r\necho SERVICE_CONPTY_READY\r\nstart "" /b "'+str(staged/child_name)+'" -n 120 127.0.0.1\r\n').encode("ascii"))
+        protected_object(removed_script,b"@echo off\r\nexit /b 0\r\n")
         protected_object(image,exe.read_bytes())
         writable_parent=staged/"sibling-creation"
         protected_object(writable_parent,allow_sibling_creation=True)
@@ -569,7 +571,9 @@ def protected_service_smoke(exe):
         protected_object(insecure_image,exe.read_bytes())
         rows=[f"port={fixed_port}",f'token="{secrets.token_hex(32)}"',"[[process]]",
               'id="child"','name="Owned child tree"',f'program={json.dumps(str(script))}',
-              f'cwd={json.dumps(str(staged))}',"args=[]","autostart=true","autorestart=false"]
+              f'cwd={json.dumps(str(staged))}',"args=[]","autostart=true","autorestart=false",
+              "[[process]]",'id="removed"','name="Unavailable workload"',f'program={json.dumps(str(removed_script))}',
+              f'cwd={json.dumps(str(staged))}',"args=[]","autostart=true","autorestart=true"]
         protected_object(source,("\n".join(rows)+"\n").encode("utf-8"))
     except BaseException:
         shutil.rmtree(staged)
@@ -662,9 +666,16 @@ def protected_service_smoke(exe):
         def child():
             item=api("/api/processes")[0]
             return item if item.get("active_processes",0) and item.get("phase")=="running" else None
+        removed_script.unlink()
         command("sc.exe","start","ProcessMonitor")
         wait(lambda:service_state()==4)
         wait(child)
+        def removed_failed():
+            item=next(p for p in api("/api/processes") if p["id"]=="removed")
+            return item if item["phase"]=="failed" and item["editable"] else None
+        blocked=wait(removed_failed)
+        check(blocked["root_pid"] is None and blocked["active_processes"]==0 and blocked["retries"]==0
+              and blocked["error"],"missing service workload was not isolated as permanent failure")
         initial_child=wait(owned_child)
         with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{fixed_port}/api/processes/child/console",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
             terminal_data(response,b"SERVICE_CONPTY_READY")
@@ -703,7 +714,15 @@ def protected_service_smoke(exe):
         command("sc.exe","start","ProcessMonitor");wait(lambda:service_state()==4)
         wait(child)
         before_remove=wait(owned_child)
-        check(api("/api/settings")["process"][0]["name"]=="Persisted child","service persistence failed")
+        settings=api("/api/settings")
+        check(settings["process"][0]["name"]=="Persisted child","service persistence failed")
+        check(settings["process"][1]["id"]=="removed","unavailable entry was discarded during save")
+        blocked=wait(removed_failed)
+        check(blocked["retries"]==0,"unavailable workload unexpectedly retried after service restart")
+        update={k:settings[k] for k in ("instance","revision","port","debug","process")}
+        update["process"]=[p for p in update["process"] if p["id"]!="removed"]
+        api("/api/settings","PUT",update)
+        check(len(api("/api/processes"))==1,"unavailable entry could not be removed while sibling runs")
         command(str(image),"uninstall-service");installed=False
         ended(before_remove)
         check(actual_config.is_file(),"uninstall removed service data")

@@ -65,6 +65,13 @@ pub(crate) fn quote(s: &str) -> String {
     out
 }
 
+/// Availability is a workload concern, never a supervisor integrity check.
+pub(crate) fn available(p: &ProcessConfig) -> Result<()> {
+    ensure!(p.program.is_file(), "{}: application file not found or inaccessible", p.name);
+    ensure!(p.cwd.is_dir(), "{}: working directory not found or inaccessible", p.name);
+    Ok(())
+}
+
 pub(crate) fn resolve(p: &ProcessConfig) -> Result<ResolvedLaunch> {
     let kind = validate(p)?;
     let path = p.program.to_str().context("non-Unicode program path")?;

@@ -282,7 +282,7 @@ pub fn prepare(source: &Path, source_config: Option<&Path>, sid: &str) -> Result
     let _config_guard = private(&config, &data, sid)?;
     let candidate = crate::config::Config::load(&config)?;
     candidate.validate_service_port()?;
-    for entry in &candidate.process { workload(entry)?; }
+    // Retained entries may need repair. Validate their trust at actual launch.
     Ok(())
 }
 
