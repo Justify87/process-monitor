@@ -148,6 +148,36 @@ async fn action(State(app): State<Shared>, RoutePath((id, action)): RoutePath<(S
     Json(e.snapshot()).into_response()
 }
 
+// Explicit read-only identity check. Ordinary status polling never starts
+// native discovery. Fence publication by settings revision and entry ticket;
+// a start/edit/remove racing this call cannot publish stale evidence.
+async fn refresh_identity(State(app): State<Shared>, RoutePath(id): RoutePath<String>) -> Response {
+    let (revision, config, ticket) = {
+        let Ok(mut guard) = app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
+        let Some(state) = guard.as_mut() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
+        if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
+        let Some(entry) = state.entries.iter_mut().find(|e| e.id() == id) else { return StatusCode::NOT_FOUND.into_response(); };
+        entry.observe();
+        let Some((config, ticket)) = entry.begin_inspection() else {
+            return (StatusCode::CONFLICT, "Stop this application before checking other instances.").into_response();
+        };
+        (state.revision, config, ticket)
+    };
+    let service = app.mode == Mode::Service;
+    let Ok(evidence) = tokio::task::spawn_blocking(move || crate::observation::inspect(config, service)).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let Ok(mut guard) = app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
+    let Some(state) = guard.as_mut() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
+    if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
+    let stale = || (StatusCode::CONFLICT, "Application changed while checking instances. Check again.").into_response();
+    if state.revision != revision { return stale(); }
+    let Some(entry) = state.entries.iter_mut().find(|e| e.id() == id) else { return stale(); };
+    entry.observe();
+    if !entry.publish_inspection(ticket, evidence) { return stale(); }
+    Json(entry.snapshot()).into_response()
+}
+
 fn settings_view(app: &App, state: &SettingsState) -> Settings {
     Settings { instance: state.instance.clone(), revision: state.revision, port: state.config.port, config_path: app.config_path.clone(),
         log_path: app.config_path.with_file_name("monitor.log"), active_port: app.active_port, debug: state.config.debug, open_dashboard_on_launch: state.config.open_dashboard_on_launch, stop_managed_on_exit: !app.mode.desktop() || state.config.stop_managed_on_exit, terminal_retention_mib: state.config.terminal_retention_mib, process: state.config.process.clone(),
@@ -832,6 +862,7 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         .route("/api/desktop/attach", post(attach_desktop))
         .route("/api/desktop/browser-failure", post(report_browser_failure))
         .route("/api/quit", post(quit))
+        .route("/api/processes/{id}/refresh", post(refresh_identity))
         .route("/api/processes/{id}/{action}", post(action))
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app.clone());

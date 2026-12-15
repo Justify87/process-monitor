@@ -110,6 +110,8 @@ pub struct Snapshot {
     restart_policy: RestartPolicy,
     retries: u8,
     editable: bool,
+    identity: Option<crate::observation::Evidence>,
+    allow_multiple_instances: bool,
 }
 
 pub struct Entry {
@@ -131,12 +133,14 @@ pub struct Entry {
     active: Option<u32>,
     pid: Option<u32>,
     service: bool,
+    identity: Option<crate::observation::Evidence>,
+    inspection: u64,
 }
 
 impl Entry {
     pub fn new(config: ProcessConfig, history: Arc<crate::history::History>) -> Self {
         let desired = config.autostart;
-        let mut e = Self { config, history, output:crate::terminal::output(), job:None, worker:None, reservations:Arc::new(Reservations::default()), phase:Phase::Stopped, started:None, pending:None, desired, stopping:false, retries:0, exit:None, error:None, observation_error:None, active:Some(0), pid:None, service:false };
+        let mut e = Self { config, history, output:crate::terminal::output(), job:None, worker:None, reservations:Arc::new(Reservations::default()), phase:Phase::Stopped, started:None, pending:None, desired, stopping:false, retries:0, exit:None, error:None, observation_error:None, active:Some(0), pid:None, service:false, identity:None, inspection:0 };
         if desired { e.pending = Some(Instant::now()); e.phase = Phase::RestartWait; }
         e
     }
@@ -152,6 +156,16 @@ impl Entry {
     pub fn config(&self) -> &ProcessConfig { &self.config }
     pub fn editable(&self) -> bool { !self.has_job() && self.pending.is_none() }
     pub fn generation(&self) -> u64 { self.output.borrow().generation }
+    pub(crate) fn begin_inspection(&mut self) -> Option<(ProcessConfig, u64)> {
+        if !self.editable() { return None; }
+        self.inspection = self.inspection.wrapping_add(1);
+        Some((self.config.clone(), self.inspection))
+    }
+    pub(crate) fn publish_inspection(&mut self, ticket: u64, evidence: crate::observation::Evidence) -> bool {
+        if !self.editable() || self.inspection != ticket { return false; }
+        self.identity = Some(evidence);
+        true
+    }
     pub fn new_idle(config: ProcessConfig, history: Arc<crate::history::History>) -> Self {
         let mut entry = Self::new(config, history);
         entry.pending = None;
@@ -194,6 +208,8 @@ impl Entry {
         };
         self.pending = None;
         self.stopping = false;
+        self.inspection = self.inspection.wrapping_add(1);
+        self.identity = None;
         self.error = None;
         self.observation_error = None;
         self.phase = Phase::Starting;
@@ -409,7 +425,8 @@ impl Entry {
             root_pid:self.pid, active_processes:self.active,
             uptime_seconds:self.started.map(|s| s.elapsed().as_secs()),
             last_exit:self.exit, error:self.observation_error.clone().or_else(|| self.error.clone()), restart_policy:self.config.restart_policy,
-            retries:self.retries, editable:self.editable(),
+            retries:self.retries, editable:self.editable(), identity:self.identity.clone(),
+            allow_multiple_instances:self.config.allow_multiple_instances,
         }
     }
 }

@@ -138,7 +138,8 @@ function createApplicationRow(id){
   const info=el('div',undefined,'info'),title=el('div',undefined,'process-title'),controls=el('div',undefined,'controls');
   const name=el('h3'),status=el('span'),metadata=el('p',undefined,'muted'),error=el('p',undefined,'error');
   name.id='application-title-'+id;row.setAttribute('aria-labelledby',name.id);
-  title.append(name,status);info.append(title,metadata,error);
+  const identity=el('p',undefined,'muted');
+  title.append(name,status);info.append(title,metadata,identity,error);
   const root=el('div');root.hidden=true;root.id='application-console-'+id;
   let viewer=null,terminalLabel='';
   function close(){if(viewer){viewer.close();viewer=null;root.replaceChildren();}}
@@ -177,6 +178,9 @@ function createApplicationRow(id){
     else button.append(document.createTextNode(label));
   }
   actionButton('restart','Restart',()=>act(id,'restart'),'',true);
+  const check=actionButton('restart','Check other instances',()=>exclusive('Checking other instances…',async()=>{
+    await request('/api/processes/'+encodeURIComponent(id)+'/refresh','POST');notice('');
+  }),'',true);
   const edit=actionButton('edit','Edit',()=>openEditor(id),'',true);
   const remove=actionButton('remove','Remove',()=>removeApplication(id),'danger',true);
   top.append(info,controls);row.append(top,root);
@@ -191,6 +195,14 @@ function createApplicationRow(id){
     const pid='Root PID: '+(p.root_pid??'—')+' · Tree: '+(p.active_processes??'—');
     const recovery={never:'Never',on_failure:'On failure',always:'Always'}[p.restart_policy]??'Unknown';
     setText(metadata,pid+' · Uptime: '+uptime(p.uptime_seconds)+' · Last exit: '+(p.last_exit??'—')+' · Restart: '+recovery+(p.restart_policy==='never'?'':' ('+p.retries+'/5)'));
+    const evidence=p.identity;
+    const evidenceLabels={clear:'No matching instance found',running_elsewhere:'Matching process outside this entry',
+      possible_duplicate:'Possible duplicate',discovery_unavailable:'Discovery unavailable',
+      unconfigured:'Launcher child identity not configured',disabled:'Instance protection disabled'};
+    setText(identity,p.allow_multiple_instances?'Instance protection disabled':evidence?
+      (evidenceLabels[evidence.state]??'Unknown evidence')+(evidence.pids.length?' · PID '+evidence.pids.join(', '):'')+
+      ' · Last checked '+new Date(evidence.checked_at*1000).toLocaleTimeString():'Other instances not checked');
+    check.disabled=!p.editable||p.allow_multiple_instances;
     setText(error,p.error||'');error.hidden=!p.error;
     const canStart=!['starting','running','stopping','unknown'].includes(phase);
     const canStop=!['stopped','exited'].includes(phase);

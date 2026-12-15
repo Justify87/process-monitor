@@ -7,13 +7,13 @@ use std::{fs::OpenOptions, mem::size_of, os::windows::{fs::OpenOptionsExt, io::A
 use windows_sys::Win32::Storage::FileSystem::{FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx};
 
 #[derive(Debug)]
-struct FileIdentity {
+pub(crate) struct FileIdentity {
     path: PathBuf,
     id: (u64, [u8; 16]),
     local: bool,
 }
 impl FileIdentity {
-    fn open(path: &Path) -> Result<Self> {
+    pub(crate) fn open(path: &Path) -> Result<Self> {
         let path = std::fs::canonicalize(path).context("resolve application identity path")?;
         let file = OpenOptions::new().access_mode(0x80).share_mode(7).open(&path)
             .context("open application for identity inspection")?;
@@ -27,7 +27,7 @@ impl FileIdentity {
             if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)));
         Ok(Self { path, id: (info.VolumeSerialNumber, info.FileId.Identifier), local })
     }
-    fn matches(&self, other: &Self) -> bool {
+    pub(crate) fn matches(&self, other: &Self) -> bool {
         // IDs are scoped to a computer/volume, not globally unique across
         // servers. Never equate unrelated UNC files by volume serial alone.
         self.path == other.path || (self.local && other.local && self.id == other.id)
@@ -48,6 +48,8 @@ impl Claim {
     pub(crate) fn matches(&self, other: &Self) -> bool {
         self.kind == other.kind && self.file.matches(&other.file) && self.args == other.args
     }
+    pub(crate) fn matches_file(&self, file: &FileIdentity) -> bool { self.file.matches(file) }
+    pub(crate) fn matches_args(&self, args: &[String]) -> bool { self.args == args }
 }
 
 #[cfg(test)]

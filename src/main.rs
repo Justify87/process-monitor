@@ -13,6 +13,8 @@ mod launch;
 #[cfg(windows)]
 mod identity;
 #[cfg(windows)]
+mod observation;
+#[cfg(windows)]
 mod terminal;
 #[cfg(windows)]
 mod history;
