@@ -393,11 +393,11 @@ def ulr_native_observation(root,system,api):
     target=root/"Observed entry.py"
     distinct=root/"Different entry.py"
     for path in (target,distinct):
-        path.write_text("import time\ntime.sleep(90)\n",encoding="ascii")
+        path.write_text("import os,time\nfrom pathlib import Path\nPath(os.environ['PM_OBSERVE_READY']).write_text('ready')\ntime.sleep(90)\n",encoding="ascii")
     ps=root/"Observed entry.ps1"
-    ps.write_text("Start-Sleep -Seconds 90\n",encoding="ascii")
+    ps.write_text("[IO.File]::WriteAllText($env:PM_OBSERVE_READY,'ready')\nStart-Sleep -Seconds 90\n",encoding="ascii")
     batch=root/"Observed launcher.cmd"
-    batch.write_text("@echo off\r\nping -n 90 127.0.0.1 >nul\r\n",encoding="ascii")
+    batch.write_text('@echo off\r\necho ready > "%PM_OBSERVE_READY%"\r\nping -n 90 127.0.0.1 >nul\r\n',encoding="ascii")
     ps51=system/"WindowsPowerShell"/"v1.0"/"powershell.exe"
     ps7=Path(os.environ["ProgramFiles"])/"PowerShell"/"7"/"pwsh.exe"
     configs=[
@@ -422,10 +422,17 @@ def ulr_native_observation(root,system,api):
               f"unexpected native identity evidence for {id}: {evidence!r}")
         check(row["editable"] and row["root_pid"] is None,"read-only observation changed managed lifecycle")
         check(set(evidence)<= {"state","pids","checked_at","reason"},"raw observation data leaked")
-    def spawn(command,**kwargs):
+    def spawn(command,ready=True,**kwargs):
+        marker=root/(uuid.uuid4().hex+".ready")
+        env={**os.environ,"PM_OBSERVE_READY":str(marker)}
         process=subprocess.Popen(command,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,stdin=subprocess.DEVNULL,
-            creationflags=subprocess.CREATE_NO_WINDOW,**kwargs)
+            creationflags=subprocess.CREATE_NO_WINDOW,env=env,**kwargs)
         children.append(process)
+        if ready:
+            def started():
+                check(process.poll() is None,"external observation fixture exited before readiness")
+                return marker.is_file()
+            wait(started)
         return process
     def end(process):
         if process.poll() is None: process.terminate()
@@ -447,7 +454,8 @@ def ulr_native_observation(root,system,api):
         shell=spawn([str(ps51),"-NoProfile","-NonInteractive","-File",str(ps)])
         check_state("observe-ps","running_elsewhere",shell.pid)
         end(shell)
-        ping=spawn([str(system/"PING.EXE"),"-n","61","127.0.0.1"])
+        check_state("observe-exe","clear")
+        ping=spawn([str(system/"PING.EXE"),"-n","61","127.0.0.1"],ready=False)
         check_state("observe-exe","running_elsewhere",ping.pid)
         end(ping)
         check_state("observe-batch","unconfigured")

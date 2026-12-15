@@ -9,9 +9,10 @@ use std::{ffi::c_void, mem::{size_of, transmute}, os::windows::io::{AsRawHandle,
     path::{Component, Path, PathBuf, Prefix}, ptr::{null, null_mut},
     sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}, mpsc}, thread, time::{Duration, SystemTime, UNIX_EPOCH}};
 use windows_sys::Win32::{
-    Foundation::{FILETIME, HANDLE, LocalFree, SYSTEMTIME, WAIT_TIMEOUT},
+    Foundation::{FILETIME, HANDLE, HMODULE, FreeLibrary, LocalFree, SYSTEMTIME, WAIT_TIMEOUT},
     Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenSessionId, TokenUser},
-    System::{Threading::{GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
+    System::{LibraryLoader::{LoadLibraryExW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32},
+        Threading::{GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
         QueryFullProcessImageNameW, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE},
         Time::SystemTimeToFileTime, Wmi::*},
     UI::Shell::CommandLineToArgvW,
@@ -31,6 +32,28 @@ fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() }
 fn mi_ok(result: MI_Result, operation: &str) -> Result<()> {
     ensure!(result == MI_RESULT_OK, "native MI {operation} failed ({result})");
     Ok(())
+}
+// Load only the OS copy, on demand. A missing MI component must not
+// prevent the supervisor, tray or other applications from starting.
+struct Library(HMODULE);
+impl Library {
+    fn open() -> Result<Self> {
+        let path = wide("mi.dll");
+        let module = unsafe { LoadLibraryExW(path.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+        ensure!(!module.is_null(), "Windows Management Infrastructure is unavailable");
+        Ok(Self(module))
+    }
+    fn initialize(&self, application: &mut MI_Application) -> Result<()> {
+        let symbol = unsafe { GetProcAddress(self.0, c"MI_Application_InitializeV1".as_ptr().cast()) }
+            .context("Windows Management Infrastructure entrypoint unavailable")?;
+        // The SDK export uses the C ABI, unlike the MI_CALL function tables.
+        let initialize = unsafe { transmute::<unsafe extern "system" fn() -> isize,
+            unsafe extern "C" fn(u32, *const u16, *mut *mut MI_Instance, *mut MI_Application) -> MI_Result>(symbol) };
+        mi_ok(unsafe { initialize(0, null(), null_mut(), application) }, "initialize")
+    }
+}
+impl Drop for Library {
+    fn drop(&mut self) { unsafe { FreeLibrary(self.0); } }
 }
 struct Application(MI_Application);
 impl Drop for Application {
@@ -98,8 +121,11 @@ impl Drop for Operation {
 }
 
 fn query(session_id: u32, cancelled: &AtomicBool) -> Result<Vec<Row>> {
+    // Reverse declaration order closes operation/options/session/application
+    // before unloading the module and its function tables.
+    let library = Library::open()?;
     let mut application = Application(MI_Application::default());
-    mi_ok(unsafe { MI_Application_InitializeV1(0, null(), null_mut(), &mut application.0) }, "initialize")?;
+    library.initialize(&mut application.0)?;
     ensure!(!application.0.ft.is_null(), "native MI missing application table");
     let mut session = Session(MI_Session::default());
     // NULL destination + NULL protocol is the documented local WMIDCOM path.
