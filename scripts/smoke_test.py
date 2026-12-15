@@ -387,6 +387,47 @@ def ulr_managed_claims(root,api,act,find):
         save(original)
 
 
+def ulr_restart_policies(root,api,act,find):
+    """Actual root exit codes exercise the canonical recovery policy."""
+    script=root/"restart policy.py"
+    script.write_text("import sys\nsys.exit(int(sys.argv[1]))\n",encoding="ascii")
+    original=api("/api/settings")["process"]
+    cases=[]
+    for policy in ("never","on_failure","always"):
+        for code in (0,23):
+            id="retry-"+policy.replace("_","-")+"-"+str(code)
+            expected=policy=="always" or (policy=="on_failure" and code!=0)
+            cases.append((dict(id=id,name=id,program=str(script),runtime=sys.executable,cwd=str(root),
+                args=[str(code)],autostart=False,restart_policy=policy),code,expected))
+    def save(process):
+        settings=api("/api/settings")
+        update={k:settings[k] for k in ("instance","revision","port","debug")}
+        update["process"]=process
+        api("/api/settings","PUT",update)
+    save(original+[config for config,_,_ in cases])
+    try:
+        for config,code,expected in cases:
+            id=config["id"]
+            act("start",id)
+            def completed():
+                row=find(id)
+                return row if row.get("phase") in ("exited","failed","restart_wait") else None
+            row=wait(completed)
+            phase="restart_wait" if expected else ("exited" if code==0 else "failed")
+            check(row["last_exit"]==code and row["phase"]==phase and row["retries"]==int(expected),
+                  "incorrect native recovery policy: "+str(row))
+            # The operator's stop cancels a pending retry under all policies.
+            act("stop",id)
+            wait(lambda:find(id).get("editable"))
+        print("ULR recovery policy: native zero/nonzero exits, canonical policies and explicit stop verified",flush=True)
+    finally:
+        for config,_,_ in cases:
+            if not find(config["id"]).get("editable"):
+                act("stop",config["id"])
+                wait(lambda:find(config["id"]).get("editable"))
+        save(original)
+
+
 def smoke(exe):
     with tempfile.TemporaryDirectory(prefix="pm-smoke-") as directory:
         root = Path(directory)
@@ -673,7 +714,8 @@ time.sleep(180)
                 check(after<=before,"monitor handles grew across finalized generations")
             finally:kernel.CloseHandle(monitor_handle)
             ulr_runtime_feasibility(root,system,api,act,find,base,token)
-        ulr_managed_claims(root,api,act,find)
+            ulr_managed_claims(root,api,act,find)
+            ulr_restart_policies(root,api,act,find)
             act("start","listener");listener=running("listener");wait(listener_ready)
             # An idle live HTTP stream must not retain its connection through
             # shutdown, even before native owned-process teardown completes.
