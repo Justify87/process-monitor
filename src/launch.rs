@@ -60,6 +60,7 @@ pub(crate) struct ResolvedLaunch {
     pub(crate) command_line: String,
     pub(crate) cwd: PathBuf,
     pub(crate) env: BTreeMap<String, String>,
+    pub(crate) protected_script: bool,
     pub(crate) id: String,
     pub(crate) name: String,
 }
@@ -99,15 +100,16 @@ pub(crate) fn admit(p: &ResolvedLaunch, service: bool) -> Result<Vec<crate::serv
     Ok(Vec::new())
 }
 
-fn system_directory() -> Result<PathBuf> {
+pub(crate) fn system_directory() -> Result<PathBuf> {
     let mut buf = vec![0u16; 32768];
     let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
     ensure!(len > 0 && len < buf.len(), "cannot resolve Windows system directory");
     Ok(PathBuf::from(String::from_utf16(&buf[..len])?))
 }
 
-pub(crate) fn resolve(p: &ProcessConfig) -> Result<ResolvedLaunch> {
+pub(crate) fn resolve(p: &ProcessConfig, service: bool) -> Result<ResolvedLaunch> {
     let kind = validate(p)?;
+    let protected_script = service && matches!(kind, TargetKind::PowerShell | TargetKind::Python);
     let path = p.program.to_str().context("non-Unicode program path")?;
     let (executable, command_line) = match kind {
         TargetKind::Exe => {
@@ -126,6 +128,10 @@ pub(crate) fn resolve(p: &ProcessConfig) -> Result<ResolvedLaunch> {
             let mut cmd = quote(exe.to_str().context("non-Unicode interpreter path")?);
             if kind == TargetKind::PowerShell {
                 cmd.push_str(" -NoProfile -NonInteractive -File ");
+            } else if protected_script {
+                // CPython isolated mode excludes user site, PYTHON* and
+                // registry search paths, and does not prepend the script dir.
+                cmd.push_str(" -I ");
             } else {
                 cmd.push(' ');
             }
@@ -134,8 +140,24 @@ pub(crate) fn resolve(p: &ProcessConfig) -> Result<ResolvedLaunch> {
             (exe, cmd)
         }
     };
-    Ok(ResolvedLaunch { kind, target: p.program.clone(), args: p.args.clone(), executable, command_line, cwd: p.cwd.clone(), env: p.env.clone(),
+    Ok(ResolvedLaunch { kind, target: p.program.clone(), args: p.args.clone(), executable, command_line, cwd: p.cwd.clone(), env: p.env.clone(), protected_script,
         id: p.id.clone(), name: p.name.clone() })
+}
+
+impl ResolvedLaunch {
+    pub(crate) fn environment(&self) -> Result<BTreeMap<String, String>> {
+        if !self.protected_script { return Ok(self.env.clone()); }
+        ensure!(self.env.is_empty(), "protected service does not allow environment overrides");
+        // The default SCM PATH can contain third-party writable directories.
+        // Do not feed them into interpreter DLL or module startup discovery.
+        let system = system_directory()?;
+        let mut env = BTreeMap::from([("PATH".into(), system.to_str().context("non-Unicode system directory")?.to_owned())]);
+        if self.kind == TargetKind::PowerShell {
+            let modules = self.executable.parent().context("missing interpreter directory")?.join("Modules");
+            env.insert("PSModulePath".into(), modules.to_str().context("non-Unicode module directory")?.to_owned());
+        }
+        Ok(env)
+    }
 }
 
 /// Suggestions are advisory and are evaluated only on an explicit editor
@@ -160,8 +182,9 @@ pub(crate) fn runtime_candidates(target: &Path) -> Result<Vec<PathBuf>> {
         candidates.extend(registered_python());
     }
     let mut seen = std::collections::HashSet::new();
-    candidates.retain(|p| kind.accepts_runtime(p) && p.is_file()
-        && seen.insert(p.to_string_lossy().to_lowercase()));
+    candidates.retain(|p| kind.accepts_runtime(p) && matches!(p.components().next(),
+        Some(std::path::Component::Prefix(prefix)) if matches!(prefix.kind(), std::path::Prefix::Disk(_)))
+        && p.is_file() && seen.insert(p.to_string_lossy().to_lowercase()));
     Ok(candidates)
 }
 
@@ -173,7 +196,7 @@ fn registered_python() -> Vec<PathBuf> {
     impl Drop for Key { fn drop(&mut self) { unsafe { RegCloseKey(self.0); } } }
     fn open(root: HKEY, path: &str, access: u32) -> Option<Key> {
         let mut key = null_mut();
-        (unsafe { RegOpenKeyExW(root, wide(path).as_ptr(), 0, KEY_READ | access, &mut key) } == 0).then_some(Key(key))
+        (unsafe { RegOpenKeyExW(root, wide(path).as_ptr(), 0, KEY_READ | access, &mut key) } == 0).then(|| Key(key))
     }
     fn subkeys(key: HKEY, limit: u32) -> Vec<String> {
         let mut keys = Vec::new();
@@ -228,7 +251,7 @@ mod tests {
     #[test]
     fn native_executable_keeps_argument_boundaries() {
         let p = entry(r"C:\Program Files\Example.EXE", vec!["".into(), r"C:\a b\".into(), "a\"b".into()]);
-        let r = resolve(&p).unwrap();
+        let r = resolve(&p, false).unwrap();
         assert_eq!(r.executable, p.program);
         assert_eq!(r.command_line, r#""C:\Program Files\Example.EXE" "" "C:\a b\\" "a\"b""#);
         assert_eq!(r.cwd, p.cwd);
@@ -237,29 +260,30 @@ mod tests {
     #[test]
     fn direct_script_uses_selected_interpreter_without_shell() {
         let mut p = entry(r"C:\project\run.ps1", vec!["".into(), "a\"b".into()]);
-        assert!(resolve(&p).is_err());
+        assert!(resolve(&p, false).is_err());
         p.runtime = Some(r"C:\Program Files\PowerShell\7\pwsh.exe".into());
-        let r = resolve(&p).unwrap();
+        let r = resolve(&p, false).unwrap();
         assert_eq!(r.command_line, r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -NonInteractive -File "C:\project\run.ps1" "" "a\"b""#);
         p.program = r"C:\project\run.py".into();
-        assert!(resolve(&p).is_err());
+        assert!(resolve(&p, false).is_err());
         p.runtime = Some(r"C:\project\.venv\Scripts\python.exe".into());
-        assert_eq!(resolve(&p).unwrap().command_line, r#""C:\project\.venv\Scripts\python.exe" "C:\project\run.py" "" "a\"b""#);
+        assert_eq!(resolve(&p, false).unwrap().command_line, r#""C:\project\.venv\Scripts\python.exe" "C:\project\run.py" "" "a\"b""#);
+        assert_eq!(resolve(&p, true).unwrap().command_line, r#""C:\project\.venv\Scripts\python.exe" -I "C:\project\run.py" "" "a\"b""#);
         p.runtime = Some(r"C:\Windows\py.exe".into());
-        assert!(resolve(&p).is_err());
+        assert!(resolve(&p, false).is_err());
         p.runtime = Some(r"C:\Users\user\AppData\Local\Microsoft\WindowsApps\python.exe".into());
-        assert!(resolve(&p).is_err());
+        assert!(resolve(&p, false).is_err());
     }
 
     #[test]
     fn batch_uses_system_interpreter_and_original_path() {
         let p = entry(r"C:\Program Files\original.CmD", vec![]);
-        let r = resolve(&p).unwrap();
+        let r = resolve(&p, false).unwrap();
         assert!(r.executable.is_absolute());
         assert_eq!(r.executable.file_name().unwrap(), "cmd.exe");
         assert_eq!(r.command_line, format!(r#"{} /D /V:OFF /S /C ""C:\Program Files\original.CmD"""#, quote(r.executable.to_str().unwrap())));
-        assert!(resolve(&entry(r"C:\a&b.cmd", vec![])).is_err());
-        assert!(resolve(&entry(r"C:\a.bat", vec!["arg".into()])).is_err());
-        assert!(resolve(&entry(r"C:\a.txt", vec![])).is_err());
+        assert!(resolve(&entry(r"C:\a&b.cmd", vec![]), false).is_err());
+        assert!(resolve(&entry(r"C:\a.bat", vec!["arg".into()]), false).is_err());
+        assert!(resolve(&entry(r"C:\a.txt", vec![]), false).is_err());
     }
 }

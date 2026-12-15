@@ -162,7 +162,7 @@ impl Job {
         let mut cmd = wide(OsStr::new(&p.command_line));
         let exe = wide(p.executable.as_os_str());
         let cwd = wide(p.cwd.as_os_str());
-        let env = crate::environment::block(&p.env)?;
+        let env = crate::environment::block(&p.environment()?)?;
         let (env_ptr, env_flag) = env.as_ref().map_or((null(), 0), |block| (block.as_ptr().cast::<c_void>(), CREATE_UNICODE_ENVIRONMENT));
         let handle = kill_on_close_job()?;
 
@@ -246,7 +246,7 @@ mod tests {
         std::fs::write(&script, "@echo off\r\nstart \"\" /b ping.exe -n 60 127.0.0.1\r\nexit /b 0\r\n").unwrap();
         let p = crate::config::ProcessConfig { id:"test".into(), name:"Test".into(), program:script, runtime: None, cwd:dir.clone(), args:vec![], autostart:false, autorestart:false, env:Default::default() };
         let history = crate::history::History::open(dir.join("terminal-history"), 256);
-        let job = Job::launch(&crate::launch::resolve(&p).unwrap(), &history, crate::terminal::output()).unwrap();
+        let job = Job::launch(&crate::launch::resolve(&p, false).unwrap(), &history, crate::terminal::output()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         while job.root_pid().unwrap().is_some() && Instant::now() < deadline { thread::sleep(Duration::from_millis(50)); }
         assert!(job.root_pid().unwrap().is_none());

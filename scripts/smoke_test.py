@@ -229,7 +229,7 @@ while not result.with_suffix('.release').exists() and time.monotonic()<deadline:
     time.sleep(.05)
 sys.exit(23)
 """,encoding="ascii")
-    venv=root/"ULR test venv"
+    venv=root/".venv"
     subprocess.run([sys.executable,"-m","venv","--without-pip",str(venv)],check=True,timeout=30)
     ps_candidates=[("ps51",system/"WindowsPowerShell"/"v1.0"/"powershell.exe"),
                    ("ps7",Path(os.environ["ProgramFiles"])/"PowerShell"/"7"/"pwsh.exe")]
@@ -257,7 +257,7 @@ sys.exit(23)
     for config,_,_,_ in probes:
         check(next(p for p in saved["process"] if p["id"]==config["id"])["runtime"]==config["runtime"],"selected runtime changed")
     available=api("/api/runtime-candidates","POST",{"target":str(py_script)})
-    check(str(venv/"Scripts"/"python.exe") not in available or Path(venv/"Scripts"/"python.exe").is_file(),"invalid runtime discovery")
+    check(str(venv/"Scripts"/"python.exe") in available,"project venv runtime not suggested")
     failures=[]
     try:
         for config,result,expected,kind in probes:

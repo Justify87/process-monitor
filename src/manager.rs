@@ -144,7 +144,7 @@ impl Entry {
         // either on the manager mutex or an HTTP executor thread.
         match thread::Builder::new().name("process-launch".into()).spawn(move || {
             let _permit = permit;
-            let resolved = crate::launch::resolve(&config).map_err(LaunchFailure::Permanent)?;
+            let resolved = crate::launch::resolve(&config, service).map_err(LaunchFailure::Permanent)?;
             let _guards = crate::launch::admit(&resolved, service).map_err(LaunchFailure::Permanent)?;
             if cancelled.load(Ordering::Acquire) {
                 return Err(LaunchFailure::Permanent(anyhow::anyhow!("launch cancelled")));

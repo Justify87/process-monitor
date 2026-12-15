@@ -361,7 +361,7 @@ function addEditor(p){
     const script=/\.(ps1|py)$/i.test(unquote(program.value.trim()));
     runtimeSection.hidden=!script;runtime.disabled=!script;runtime.required=script;
     choices.hidden=true;choose.hidden=true;
-    hint.textContent=base.can_quit?'Select the exact interpreter executable. Original launch scripts are never changed.':'Direct scripts in protected service mode are not yet supported. Use desktop mode.';
+    hint.textContent=base.can_quit?'Select the exact interpreter executable. Original launch scripts are never changed.':'Protected service requires administrator-trusted runtime paths. Python uses isolated mode; user site, script-directory imports and executable .pth hooks are not supported.';
   };
   program.addEventListener('input',()=>{updateBatch();updateRuntime();});
   updateBatch();updateRuntime();

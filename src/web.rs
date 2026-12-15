@@ -230,7 +230,7 @@ async fn save_settings(State(app): State<Shared>, Json(update): Json<SettingsUpd
         }
         let mut guards = Vec::new();
         for p in &changed {
-            guards.extend(crate::launch::admit(&crate::launch::resolve(p)?, service)?);
+            guards.extend(crate::launch::admit(&crate::launch::resolve(p, service)?, service)?);
         }
         Ok((permit, guards))
     }).await;
