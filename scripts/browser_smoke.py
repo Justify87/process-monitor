@@ -333,9 +333,13 @@ def main():
             choices=page.get_by_role("combobox",name="Available interpreters")
             expect(choices).to_be_visible()
             ps51=system/"WindowsPowerShell"/"v1.0"/"powershell.exe"
-            choices.select_option(str(ps51))
+            offered=choices.locator("option").evaluate_all("(options) => options.map(o => o.value)")
+            matching=[value for value in offered if os.path.samefile(ps51,value)]
+            assert len(matching)==1, f"expected one Windows PowerShell interpreter, got {offered!r}"
+            choices.select_option(matching[0])
             page.get_by_role("button",name="Use selected interpreter").click()
-            expect(runtime).to_have_value(str(ps51))
+            # Preserve the exact string explicitly selected in the editor.
+            expect(runtime).to_have_value(matching[0])
             ps7=Path(os.environ["ProgramFiles"])/"PowerShell"/"7"/"pwsh.exe"
             page.get_by_role("button",name="Browse interpreter…").click()
             choose_picker(owner_pid,"runtime",ps7)

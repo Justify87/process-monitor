@@ -255,15 +255,25 @@ sys.exit(23)
     original=list(update["process"])
     update["process"]=original+[p for p,_,_,_ in probes]
     api("/api/settings","PUT",update)
-    saved=api("/api/settings")
-    for config,_,_,_ in probes:
-        check(next(p for p in saved["process"] if p["id"]==config["id"])["runtime"]==config["runtime"],"selected runtime changed")
-    available=api("/api/runtime-candidates","POST",{"target":str(py_script)})
-    check(str(venv/"Scripts"/"python.exe") in available,"project venv runtime not suggested")
-    available=api("/api/runtime-candidates","POST",{"target":str(ps_script)})
-    check(all(str(path) in available for _,path in ps_candidates),"installed PowerShell runtimes not suggested")
     failures=[]
+    def assert_runtime_candidates(target, expected):
+        available=api("/api/runtime-candidates","POST",{"target":str(target)})
+        print("ULR runtime discovery:",json.dumps({"target":str(target),"expected":[str(p) for p in expected],"available":available},ensure_ascii=True),flush=True)
+        for candidate in available:
+            check(Path(candidate).is_absolute() and Path(candidate).is_file(),
+                  f"runtime suggestion is not an existing absolute file: {candidate}")
+        for path in expected:
+            # GetSystemDirectoryW and the environment can spell the same
+            # Windows path differently. Require the actual file, not casing
+            # or spelling equality; never accept only a matching basename.
+            check(any(os.path.samefile(path,candidate) for candidate in available),
+                  f"installed interpreter {path} not suggested; available: {available!r}")
     try:
+        saved=api("/api/settings")
+        for config,_,_,_ in probes:
+            check(next(p for p in saved["process"] if p["id"]==config["id"])["runtime"]==config["runtime"],"selected runtime changed")
+        assert_runtime_candidates(py_script,[venv/"Scripts"/"python.exe"])
+        assert_runtime_candidates(ps_script,[path for _,path in ps_candidates])
         for config,result,expected,kind in probes:
             id=config["id"]
             act("start",id)
