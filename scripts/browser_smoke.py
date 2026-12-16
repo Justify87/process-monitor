@@ -441,7 +441,19 @@ def main():
             second_row=page.locator("#processes article").filter(has_text="Parallel terminal")
             second_row.get_by_role("button",name="Start",exact=True).click()
             second_row.get_by_role("button",name="Console",exact=True).click()
-            expect(second_row.locator(".xterm-rows")).to_contain_text("127.0.0.2",timeout=10000)
+            try:
+                expect(second_row.locator(".xterm-rows")).to_contain_text("127.0.0.2",timeout=10000)
+            except AssertionError:
+                # Intermittent once (PR run 49835431311): record the viewer,
+                # process and session state needed to locate the cause.
+                status=second_row.locator("[data-console=status]").text_content()
+                connection=second_row.locator("[data-connection]").first.get_attribute("data-connection")
+                rows=page.request.get(urllib.parse.urljoin(page.url,"/api/processes"),headers=headers).json()
+                sessions=page.request.get(urllib.parse.urljoin(page.url,"/api/console/sessions"),headers=headers).json()
+                print("Parallel terminal diagnostics:",json.dumps({"status":status,"connection":connection,
+                    "processes":[{k:r.get(k) for k in ("id","name","phase","root_pid","error")} for r in rows],
+                    "sessions":[{k:x.get(k) for k in ("app_id","recording","bytes")} for x in sessions]}),flush=True)
+                raise
             expect(first_row.locator(".xterm-rows")).to_contain_text("127.0.0.1")
             assert first_terminal.evaluate("(node) => node.isConnected")
             assert first_button.evaluate("(node) => node.isConnected")
