@@ -633,7 +633,20 @@ def ulr_restart_policies(root,api,act,find):
         save(original)
 
 
+SMOKE_SECTIONS=("core","handles","ulr-runtime","ulr-claims","ulr-restart","ulr-observation","ulr-child")
+def selected_sections(known):
+    """Optional development filter (TEST_FILTER, comma-separated section names)."""
+    raw=os.environ.get("TEST_FILTER","").strip()
+    if not raw: return set(known)
+    chosen={name.strip() for name in raw.split(",") if name.strip()}
+    unknown=chosen-set(known)
+    if unknown: raise SystemExit(f"Unknown test filter {sorted(unknown)}; sections: {', '.join(known)}")
+    print("Development filter, running only:",", ".join(n for n in known if n in chosen),flush=True)
+    return chosen
+
 def smoke(exe):
+    sections=selected_sections(SMOKE_SECTIONS)
+    want=sections.__contains__
     with tempfile.TemporaryDirectory(prefix="pm-smoke-") as directory:
         root = Path(directory)
         config = root / "config.toml"
@@ -721,212 +734,219 @@ time.sleep(180)
         try:
             proc=launch_monitor()
             first=running("ping"); listener=running("listener"); wait(listener_ready)
-            denied("/api/settings","GET",401,auth=False)
-            denied("/api/desktop/preferences","GET",404)
-            denied("/api/desktop/preferences","GET",401,auth=False)
-            denied("/api/settings","GET",403,origin="http://example.org")
-            denied("/api/settings","PUT",401,auth=False,body={})
-            with urllib.request.urlopen(base+"/",timeout=3) as response: check(b"Process Monitor" in response.read(),"dashboard missing")
-            settings=api("/api/settings")
-            check("token" not in settings,"token leaked")
-            check(settings["terminal_retention_mib"]==256,"legacy configuration default retention missing")
-            policies={p["id"]:p for p in settings["process"]}
-            check(policies["ping"]["restart_policy"]=="always" and policies["listener"]["restart_policy"]=="never",
-                  "legacy restart policy migration changed intent")
-            check(all("autorestart" not in p for p in settings["process"]),"legacy policy leaked into canonical settings")
-            denied("/api/console/legacy","GET",401,auth=False)
-            denied("/api/console/sessions","GET",403,origin="http://example.org")
-            check(api("/api/console/legacy")==[{"name":"process-old.log","bytes":len(original)}],"legacy inventory incorrect")
-            grant=api("/api/console/legacy/process-old.log/grant","POST")["url"]
-            with urllib.request.urlopen(base+grant,timeout=4) as response:
-                check(response.read()==original,"legacy download changed original bytes")
-            denied(grant,"GET",404,auth=False)
-            denied("/api/console/legacy/not-a-log/grant","POST",404)
-            check(legacy.read_bytes()==original,"legacy bytes changed")
-            denied("/api/processes/ping/console","GET",401,auth=False)
-            denied("/api/processes/unknown/console","GET",404)
-            denied("/api/processes/ping/console/download","GET",401,auth=False)
-            denied("/api/processes/ping/console/input","POST",404,body={"text":"fixture"})
-            denied("/api/console/legacy/%2e%2e%2foutside.log/grant","POST",404)
-            end=time.monotonic()+10
-            while time.monotonic()<end:
+            fourth=first; endpoint=base+"/api/processes/listener/console"
+            # Sections share this monitor; a development filter runs only the named ones.
+            if want("core"):
+                denied("/api/settings","GET",401,auth=False)
+                denied("/api/desktop/preferences","GET",404)
+                denied("/api/desktop/preferences","GET",401,auth=False)
+                denied("/api/settings","GET",403,origin="http://example.org")
+                denied("/api/settings","PUT",401,auth=False,body={})
+                with urllib.request.urlopen(base+"/",timeout=3) as response: check(b"Process Monitor" in response.read(),"dashboard missing")
+                settings=api("/api/settings")
+                check("token" not in settings,"token leaked")
+                check(settings["terminal_retention_mib"]==256,"legacy configuration default retention missing")
+                policies={p["id"]:p for p in settings["process"]}
+                check(policies["ping"]["restart_policy"]=="always" and policies["listener"]["restart_policy"]=="never",
+                      "legacy restart policy migration changed intent")
+                check(all("autorestart" not in p for p in settings["process"]),"legacy policy leaked into canonical settings")
+                denied("/api/console/legacy","GET",401,auth=False)
+                denied("/api/console/sessions","GET",403,origin="http://example.org")
+                check(api("/api/console/legacy")==[{"name":"process-old.log","bytes":len(original)}],"legacy inventory incorrect")
+                grant=api("/api/console/legacy/process-old.log/grant","POST")["url"]
+                with urllib.request.urlopen(base+grant,timeout=4) as response:
+                    check(response.read()==original,"legacy download changed original bytes")
+                denied(grant,"GET",404,auth=False)
+                denied("/api/console/legacy/not-a-log/grant","POST",404)
+                check(legacy.read_bytes()==original,"legacy bytes changed")
+                denied("/api/processes/ping/console","GET",401,auth=False)
+                denied("/api/processes/unknown/console","GET",404)
+                denied("/api/processes/ping/console/download","GET",401,auth=False)
+                denied("/api/processes/ping/console/input","POST",404,body={"text":"fixture"})
+                denied("/api/console/legacy/%2e%2e%2foutside.log/grant","POST",404)
+                end=time.monotonic()+10
+                while time.monotonic()<end:
+                    with urllib.request.urlopen(urllib.request.Request(base+"/api/processes/listener/console/download",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
+                        transcript=response.read().decode("utf-8",errors="replace")
+                    if "CONPTY Unicode:" in transcript and "\U0001f680" in transcript and "CONPTY_STDERR_ONLY_MARKER" in transcript: break
+                    time.sleep(.1)
+                check("CONPTY Unicode:" in transcript and "\U0001f680" in transcript,"native Unicode console output missing")
                 with urllib.request.urlopen(urllib.request.Request(base+"/api/processes/listener/console/download",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
-                    transcript=response.read().decode("utf-8",errors="replace")
-                if "CONPTY Unicode:" in transcript and "\U0001f680" in transcript and "CONPTY_STDERR_ONLY_MARKER" in transcript: break
-                time.sleep(.1)
-            check("CONPTY Unicode:" in transcript and "\U0001f680" in transcript,"native Unicode console output missing")
-            with urllib.request.urlopen(urllib.request.Request(base+"/api/processes/listener/console/download",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
-                data=response.read()
-                check("CONPTY Unicode: \u00fc \u96ea \U0001f680".encode("utf-8") in data,"download lost native Unicode bytes")
-                check(b"CONPTY_STDERR_ONLY_MARKER" in data,"native stderr did not reach ConPTY")
-            leaked=parent_output.read_bytes()
-            check(b"CONPTY Unicode:" not in leaked and b"CONPTY_STDERR_ONLY_MARKER" not in leaked,
-                "managed application stdout/stderr escaped into redirected monitor output")
-            endpoint=base+"/api/processes/listener/console"
-            def viewer():
-                return urllib.request.urlopen(urllib.request.Request(endpoint,headers={"Authorization":"Bearer "+token}),timeout=4)
-            # One viewer initially does not consume output; the other observes
-            # the same ordered bytes independently.
-            with viewer() as slow, viewer() as response:
-                terminal_data(response,"CONPTY Unicode: \u00fc \u96ea \U0001f680".encode("utf-8"))
-                terminal_data(slow,"CONPTY Unicode: \u00fc \u96ea \U0001f680".encode("utf-8"))
-            session=wait(lambda:next((r for r in api("/api/console/sessions") if r["app_id"]=="listener"),None))
-            session_id=session["id"]
-            grant=api(f"/api/console/sessions/{session_id}/grant","POST")["url"]
-            with urllib.request.urlopen(base+grant,timeout=4) as response:
-                check(response.read().startswith(data),"native download grant altered earlier retained prefix")
-            denied(grant,"GET",404,auth=False)
-            denied(f"/api/console/sessions/{session_id}/grant","POST",401,auth=False)
-            denied("/api/console/sessions/invalid/stream","GET",404)
-            # Exhaust viewer slots while retaining an independent export slot.
-            # Close one and prove a new viewer can be admitted within 2 s.
-            import contextlib
-            with contextlib.ExitStack() as stack:
-                views=[stack.enter_context(viewer()) for _ in range(3)]
-                check(isinstance(api('/api/processes'), list), 'control API unavailable at full viewer capacity')
-                denied("/api/processes/listener/console","GET",429)
-                export=api(f"/api/console/sessions/{session_id}/grant","POST")["url"]
-                denied(f"/api/console/sessions/{session_id}/grant","POST",429)
-                with urllib.request.urlopen(base+export,timeout=4) as response:
-                    check(response.read().startswith(data),"export unavailable at full viewer capacity")
-                views[0].close()
-                def available_view():
-                    try: return viewer()
+                    data=response.read()
+                    check("CONPTY Unicode: \u00fc \u96ea \U0001f680".encode("utf-8") in data,"download lost native Unicode bytes")
+                    check(b"CONPTY_STDERR_ONLY_MARKER" in data,"native stderr did not reach ConPTY")
+                leaked=parent_output.read_bytes()
+                check(b"CONPTY Unicode:" not in leaked and b"CONPTY_STDERR_ONLY_MARKER" not in leaked,
+                    "managed application stdout/stderr escaped into redirected monitor output")
+                endpoint=base+"/api/processes/listener/console"
+                def viewer():
+                    return urllib.request.urlopen(urllib.request.Request(endpoint,headers={"Authorization":"Bearer "+token}),timeout=4)
+                # One viewer initially does not consume output; the other observes
+                # the same ordered bytes independently.
+                with viewer() as slow, viewer() as response:
+                    terminal_data(response,"CONPTY Unicode: \u00fc \u96ea \U0001f680".encode("utf-8"))
+                    terminal_data(slow,"CONPTY Unicode: \u00fc \u96ea \U0001f680".encode("utf-8"))
+                session=wait(lambda:next((r for r in api("/api/console/sessions") if r["app_id"]=="listener"),None))
+                session_id=session["id"]
+                grant=api(f"/api/console/sessions/{session_id}/grant","POST")["url"]
+                with urllib.request.urlopen(base+grant,timeout=4) as response:
+                    check(response.read().startswith(data),"native download grant altered earlier retained prefix")
+                denied(grant,"GET",404,auth=False)
+                denied(f"/api/console/sessions/{session_id}/grant","POST",401,auth=False)
+                denied("/api/console/sessions/invalid/stream","GET",404)
+                # Exhaust viewer slots while retaining an independent export slot.
+                # Close one and prove a new viewer can be admitted within 2 s.
+                import contextlib
+                with contextlib.ExitStack() as stack:
+                    views=[stack.enter_context(viewer()) for _ in range(3)]
+                    check(isinstance(api('/api/processes'), list), 'control API unavailable at full viewer capacity')
+                    denied("/api/processes/listener/console","GET",429)
+                    export=api(f"/api/console/sessions/{session_id}/grant","POST")["url"]
+                    denied(f"/api/console/sessions/{session_id}/grant","POST",429)
+                    with urllib.request.urlopen(base+export,timeout=4) as response:
+                        check(response.read().startswith(data),"export unavailable at full viewer capacity")
+                    views[0].close()
+                    def available_view():
+                        try: return viewer()
+                        except urllib.error.HTTPError as e:
+                            check(e.code==429,"unexpected viewer admission status")
+                            return None
+                    with wait(available_view,timeout=2) as replacement:
+                        terminal_data(replacement,"CONPTY Unicode: \u00fc \u96ea \U0001f680".encode("utf-8"))
+                print("Native ConPTY, redirected parent stdio isolation, all three native console handles, invisible console, UTF-8 download, running history, three-viewer and independent export admission, one-use grants and original legacy bytes verified")
+                bad={k:settings[k] for k in ("instance","revision","port","debug","process")}
+                denied("/api/settings","PUT",400,body={**bad,"terminal_retention_mib":15})
+                denied("/api/settings","PUT",400,body={**bad,"terminal_retention_mib":1025})
+                bad["process"]=json.loads(json.dumps(bad["process"]))
+                bad["process"][0]["name"]="changed while running"
+                denied("/api/settings","PUT",400,body=bad)
+                check(api("/api/settings")["revision"]==settings["revision"],"failed edit changed revision")
+                check(act("start")["root_pid"]==first["root_pid"],"duplicate start")
+                kill(first["root_pid"])
+                second=running("ping",first["root_pid"]); check(second["retries"]==1,"auto retry count")
+                act("restart")
+                third=running("ping",second["root_pid"]); check(not alive(second["root_pid"]),"old root survived restart")
+                act("stop"); wait(lambda:find("ping").get("phase")=="stopped")
+                time.sleep(6); check(find("ping")["phase"]=="stopped","stop triggered retry")
+                history=next(r for r in api("/api/console/sessions") if r["app_id"]=="ping")
+                session_id=history["id"]
+                check(history["recording"]=="complete","normal stop failed to finalize transcript")
+                with urllib.request.urlopen(urllib.request.Request(base+"/api/processes/ping/console",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
+                    status=latest_terminal_status(response,session_id)
+                    check(status.startswith("Ended"),"finalized latest terminal status: "+status)
+                with urllib.request.urlopen(urllib.request.Request(base+f"/api/console/sessions/{session_id}/stream",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
+                    replay=finite_terminal(response,session_id)
+                grant=api(f"/api/console/sessions/{session_id}/grant","POST")["url"]
+                with urllib.request.urlopen(base+grant,timeout=4) as response:
+                    downloaded=response.read()
+                    check(downloaded==replay,"finite historical replay differs from exact download")
+                    import hashlib
+                    print("Historical snapshot bytes and SHA-256:",len(replay),hashlib.sha256(downloaded).hexdigest())
+                # A grant holds a real file and permit and expires without redemption.
+                def available_grant():
+                    try: return api(f"/api/console/sessions/{session_id}/grant","POST")["url"]
                     except urllib.error.HTTPError as e:
-                        check(e.code==429,"unexpected viewer admission status")
+                        check(e.code==429,"unexpected grant admission status")
                         return None
-                with wait(available_view,timeout=2) as replacement:
-                    terminal_data(replacement,"CONPTY Unicode: \u00fc \u96ea \U0001f680".encode("utf-8"))
-            print("Native ConPTY, redirected parent stdio isolation, all three native console handles, invisible console, UTF-8 download, running history, three-viewer and independent export admission, one-use grants and original legacy bytes verified")
-            bad={k:settings[k] for k in ("instance","revision","port","debug","process")}
-            denied("/api/settings","PUT",400,body={**bad,"terminal_retention_mib":15})
-            denied("/api/settings","PUT",400,body={**bad,"terminal_retention_mib":1025})
-            bad["process"]=json.loads(json.dumps(bad["process"]))
-            bad["process"][0]["name"]="changed while running"
-            denied("/api/settings","PUT",400,body=bad)
-            check(api("/api/settings")["revision"]==settings["revision"],"failed edit changed revision")
-            check(act("start")["root_pid"]==first["root_pid"],"duplicate start")
-            kill(first["root_pid"])
-            second=running("ping",first["root_pid"]); check(second["retries"]==1,"auto retry count")
-            act("restart")
-            third=running("ping",second["root_pid"]); check(not alive(second["root_pid"]),"old root survived restart")
-            act("stop"); wait(lambda:find("ping").get("phase")=="stopped")
-            time.sleep(6); check(find("ping")["phase"]=="stopped","stop triggered retry")
-            history=next(r for r in api("/api/console/sessions") if r["app_id"]=="ping")
-            session_id=history["id"]
-            check(history["recording"]=="complete","normal stop failed to finalize transcript")
-            with urllib.request.urlopen(urllib.request.Request(base+"/api/processes/ping/console",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
-                status=latest_terminal_status(response,session_id)
-                check(status.startswith("Ended"),"finalized latest terminal status: "+status)
-            with urllib.request.urlopen(urllib.request.Request(base+f"/api/console/sessions/{session_id}/stream",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
-                replay=finite_terminal(response,session_id)
-            grant=api(f"/api/console/sessions/{session_id}/grant","POST")["url"]
-            with urllib.request.urlopen(base+grant,timeout=4) as response:
-                downloaded=response.read()
-                check(downloaded==replay,"finite historical replay differs from exact download")
-                import hashlib
-                print("Historical snapshot bytes and SHA-256:",len(replay),hashlib.sha256(downloaded).hexdigest())
-            # A grant holds a real file and permit and expires without redemption.
-            def available_grant():
-                try: return api(f"/api/console/sessions/{session_id}/grant","POST")["url"]
-                except urllib.error.HTTPError as e:
-                    check(e.code==429,"unexpected grant admission status")
-                    return None
-            expiring=wait(available_grant,timeout=2)
-            deadline=time.monotonic()+31
-            # The only export slot must remain occupied until the unredeemed
-            # grant expires; viewers remain independent of it.
-            denied(f"/api/console/sessions/{session_id}/grant","POST",429)
-            # Test actual unattended stdin behavior without manufacturing input.
-            # Both EOF/empty return and an unsupported blocked prompt are valid;
-            # arbitrary input and inability to stop are not.
-            for app_id,marker in (("pause",b"CMD_PAUSE_READY"),("python-input",b"INPUT_READY"),("console-input",b"INPUT_READY")):
-                act("start",app_id); row=running(app_id)
-                with urllib.request.urlopen(urllib.request.Request(base+f"/api/processes/{app_id}/console",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
-                    terminal_data(response,marker)
-                time.sleep(.3)
-                check(find(app_id)["phase"]=="running",f"{app_id} unexpectedly exited")
-                start=time.monotonic();act("stop",app_id)
-                wait(lambda:find(app_id)["phase"]=="stopped",timeout=10)
-                check(time.monotonic()-start<=10 and not alive(row["root_pid"]),f"{app_id} could not be stopped")
-                record=next(r for r in api("/api/console/sessions") if r["app_id"]==app_id)
-                with urllib.request.urlopen(urllib.request.Request(base+f"/api/console/sessions/{record['id']}/stream",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
-                    output=finite_terminal(response,record["id"])
-                check(marker in output and b"UNEXPECTED_INPUT" not in output,"unattended input contract failed")
-                outcome=next((x.decode() for x in (b"CMD_PAUSE_RETURNED",b"INPUT_EOF",b"CONSOLE_EMPTY_RETURN") if x in output),"blocked until explicit stop")
-                print(f"Native unattended {app_id}: {outcome}; explicit stop completed")
-            # Keep the expiry measurement concurrent with other smoke work.
-            update={k:settings[k] for k in ("instance","revision","port","process")}
-            update["process"]=json.loads(json.dumps(update["process"]))
-            update["process"][0]["name"]="Ping edited"
-            saved=api("/api/settings","PUT",update)
-            check(saved["revision"]==settings["revision"]+1,"revision not incremented")
-            check(saved["instance"]==settings["instance"],"instance changed during save")
-            wrong_instance={**update,"revision":saved["revision"],"instance":"different-monitor"}
-            denied("/api/settings","PUT",409,body=wrong_instance)
-            check(find("listener")["root_pid"]==listener["root_pid"],"unchanged process replaced")
-            check(find("ping")["phase"]=="stopped","edit unexpectedly started process")
-            check(any(r["id"]==session_id and r["app_id"]=="ping" for r in api("/api/console/sessions")),"edit lost immutable session identity")
-            denied("/api/settings","PUT",409,body=update)
-            check("Ping edited" in config.read_text(encoding="utf-8"),"edit not persisted")
-            check("settings saved" in api("/api/diagnostics"),"diagnostic event missing")
-            act("start"); fourth=running("ping")
-            while (remaining:=deadline-time.monotonic())>0: time.sleep(remaining)
-            with contextlib.ExitStack() as stack:
-                for _ in range(3): stack.enter_context(viewer())
-                denied("/api/processes/listener/console","GET",429)
-                # Prove expiry releases capacity without first redeeming or
-                # otherwise removing the expired grant through its URL.
-                replacement=wait(available_grant,timeout=2)
-                with urllib.request.urlopen(base+replacement,timeout=4) as response:
-                    check(bool(response.read()),"expired grant did not release export capacity")
-            denied(expiring,"GET",404,auth=False)
-            print("Expired grant released its export permit independently of viewers")
-            proc.kill(); proc.wait(timeout=10)
-            wait(lambda:not alive(fourth["root_pid"]) and not alive(listener["root_pid"]))
-            proc=launch_monitor()
-            fourth=running("ping"); listener=running("listener"); wait(listener_ready)
-            check(find("ping")["name"]=="Ping edited","saved settings not restored")
-            # Exercise repeated complete generation ownership on a real stable
-            # executable. Keep actual process handles until each exit is observed.
-            def listener_stop(row):
-                handle=kernel.OpenProcess(0x100000,False,row["root_pid"])
-                check(bool(handle),"cannot retain listener process handle")
+                expiring=wait(available_grant,timeout=2)
+                deadline=time.monotonic()+31
+                # The only export slot must remain occupied until the unredeemed
+                # grant expires; viewers remain independent of it.
+                denied(f"/api/console/sessions/{session_id}/grant","POST",429)
+                # Test actual unattended stdin behavior without manufacturing input.
+                # Both EOF/empty return and an unsupported blocked prompt are valid;
+                # arbitrary input and inability to stop are not.
+                for app_id,marker in (("pause",b"CMD_PAUSE_READY"),("python-input",b"INPUT_READY"),("console-input",b"INPUT_READY")):
+                    act("start",app_id); row=running(app_id)
+                    with urllib.request.urlopen(urllib.request.Request(base+f"/api/processes/{app_id}/console",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
+                        terminal_data(response,marker)
+                    time.sleep(.3)
+                    check(find(app_id)["phase"]=="running",f"{app_id} unexpectedly exited")
+                    start=time.monotonic();act("stop",app_id)
+                    wait(lambda:find(app_id)["phase"]=="stopped",timeout=10)
+                    check(time.monotonic()-start<=10 and not alive(row["root_pid"]),f"{app_id} could not be stopped")
+                    record=next(r for r in api("/api/console/sessions") if r["app_id"]==app_id)
+                    with urllib.request.urlopen(urllib.request.Request(base+f"/api/console/sessions/{record['id']}/stream",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
+                        output=finite_terminal(response,record["id"])
+                    check(marker in output and b"UNEXPECTED_INPUT" not in output,"unattended input contract failed")
+                    outcome=next((x.decode() for x in (b"CMD_PAUSE_RETURNED",b"INPUT_EOF",b"CONSOLE_EMPTY_RETURN") if x in output),"blocked until explicit stop")
+                    print(f"Native unattended {app_id}: {outcome}; explicit stop completed")
+                # Keep the expiry measurement concurrent with other smoke work.
+                update={k:settings[k] for k in ("instance","revision","port","process")}
+                update["process"]=json.loads(json.dumps(update["process"]))
+                update["process"][0]["name"]="Ping edited"
+                saved=api("/api/settings","PUT",update)
+                check(saved["revision"]==settings["revision"]+1,"revision not incremented")
+                check(saved["instance"]==settings["instance"],"instance changed during save")
+                wrong_instance={**update,"revision":saved["revision"],"instance":"different-monitor"}
+                denied("/api/settings","PUT",409,body=wrong_instance)
+                check(find("listener")["root_pid"]==listener["root_pid"],"unchanged process replaced")
+                check(find("ping")["phase"]=="stopped","edit unexpectedly started process")
+                check(any(r["id"]==session_id and r["app_id"]=="ping" for r in api("/api/console/sessions")),"edit lost immutable session identity")
+                denied("/api/settings","PUT",409,body=update)
+                check("Ping edited" in config.read_text(encoding="utf-8"),"edit not persisted")
+                check("settings saved" in api("/api/diagnostics"),"diagnostic event missing")
+                act("start"); fourth=running("ping")
+                while (remaining:=deadline-time.monotonic())>0: time.sleep(remaining)
+                with contextlib.ExitStack() as stack:
+                    for _ in range(3): stack.enter_context(viewer())
+                    denied("/api/processes/listener/console","GET",429)
+                    # Prove expiry releases capacity without first redeeming or
+                    # otherwise removing the expired grant through its URL.
+                    replacement=wait(available_grant,timeout=2)
+                    with urllib.request.urlopen(base+replacement,timeout=4) as response:
+                        check(bool(response.read()),"expired grant did not release export capacity")
+                denied(expiring,"GET",404,auth=False)
+                print("Expired grant released its export permit independently of viewers")
+                proc.kill(); proc.wait(timeout=10)
+                wait(lambda:not alive(fourth["root_pid"]) and not alive(listener["root_pid"]))
+                proc=launch_monitor()
+                fourth=running("ping"); listener=running("listener"); wait(listener_ready)
+                check(find("ping")["name"]=="Ping edited","saved settings not restored")
+            if want("handles"):
+                # Exercise repeated complete generation ownership on a real stable
+                # executable. Keep actual process handles until each exit is observed.
+                def listener_stop(row):
+                    handle=kernel.OpenProcess(0x100000,False,row["root_pid"])
+                    check(bool(handle),"cannot retain listener process handle")
+                    try:
+                        act("stop","listener")
+                        wait(lambda:find("listener").get("editable"))
+                        check(kernel.WaitForSingleObject(handle,0)==0,"previous generation survived finalization")
+                    finally:kernel.CloseHandle(handle)
+                listener_stop(listener)
+                count_handles=kernel.GetProcessHandleCount
+                count_handles.argtypes=[wintypes.HANDLE,ctypes.POINTER(wintypes.DWORD)]
+                count_handles.restype=wintypes.BOOL
+                monitor_handle=kernel.OpenProcess(0x1000,False,proc.pid)
+                check(bool(monitor_handle),"cannot query monitor handles")
+                def handle_count():
+                    samples=[]
+                    for _ in range(3):
+                        time.sleep(.2)
+                        count=wintypes.DWORD()
+                        check(count_handles(monitor_handle,ctypes.byref(count)),"handle count failed")
+                        samples.append(count.value)
+                    return min(samples)
                 try:
-                    act("stop","listener")
-                    wait(lambda:find("listener").get("editable"))
-                    check(kernel.WaitForSingleObject(handle,0)==0,"previous generation survived finalization")
-                finally:kernel.CloseHandle(handle)
-            listener_stop(listener)
-            count_handles=kernel.GetProcessHandleCount
-            count_handles.argtypes=[wintypes.HANDLE,ctypes.POINTER(wintypes.DWORD)]
-            count_handles.restype=wintypes.BOOL
-            monitor_handle=kernel.OpenProcess(0x1000,False,proc.pid)
-            check(bool(monitor_handle),"cannot query monitor handles")
-            def handle_count():
-                samples=[]
-                for _ in range(3):
-                    time.sleep(.2)
-                    count=wintypes.DWORD()
-                    check(count_handles(monitor_handle,ctypes.byref(count)),"handle count failed")
-                    samples.append(count.value)
-                return min(samples)
-            try:
-                # Warm existing supervisor and HTTP thread pool before baseline.
-                for _ in range(2):
-                    act("start","listener");listener=running("listener");wait(listener_ready);listener_stop(listener)
-                before=handle_count()
-                for _ in range(20):
-                    act("start","listener");listener=running("listener");wait(listener_ready);listener_stop(listener)
-                after=handle_count()
-                print(f"20 finalized native generations: monitor handles before={before} after={after}")
-                check(after<=before,"monitor handles grew across finalized generations")
-            finally:kernel.CloseHandle(monitor_handle)
-            ulr_runtime_feasibility(root,system,api,act,find,base,token)
-            ulr_managed_claims(root,api,act,find)
-            ulr_restart_policies(root,api,act,find)
-            ulr_native_observation(root,system,api)
-            ulr_child_profile(root,system,api)
+                    # Warm existing supervisor and HTTP thread pool before baseline.
+                    for _ in range(2):
+                        act("start","listener");listener=running("listener");wait(listener_ready);listener_stop(listener)
+                    before=handle_count()
+                    for _ in range(20):
+                        act("start","listener");listener=running("listener");wait(listener_ready);listener_stop(listener)
+                    after=handle_count()
+                    print(f"20 finalized native generations: monitor handles before={before} after={after}")
+                    check(after<=before,"monitor handles grew across finalized generations")
+                finally:kernel.CloseHandle(monitor_handle)
+            if not want("handles"):
+                # Later sections start as after "handles": listener stopped.
+                act("stop","listener"); wait(lambda:find("listener").get("editable"))
+            if want("ulr-runtime"): ulr_runtime_feasibility(root,system,api,act,find,base,token)
+            if want("ulr-claims"): ulr_managed_claims(root,api,act,find)
+            if want("ulr-restart"): ulr_restart_policies(root,api,act,find)
+            if want("ulr-observation"): ulr_native_observation(root,system,api)
+            if want("ulr-child"): ulr_child_profile(root,system,api)
             act("start","listener");listener=running("listener");wait(listener_ready)
             # An idle live HTTP stream must not retain its connection through
             # shutdown, even before native owned-process teardown completes.

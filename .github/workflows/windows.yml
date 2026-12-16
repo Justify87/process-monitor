@@ -15,9 +15,9 @@ on:
         description: Windows step group (development evidence only)
         type: choice
         default: all
-        options: [all, unit, smoke, service, native, browser]
+        options: [all, unit, smoke, desktop, service, native, browser]
       test_filter:
-        description: Optional cargo test name filter for the unit step
+        description: Optional filter for a single-step scope (unit, cargo test name; smoke or native, comma-separated section names)
         type: string
         default: ''
   workflow_call:
@@ -69,6 +69,8 @@ jobs:
     timeout-minutes: 15
     env:
       SCOPE: ${{ inputs.scope || 'all' }}
+      # Read by the unit, smoke and native steps; never applied to a full run.
+      TEST_FILTER: ${{ inputs.scope != 'all' && inputs.test_filter || '' }}
     defaults:
       run:
         shell: cmd
@@ -83,66 +85,77 @@ jobs:
         run: echo "::notice title=Candidate::HEAD $(git rev-parse HEAD) parents $(git cat-file -p HEAD | sed -n 's/^parent //p' | tr '\n' ' ') tree $(git rev-parse 'HEAD^{tree}') scope $SCOPE"
       - name: Rust toolchain
         run: rustup update stable --no-self-update
+      # Development dispatches only: acceptance, main and release builds stay uncached.
+      - name: Rust build cache (development dispatch only)
+        if: github.event_name == 'workflow_dispatch' && inputs.expected_version == ''
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
       - name: Assign selected release version
         if: inputs.expected_version != ''
         env:
           RELEASE_VERSION: ${{ inputs.expected_version }}
         run: python scripts/release.py apply-version
       - name: Verify exact locked dependency notices
+        if: env.SCOPE == 'all'
         run: python scripts/licenses.py
+      # Test steps keep running after an earlier failure so one run reports
+      # every failing step; each still needs its own prerequisites.
       - name: Unit and process-tree tests
-        if: env.SCOPE == 'all' || env.SCOPE == 'unit'
+        if: ${{ !cancelled() && (env.SCOPE == 'all' || env.SCOPE == 'unit') }}
         shell: pwsh
-        env:
-          TEST_FILTER: ${{ inputs.test_filter }}
         run: |
           cargo +stable -q test --locked $env:TEST_FILTER
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Release build
-        if: env.SCOPE != 'unit'
+        id: build
+        if: ${{ !cancelled() && env.SCOPE != 'unit' }}
         run: cargo +stable -q build --release --locked
       - name: Record tested binary identity
-        if: env.SCOPE == 'all'
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && env.SCOPE == 'all' }}
         run: python scripts/package_release.py --record-tested-binary
       - name: HTTP and crash cleanup smoke
-        if: env.SCOPE == 'all' || env.SCOPE == 'smoke'
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && (env.SCOPE == 'all' || env.SCOPE == 'smoke') }}
         run: python scripts/smoke_test.py target/release/process-monitor.exe
       - name: Native Windows service smoke
-        if: env.SCOPE == 'all' || env.SCOPE == 'service'
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && (env.SCOPE == 'all' || env.SCOPE == 'service') }}
         run: python scripts/smoke_test.py target/release/process-monitor.exe --service
       - name: Dedicated service account and native SCM contract
-        if: env.SCOPE == 'all' || env.SCOPE == 'service'
+        if: ${{ !cancelled() && (env.SCOPE == 'all' || env.SCOPE == 'service') }}
         run: cargo +stable -q test --locked dedicated_service_native_contract -- --ignored --nocapture
       - name: Native desktop login registration and stored command
-        if: env.SCOPE == 'all' || env.SCOPE == 'smoke'
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && (env.SCOPE == 'all' || env.SCOPE == 'desktop') }}
         env:
           EXPECTED_VERSION: ${{ inputs.expected_version }}
         run: python scripts/smoke_test.py target/release/process-monitor.exe --desktop-startup
       - name: Install browser test tooling (CI only)
-        if: env.SCOPE == 'all' || env.SCOPE == 'browser'
+        id: browser-tools
+        if: ${{ !cancelled() && (env.SCOPE == 'all' || env.SCOPE == 'browser') }}
         run: |
           python -m pip install -q playwright==1.65.3
           python -m playwright install chromium --only-shell > NUL
       - name: Set up WinApp CLI (pinned Windows x64 archive)
-        if: env.SCOPE == 'all' || env.SCOPE == 'native'
+        id: winapp
+        if: ${{ !cancelled() && (env.SCOPE == 'all' || env.SCOPE == 'native') }}
         uses: microsoft/setup-WinAppCli@9288bd0729bd3f71e2ed1b9eb247dc91470b824e # v0.3.0
         with:
           version: v0.8.0
           sha256: 67a8e1d39421a5ef5309c7017327c6a70ea6215a0e56e47ec22a7e9ec3b914e6
       - name: Native desktop preconditions
-        if: env.SCOPE == 'all' || env.SCOPE == 'native'
+        id: native-preconditions
+        if: ${{ !cancelled() && steps.winapp.outcome == 'success' }}
         env:
           WINAPP_CLI_TELEMETRY_OPTOUT: '1'
         run: python scripts/native_desktop.py
       # Verify the original cold native browser launch before service activation
       # exercises the already-installed default browser in the UI scenario.
       - name: Native shell and tray product validation
-        if: env.SCOPE == 'all' || env.SCOPE == 'native'
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.native-preconditions.outcome == 'success' }}
         env:
           WINAPP_CLI_TELEMETRY_OPTOUT: '1'
         run: python scripts/native_surfaces.py target/release/process-monitor.exe
       - name: No-argument startup and real browser UI
-        if: env.SCOPE == 'all' || env.SCOPE == 'browser'
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.browser-tools.outcome == 'success' }}
         env:
           WINAPP_CLI_TELEMETRY_OPTOUT: '1'
         run: python scripts/browser_smoke.py target/release/process-monitor.exe
