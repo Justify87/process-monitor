@@ -396,8 +396,9 @@ mod tests {
             Password(account.password.as_ref().unwrap().0.clone()))?;
         // Use the real tested executable, actual SCM account and the same
         // protected PS1 resolver. No additional product process role.
-        let script = cleanup.stage.join("ulr-observation-probe.ps1");
-        service_security::stage_test_file(&script, include_bytes!("../scripts/ulr-observation-probe.ps1"))?;
+        let script = cleanup.stage.join("dedicated-fixture.ps1");
+        service_security::stage_test_file(&script,
+            b"param([switch]$KeepAlive)\r\nWrite-Output 'ULR_DEDICATED_FIXTURE_OK'\r\nif ($KeepAlive) { Start-Sleep -Seconds 90 }\r\nexit 0\r\n")?;
         let source = cleanup.stage.join("source.toml");
         let mut candidate = crate::config::Config::initial()?;
         candidate.port = 8787;
@@ -456,12 +457,12 @@ mod tests {
         loop {
             let evidence = fs::read_dir(&history_dir).ok().into_iter().flatten().filter_map(|e| e.ok())
                 .filter_map(|e| fs::read(e.path().join("output.vt")).ok()).find(|bytes|
-                    bytes.windows(b"ULR_WMI_SELF_OK".len()).any(|w| w == b"ULR_WMI_SELF_OK"));
+                    bytes.windows(b"ULR_DEDICATED_FIXTURE_OK".len()).any(|w| w == b"ULR_DEDICATED_FIXTURE_OK"));
             if let Some(bytes) = evidence {
-                println!("ULR dedicated native WMI evidence: {}", String::from_utf8_lossy(&bytes));
+                println!("ULR dedicated fixture output: {}", String::from_utf8_lossy(&bytes));
                 break;
             }
-            ensure!(Instant::now()<observation_deadline, "dedicated native WMI fixture did not establish live same-account evidence");
+            ensure!(Instant::now()<observation_deadline, "dedicated PowerShell fixture did not start under the SCM account");
             std::thread::sleep(Duration::from_millis(100));
         }
         // Exercise the product's native MI adapter in the actual SCM

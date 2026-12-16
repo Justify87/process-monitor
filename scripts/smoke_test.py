@@ -283,15 +283,6 @@ sys.exit(23)
                     item=find(id)
                     return item if result.is_file() and item.get("phase")=="running" and item.get("root_pid") and item.get("active_processes") else None
                 native=wait(live_report,timeout=15)
-                python_report=json.loads(result.read_text(encoding="utf-8"))
-                # Temporary WMI provider experiment through the actual caller
-                # account. The test script is not an inspection backend.
-                observation=Path(__file__).with_name("ulr-observation-probe.ps1")
-                observed=subprocess.run([str(ps_candidates[0][1]),"-NoProfile","-NonInteractive","-File",str(observation),
-                    "-TargetPid",str(native["root_pid"]),"-ChildPid",str(python_report["pid"]),"-ExpectedPath",str(py_script)],
-                    capture_output=True,text=True,encoding="utf-8",errors="replace",timeout=15)
-                print("ULR desktop WMI experiment:",observed.stdout,observed.stderr,flush=True)
-                check(observed.returncode==0 and "ULR_WMI_SELF_OK" in observed.stdout,"desktop WMI fixture observation failed")
                 result.with_suffix(".release").touch()
             def completed():
                 item=find(id)
@@ -1221,10 +1212,10 @@ def protected_service_smoke(exe):
         update["process"]=[p for p in update["process"] if p["id"] not in ("protected-python","protected-python-check")]
         api("/api/settings","PUT",update)
         print("ULR protected Python: real venv/base tree, isolated startup, trusted site package, changed base/config/.pth denied, recovery passed",flush=True)
-        # Direct PowerShell on the real LocalService identity. This also
-        # records native WMI provider capability before selecting a backend.
-        probe=staged/"ulr-observation-probe.ps1"
-        protected_object(probe,Path(__file__).with_name("ulr-observation-probe.ps1").read_bytes())
+        # Direct Windows PowerShell 5.1 and PowerShell 7 on the real
+        # LocalService identity. Native MI observation is covered above.
+        ps51_probe=staged/"ps51-native.ps1"
+        protected_object(ps51_probe,b"Write-Output 'ULR_PROTECTED_PS51_OK'\r\nexit 0\r\n")
         ps7_probe=staged/"ps7-native.ps1"
         protected_object(ps7_probe,("""$roots = @($env:PSModulePath -split ';' | Where-Object { $_ } | ForEach-Object {
   [ordered]@{ exists=[IO.Directory]::Exists($_); inEngine=$_.StartsWith($PSHOME,[StringComparison]::OrdinalIgnoreCase);
@@ -1272,7 +1263,7 @@ exit 0
         script_admission_errors=[]
         admitted=[]
         for id,target,runtime,marker in [
-                ("service-wmi",probe,system/"WindowsPowerShell"/"v1.0"/"powershell.exe",b"ULR_WMI_SELF_OK"),
+                ("service-ps51",ps51_probe,system/"WindowsPowerShell"/"v1.0"/"powershell.exe",b"ULR_PROTECTED_PS51_OK"),
                 ("service-ps7",ps7_probe,Path(os.environ["ProgramFiles"])/"PowerShell"/"7"/"pwsh.exe",b"ULR_PROTECTED_PS7_OK")]:
             # Isolate each engine's admission result so the first rejection
             # cannot obscure the other engine's contract. Never launch a
@@ -1303,7 +1294,7 @@ exit 0
             check(item["last_exit"]==0 and marker in transcript,"protected PowerShell fixture failed: "+str(item))
         settings=api("/api/settings")
         update={k:settings[k] for k in ("instance","revision","port","debug","process")}
-        update["process"]=[p for p in update["process"] if p["id"] not in ("service-wmi","service-ps7")]
+        update["process"]=[p for p in update["process"] if p["id"] not in ("service-ps51","service-ps7")]
         api("/api/settings","PUT",update)
         check(not script_admission_errors,"; ".join(script_admission_errors))
         # The service integrity gate is independent of workload admission:
