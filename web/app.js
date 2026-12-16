@@ -198,7 +198,7 @@ function createApplicationRow(id){
     const evidence=p.identity;
     const evidenceLabels={clear:'No matching instance found',running_elsewhere:'Matching external application is running',running_managed:'Matching application in another managed job',
       possible_duplicate:'Possible duplicate',discovery_unavailable:'Discovery unavailable',
-      unconfigured:'Launcher child identity not configured',disabled:'Instance protection disabled'};
+      unconfigured:'Launcher child process not configured',disabled:'Instance protection disabled'};
     setText(identity,p.allow_multiple_instances?'Instance protection disabled':evidence?
       (evidenceLabels[evidence.state]??'Unknown evidence')+(evidence.pids.length?' · PID '+evidence.pids.join(', '):'')+
       (evidence.reason?' · '+evidence.reason:'')+
@@ -211,8 +211,8 @@ function createApplicationRow(id){
     secondaryAction=primaryAction==='start'?'stop':'start';
     setPower(power,primaryAction,false);setPower(alternative,secondaryAction,true);
     alternative.hidden=!(canStart&&canStop);
-    edit.disabled=remove.disabled=!p.editable;
-    edit.title=p.editable?'Edit':'Stop this application and cancel queued restarts first';
+    edit.disabled=!p.editable&&!p.profile_editable;remove.disabled=!p.editable;
+    edit.title=p.editable?'Edit':p.profile_editable?'Edit child process (running)':'Wait until the application is running or stopped';
     remove.title=p.editable?'Remove':'Stop this application and cancel queued restarts first';
     terminalLabel=p.name+' — read-only application terminal';
     if(viewer)root.querySelector('[data-console=terminal]').setAttribute('aria-label',terminalLabel);
@@ -291,7 +291,7 @@ function field(parent,label,key,value,kind=null){
   const row=el('div',undefined,'input-row');row.append(input);parent.append(title,row);
   return input;
 }
-function addEditor(p){
+function addEditor(p,running=false){
   const item=el('fieldset',undefined,'edit-item');item.dataset.id=p.id;
   item.append(el('h3','Application identity'));
   const name=field(item,'Display name','name',p.name);
@@ -377,6 +377,46 @@ function addEditor(p){
   item.append(restartLabel,restart,el('p','On failure restarts after a nonzero exit or a transient start error. Always also restarts after a normal exit. Explicit stops and rejected launches never retry.','muted'));
   field(item,'Allow multiple instances','allow_multiple_instances',p.allow_multiple_instances??false,'checkbox');
   item.append(el('p','By default, the monitor blocks another managed instance of the same script or launcher, or the same EXE with identical arguments. Enable only for intentional concurrent instances.','muted'));
+  const child=el('div',undefined,'arguments child-profile');
+  child.append(el('h3','Child process (optional)','form-section'),
+    el('p','Identify a long-running program started by this application, for example the EXE a batch file launches. Instance protection then also recognizes that program when it runs elsewhere. It never changes how the application is started.','muted'));
+  const childLabel=el('label','Child program (EXE)');childLabel.htmlFor='edit-child-executable';
+  const childExe=el('input');childExe.id=childLabel.htmlFor;childExe.dataset.child='executable';childExe.value=p.child?.executable??'';
+  const childRow=el('div',undefined,'input-row');childRow.append(childExe);child.append(childLabel,childRow);
+  child.append(el('p','Required arguments: each listed argument must appear in the program\'s arguments, in this order. Leave empty to match every instance of the program.','muted'));
+  const addChildArg=withIcon(el('button','Add required argument'),'add');addChildArg.type='button';
+  function childArg(value=''){
+    const row=el('div',undefined,'arg-row'),input=el('input'),remove=withIcon(el('button','Remove'),'remove');
+    input.value=value;input.dataset.childArg='1';input.setAttribute('aria-label','Required child argument');remove.type='button';
+    remove.onclick=()=>{row.remove();editorDirty=true;reportDraft();};
+    row.append(input,remove);child.insertBefore(row,addChildArg);return input;
+  }
+  child.append(addChildArg);for(const value of p.child?.args??[])childArg(value);
+  addChildArg.onclick=()=>{childArg().focus();editorDirty=true;reportDraft();};
+  const detect=el('button','Detect from running application');detect.type='button';detect.disabled=!running;
+  const detected=el('select');detected.setAttribute('aria-label','Detected processes');detected.hidden=true;
+  const useDetected=el('button','Use selected process');useDetected.type='button';useDetected.hidden=true;
+  const detectHint=el('p',running?'Lists processes in this application\'s own job. Remove arguments that change between runs, such as ports or temporary paths.':'Start the application to detect its processes, or enter the program manually.','muted');
+  let candidates=[];
+  detect.onclick=()=>exclusive('Detecting processes of this application…',async()=>{
+    candidates=await request('/api/processes/'+encodeURIComponent(p.id)+'/child-candidates','POST');
+    detected.replaceChildren();
+    candidates.forEach((c,i)=>{const option=el('option','PID '+c.pid+' · '+c.executable+(c.args.length?' '+c.args.join(' '):''));option.value=String(i);detected.append(option);});
+    detected.hidden=useDetected.hidden=!candidates.length;
+    detectHint.textContent=candidates.length?'Select the long-running program. The suggestion is saved only when you save.':'No other process is running in this application\'s job.';
+  });
+  useDetected.onclick=()=>{
+    const c=candidates[Number(detected.value)];if(!c)return;
+    childExe.value=c.executable;for(const row of child.querySelectorAll('.arg-row'))row.remove();
+    for(const value of c.args)childArg(value);editorDirty=true;reportDraft();
+  };
+  child.append(detect,detected,useDetected,detectHint);
+  item.append(child);
+  if(running){
+    const note=el('p','This application is running. Only its child process can be changed now; stop it to edit other settings.','note');
+    item.prepend(note);
+    for(const control of item.querySelectorAll('input,select,button'))if(!child.contains(control))control.disabled=true;
+  }
   const batchNotice=el('p','Batch files cannot receive arguments directly. Remove all arguments or use an EXE.','muted note');item.append(batchNotice);
   const updateBatch=()=>{batchNotice.hidden=!/\.(bat|cmd)$/i.test(unquote(program.value.trim()));};
   const updateRuntime=()=>{
@@ -389,16 +429,20 @@ function addEditor(p){
   updateBatch();updateRuntime();
   $('edit-processes').replaceChildren(item);return name;
 }
-function renderEditor(s,id){
+function renderEditor(s,id,running=false){
   const p=id?s.process.find(p=>p.id===id):{id:crypto.randomUUID(),name:'',program:'',cwd:'',args:[],autostart:false,restart_policy:'never',allow_multiple_instances:false};
   if(!p)throw new Error('Application no longer exists. Your draft was not discarded.');
-  clearDraft();base=s;editorId=id;canQuit(s);addEditor(p);
+  clearDraft();base=s;editorId=id;editorRunning=running;canQuit(s);addEditor(p,running);
   $('editor-heading').textContent=id?'Edit application':'Add application';showPanel('editor');
 }
 function readEditor(){
   const item=$('edit-processes').firstElementChild;
   const value={id:item.dataset.id,args:Array.from(item.querySelectorAll('[data-arg]'),x=>x.value)};
   for(const input of item.querySelectorAll('[data-key]'))value[input.dataset.key]=input.type==='checkbox'?input.checked:unquote(input.value.trim());
+  const childExe=unquote(item.querySelector('[data-child=executable]').value.trim());
+  const childArgs=Array.from(item.querySelectorAll('[data-child-arg]'),x=>x.value).filter(x=>x!=='');
+  if(childExe)value.child={executable:childExe,args:childArgs};
+  else if(childArgs.length)throw new Error('Enter the child program or remove its required arguments.');
   const variables=Array.from(item.querySelectorAll('.env-row'),row=>[row.querySelector('[data-env-name]').value.trim(),row.querySelector('[data-env-value]').value]);
   const names=new Set();
   for(const [name] of variables){
@@ -411,11 +455,18 @@ function readEditor(){
   return value;
 }
 const payload=(s,process=s.process,port=s.port,debug=s.debug,terminal_retention_mib=s.terminal_retention_mib,open_dashboard_on_launch=s.open_dashboard_on_launch,stop_managed_on_exit=s.desktop?s.stop_managed_on_exit:undefined)=>({instance:s.instance,revision:s.revision,port,debug,terminal_retention_mib,open_dashboard_on_launch,stop_managed_on_exit,process});
+let editorRunning=false;
+// A stable running generation may change only its child profile.
+async function isRunning(id){
+  if(!id)return false;
+  const item=(await request('/api/processes')).find(p=>p.id===id);
+  return !!item&&!item.editable&&!!item.profile_editable;
+}
 async function openEditor(id=null){
   if(busy||!mayLeave())return;
   await exclusive('Loading application…',async()=>{
     const s=await request('/api/settings');
-    renderEditor(s,id);notice('');
+    renderEditor(s,id,await isRunning(id));notice('');
   });
 }
 $('editor-form').oninput=()=>{editorDirty=true;reportDraft();};
@@ -424,13 +475,15 @@ $('editor-form').onsubmit=e=>{
   exclusive('Saving application…',async()=>{
     const edited=readEditor(),process=base.process.slice();
     if(editorId){const i=process.findIndex(p=>p.id===editorId);if(i<0)throw new Error('Application no longer exists.');process[i]=edited;}else process.push(edited);
-    await request('/api/settings','PUT',payload(base,process));
-    clearDraft();showPanel('process');notice('Application saved. It will remain stopped until started.','success');
+    const saved=await request('/api/settings','PUT',payload(base,process));
+    const running=editorRunning;clearDraft();showPanel('process');
+    const warnings=(saved.warnings??[]).join(' ');
+    notice((running?'Child process saved. The running application was not interrupted.':'Application saved. It will remain stopped until started.')+(warnings?' '+warnings:''),warnings?'info':'success');
   });
 };
 $('reload-editor').onclick=()=>{
   if(busy||!mayLeave())return;
-  exclusive('Reloading application…',async()=>{const s=await request('/api/settings');renderEditor(s,editorId);notice('Application reloaded.');});
+  exclusive('Reloading application…',async()=>{const s=await request('/api/settings');renderEditor(s,editorId,await isRunning(editorId));notice('Application reloaded.');});
 };
 $('cancel-editor').onclick=()=>navigate('process');
 $('add-process').onclick=()=>openEditor();

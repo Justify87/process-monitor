@@ -1,7 +1,8 @@
 //! Explicit, local, read-only process observation. Native MI (WMIDCOM)
 //! supplies Win32_Process properties; live OS handles establish account,
 //! session, image and creation identity independently. No raw command lines
-//! leave this module, no permanent scanner, no foreign process control.
+//! leave this module; learning returns parsed arguments only for processes
+//! verified in the caller's own job. No permanent scanner, no process control.
 use crate::{manager::Reservations, config::ProcessConfig, identity::{Claim, FileIdentity}, launch::{ResolvedLaunch, TargetKind}};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
@@ -425,13 +426,31 @@ fn mentions_target(launch: &ResolvedLaunch, argv: &[String]) -> bool {
             .is_some_and(|name| file_name_eq(&launch.target, name))
     })
 }
+fn strongest(a: Match, b: Match) -> Match {
+    match (a, b) {
+        (Match::Definite, _) | (_, Match::Definite) => Match::Definite,
+        (Match::Possible, _) | (_, Match::Possible) => Match::Possible,
+        _ => Match::None,
+    }
+}
+// User-confirmed child selector: verified image file plus ordered tokens.
+fn child_matching(launch: &ResolvedLaunch, claim: &Claim, row: &Row, image_file: Option<&FileIdentity>) -> Match {
+    let Some(selector) = claim.child() else { return Match::None; };
+    let hint = launch.child.as_ref().is_some_and(|c| file_name_eq(&c.executable, &row.name));
+    let Some(file) = image_file else { return if hint { Match::Possible } else { Match::None }; };
+    if !selector.matches_file(file) { return Match::None; }
+    match row.command.as_deref().and_then(args) {
+        Some(argv) if selector.matches_args(argv.get(1..).unwrap_or_default()) => Match::Definite,
+        Some(_) => Match::None,
+        None => Match::Possible,
+    }
+}
 fn matching(launch: &ResolvedLaunch, claim: &Claim, runtimes: &[FileIdentity], row: &Row,
-    image: &Path) -> Match {
-    let image_file = local_path(image).then(|| FileIdentity::open(image).ok()).flatten();
+    image_file: Option<&FileIdentity>) -> Match {
     let hint = relevant(launch, &row.name);
     if launch.kind == TargetKind::Exe {
         let Some(file) = image_file else { return if hint { Match::Possible } else { Match::None }; };
-        if !claim.matches_file(&file) { return Match::None; }
+        if !claim.matches_file(file) { return Match::None; }
         return match row.command.as_deref().and_then(args) {
             Some(argv) if claim.matches_args(&argv[1..]) => Match::Definite,
             Some(_) => Match::None,
@@ -439,7 +458,7 @@ fn matching(launch: &ResolvedLaunch, claim: &Claim, runtimes: &[FileIdentity], r
         };
     }
     if !hint { return Match::None; }
-    let known_runtime = image_file.as_ref().is_some_and(|image| runtimes.iter().any(|r| r.matches(image)));
+    let known_runtime = image_file.is_some_and(|image| runtimes.iter().any(|r| r.matches(image)));
     let Some(command) = row.command.as_deref() else { return Match::Possible; };
     let Some(argv) = args(command) else { return Match::Possible; };
     if launch.kind == TargetKind::Batch {
@@ -505,17 +524,21 @@ fn inspect_inner(launch: &ResolvedLaunch, claim: &Claim, reservations: &Reservat
         ensure!(!cancelled.load(Ordering::Acquire), "native observation cancelled");
         // The current supervisor itself cannot be an external instance.
         if row.pid == std::process::id() { continue; }
-        if launch.kind != TargetKind::Exe && !relevant(&launch, &row.name) { continue; }
+        // A child selector may name any executable (including aliases), so
+        // its configuration disables the process-name prefilter.
+        let child_hint = launch.child.as_ref().is_some_and(|c| file_name_eq(&c.executable, &row.name));
+        if launch.kind != TargetKind::Exe && claim.child().is_none() && !relevant(launch, &row.name) { continue; }
         match live(&row, &scope) {
             Live::Gone | Live::Foreign => {},
-            Live::Unverified => if relevant(&launch, &row.name) { possible.push(row.pid); },
+            Live::Unverified => if relevant(launch, &row.name) || child_hint { possible.push(row.pid); },
             Live::Verified { process, image } => {
-                let matched = matching(launch, claim, &runtimes, &row, &image);
+                let image_file = local_path(&image).then(|| FileIdentity::open(&image).ok()).flatten();
+                let matched = strongest(matching(launch, claim, &runtimes, &row, image_file.as_ref()),
+                    child_matching(launch, claim, &row, image_file.as_ref()));
                 if matches!(matched, Match::None) { continue; }
                 let owner = reservations.owner_of(&process);
                 if owner.as_deref() == Some(launch.id.as_str()) { continue; }
-                if self_image.as_ref().is_some_and(|own| local_path(&image) &&
-                    FileIdentity::open(&image).ok().is_some_and(|file| own.matches(&file))) &&
+                if self_image.as_ref().zip(image_file.as_ref()).is_some_and(|(own, file)| own.matches(file)) &&
                     row.command.as_deref().and_then(args).is_some_and(|argv| internal_role(&argv)) {
                     continue;
                 }
@@ -534,7 +557,7 @@ fn inspect_inner(launch: &ResolvedLaunch, claim: &Claim, reservations: &Reservat
     let (state, mut pids) = if !definite.is_empty() { (State::RunningElsewhere, definite) }
         else if !managed.is_empty() { (State::RunningManaged, managed) }
         else if !possible.is_empty() { (State::PossibleDuplicate, possible) }
-        else if launch.kind == TargetKind::Batch { (State::Unconfigured, Vec::new()) }
+        else if launch.kind == TargetKind::Batch && claim.child().is_none() { (State::Unconfigured, Vec::new()) }
         else { (State::Clear, Vec::new()) };
     pids.sort_unstable(); pids.dedup(); pids.truncate(32);
     Ok(Evidence::new(state, pids))
@@ -594,6 +617,42 @@ fn bounded_request<T: Send + 'static>(request_cancel: &AtomicBool, wait_for_perm
             Err(mpsc::RecvTimeoutError::Disconnected) => anyhow::bail!("Native discovery worker ended without returning evidence"),
         }
     }
+}
+/// A live process verified in the application's own job, offered to the
+/// user as a child identity suggestion. Never persisted automatically.
+#[derive(Serialize)]
+pub(crate) struct Candidate {
+    pid: u32,
+    executable: PathBuf,
+    args: Vec<String>,
+}
+const MAX_CANDIDATES: usize = 32;
+const MAX_TOKENS: usize = 64;
+pub(crate) fn owned_candidates(membership: std::sync::Weak<crate::job::Membership>, root: u32) -> Result<Vec<Candidate>> {
+    bounded(move |cancel| {
+        let scope = Scope::process(unsafe { GetCurrentProcess() })?;
+        let self_image = std::env::current_exe().ok().and_then(|path| FileIdentity::open(&path).ok());
+        let mut found = Vec::new();
+        for row in query(scope.session, cancel)? {
+            ensure!(!cancel.load(Ordering::Acquire), "native observation cancelled");
+            // The root is already covered by the automatic identity.
+            if row.pid == root || row.pid == std::process::id() { continue; }
+            let Live::Verified { process, image } = live(&row, &scope) else { continue; };
+            let job = membership.upgrade().context("Application stopped while detecting child processes")?;
+            if !job.contains(&process).unwrap_or(false) { continue; }
+            if !local_path(&image) || !image.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) { continue; }
+            let Some(argv) = row.command.as_deref().and_then(args) else { continue; };
+            if self_image.as_ref().is_some_and(|own| FileIdentity::open(&image).ok().is_some_and(|f| own.matches(&f)))
+                && internal_role(&argv) { continue; }
+            if unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } != WAIT_TIMEOUT { continue; }
+            // Any ordered subset of the actual tokens is a valid selector, so
+            // bounding the suggestion never produces a non-matching profile.
+            let args = argv.into_iter().skip(1).filter(|a| !a.is_empty() && a.len() <= 1024).take(MAX_TOKENS).collect();
+            found.push(Candidate { pid: row.pid, executable: image, args });
+            if found.len() >= MAX_CANDIDATES { break; }
+        }
+        Ok(found)
+    })
 }
 pub(crate) fn inspect_resolved(launch: ResolvedLaunch, claim: Claim, reservations: Arc<Reservations>, cancel: &AtomicBool) -> Evidence {
     if launch.allow_multiple_instances { return Evidence::new(State::Disabled, vec![]); }

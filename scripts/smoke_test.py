@@ -507,6 +507,90 @@ def ulr_native_observation(root,system,api):
         save(original)
 
 
+def ulr_child_profile(root,system,api):
+    """Learned child identity of a batch launcher: owned-job detection,
+    running profile edit without interruption, reservation, external match,
+    overlap warning and conflicting running edit rejection."""
+    batch=root/"child launcher.cmd"
+    batch.write_text('@echo off\r\nping -n 120 127.0.0.2 >nul\r\n',encoding="ascii")
+    ping=system/"PING.EXE"
+    configs=[dict(id="child-batch",name="Child batch",program=str(batch),cwd=str(root)),
+             dict(id="child-exe",name="Child EXE",program=str(ping),cwd=str(system),args=["-n","120","127.0.0.2"])]
+    original=api("/api/settings")["process"]
+    def save(process):
+        settings=api("/api/settings")
+        update={k:settings[k] for k in ("instance","revision","port","debug")}
+        update["process"]=process
+        return api("/api/settings","PUT",update)
+    def rejected(process,marker):
+        try: save(process)
+        except urllib.error.HTTPError as error:
+            detail=error.read(8192).decode("utf-8",errors="replace")
+            check(error.code==400 and marker in detail,f"unexpected rejection: {error.code} {detail}")
+            return
+        raise AssertionError("settings change was accepted: "+marker)
+    def row(id): return next(p for p in api("/api/processes") if p["id"]==id)
+    def action(id,name): return api("/api/processes/"+id+"/"+name,"POST")
+    def running(id): return wait(lambda:row(id) if row(id)["phase"]=="running" and row(id)["root_pid"] else None)
+    def stop(id):
+        action(id,"stop");wait(lambda:row(id)["editable"])
+    def evidence(id,expected,pid=None):
+        found=api("/api/processes/"+id+"/refresh","POST")["identity"]
+        print("ULR child profile evidence:",id,json.dumps(found),flush=True)
+        check(found["state"]==expected and (pid is None or pid in found["pids"]),f"unexpected evidence for {id}: {found!r}")
+    external=[]
+    save(original+configs)
+    try:
+        evidence("child-batch","unconfigured")
+        action("child-batch","start");launcher=running("child-batch")
+        def detected():
+            try: found=api("/api/processes/child-batch/child-candidates","POST")
+            except urllib.error.HTTPError as error:
+                if error.code==503: return None  # native scan slot busy; explicit retry
+                raise
+            return found if any(Path(c["executable"]).name.lower()=="ping.exe" for c in found) else None
+        candidates=wait(detected)
+        print("ULR child candidates:",json.dumps(candidates),flush=True)
+        check(all(c["pid"]!=launcher["root_pid"] for c in candidates),"launcher root offered as child")
+        child=next(c for c in candidates if Path(c["executable"]).name.lower()=="ping.exe")
+        check(child["args"]==["-n","120","127.0.0.2"],"owned child arguments not detected exactly: "+str(child))
+        configs[0]["child"]={"executable":child["executable"],"args":["127.0.0.2"]}
+        saved=save(original+configs)
+        check(any("identify the same application" in w for w in saved.get("warnings",[])),"overlap warning missing: "+str(saved.get("warnings")))
+        after=row("child-batch")
+        check(after["phase"]=="running" and after["root_pid"]==launcher["root_pid"],"profile edit interrupted running generation")
+        stored=next(p for p in api("/api/settings")["process"] if p["id"]=="child-batch")
+        check(stored.get("child")==configs[0]["child"],"child profile not persisted")
+        rejected(original+[dict(configs[0],name="Renamed while running"),configs[1]],"only its child process")
+        action("child-exe","start")
+        blocked=wait(lambda:row("child-exe") if row("child-exe")["phase"]=="failed" and row("child-exe")["editable"] else None)
+        check("already reserved by child-batch" in blocked["error"] and blocked["root_pid"] is None,"child claim did not reserve: "+str(blocked))
+        stop("child-batch")
+        evidence("child-batch","clear")
+        outside=subprocess.Popen([str(ping),"-n","120","127.0.0.2"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,creationflags=subprocess.CREATE_NO_WINDOW)
+        external.append(outside)
+        evidence("child-batch","running_elsewhere",outside.pid)
+        outside.terminate();outside.wait(timeout=10)
+        # A running profile edit that would hide an overlap is rejected and
+        # leaves both generations and the saved profile unchanged.
+        configs[0].pop("child")
+        save(original+configs)
+        action("child-exe","start");exe=running("child-exe")
+        action("child-batch","start");launcher=running("child-batch")
+        rejected(original+[dict(configs[0],child={"executable":child["executable"],"args":[]}),configs[1]],"overlaps running application child-exe")
+        check(row("child-exe")["root_pid"]==exe["root_pid"] and row("child-batch")["root_pid"]==launcher["root_pid"],"rejected edit affected running applications")
+        check("child" not in next(p for p in api("/api/settings")["process"] if p["id"]=="child-batch"),"rejected child profile persisted")
+        print("ULR child profile: owned-job detection, running profile edit, reservation, external match, overlap warning and conflict rejection verified",flush=True)
+    finally:
+        for config in configs:
+            if not row(config["id"])["editable"]: stop(config["id"])
+        for process in external:
+            if process.poll() is None: process.kill()
+            process.wait(timeout=10)
+        save(original)
+
+
 def ulr_restart_policies(root,api,act,find):
     """Actual root exit codes exercise the canonical recovery policy."""
     script=root/"restart policy.py"
@@ -837,6 +921,7 @@ time.sleep(180)
             ulr_managed_claims(root,api,act,find)
             ulr_restart_policies(root,api,act,find)
             ulr_native_observation(root,system,api)
+            ulr_child_profile(root,system,api)
             act("start","listener");listener=running("listener");wait(listener_ready)
             # An idle live HTTP stream must not retain its connection through
             # shutdown, even before native owned-process teardown completes.

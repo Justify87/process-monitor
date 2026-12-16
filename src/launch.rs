@@ -47,6 +47,18 @@ pub(crate) fn validate(p: &ProcessConfig) -> Result<TargetKind> {
         }
         _ => ensure!(p.runtime.is_none(), "Interpreter selection is only valid for PS1 and PY scripts"),
     }
+    if let Some(child) = &p.child {
+        // Identity evidence only: a local absolute EXE, never executed and
+        // never resolved through PATH. Remote files are not opened.
+        let local = matches!(child.executable.components().next(), Some(std::path::Component::Prefix(prefix))
+            if matches!(prefix.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)));
+        ensure!(local && child.executable.is_absolute()
+            && child.executable.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+            && !child.executable.to_string_lossy().contains('\0'),
+            "{}: child process must be an absolute local EXE path", p.id);
+        ensure!(child.args.len() <= 32 && child.args.iter().all(|a| !a.is_empty() && !a.contains('\0')),
+            "{}: child process arguments must be nonempty (at most 32)", p.id);
+    }
     Ok(kind)
 }
 
@@ -63,6 +75,7 @@ pub(crate) struct ResolvedLaunch {
     pub(crate) env: BTreeMap<String, String>,
     pub(crate) protected_script: bool,
     pub(crate) allow_multiple_instances: bool,
+    pub(crate) child: Option<crate::config::ChildIdentity>,
     pub(crate) id: String,
     pub(crate) name: String,
 }
@@ -155,7 +168,7 @@ pub(crate) fn resolve(p: &ProcessConfig, service: bool) -> Result<ResolvedLaunch
         env
     } else { p.env.clone() };
     Ok(ResolvedLaunch { kind, target: p.program.clone(), args: p.args.clone(), executable, command_line, cwd: p.cwd.clone(), env, protected_script,
-        allow_multiple_instances: p.allow_multiple_instances, id: p.id.clone(), name: p.name.clone() })
+        allow_multiple_instances: p.allow_multiple_instances, child: p.child.clone(), id: p.id.clone(), name: p.name.clone() })
 }
 
 /// Suggestions are advisory and are evaluated only on an explicit editor
@@ -243,7 +256,7 @@ mod tests {
     use super::*;
     fn entry(program: &str, args: Vec<String>) -> ProcessConfig {
         ProcessConfig { id: "resolver".into(), name: "Resolver".into(), program: program.into(),
-            runtime: None, cwd: r"C:\Program Files".into(), args, autostart: false, restart_policy: crate::config::RestartPolicy::Never, allow_multiple_instances: false, env: Default::default() }
+            runtime: None, cwd: r"C:\Program Files".into(), args, autostart: false, restart_policy: crate::config::RestartPolicy::Never, allow_multiple_instances: false, env: Default::default(), child: None }
     }
 
     #[test]

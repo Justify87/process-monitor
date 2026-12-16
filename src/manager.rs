@@ -52,7 +52,8 @@ enum LaunchFailure {
 pub(crate) struct Reservations(Mutex<Vec<Arc<ReservedClaim>>>);
 struct ReservedClaim {
     owner: String,
-    claim: crate::identity::Claim,
+    // Only the optional child selector changes after acquisition.
+    claim: Mutex<crate::identity::Claim>,
     job: Mutex<std::sync::Weak<crate::job::Membership>>,
 }
 struct Reservation {
@@ -64,18 +65,37 @@ impl Reservations {
         let claim = crate::identity::Claim::from_launch(launch)?;
         let mut live = self.0.lock().map_err(|_| anyhow::anyhow!("application reservation unavailable"))?;
         if !launch.allow_multiple_instances {
-            if let Some(other) = live.iter().find(|other| other.claim.matches(&claim)) {
+            if let Some(other) = live.iter().find(|other| other.current().matches(&claim)) {
                 anyhow::bail!("Application already reserved by {}. Stop that application or explicitly allow multiple instances.", other.owner);
             }
         }
-        let claim = Arc::new(ReservedClaim { owner: launch.id.clone(), claim, job: Mutex::new(std::sync::Weak::new()) });
+        let claim = Arc::new(ReservedClaim { owner: launch.id.clone(), claim: Mutex::new(claim), job: Mutex::new(std::sync::Weak::new()) });
         live.push(claim.clone());
         Ok(Reservation { registry: self.clone(), claim })
     }
 }
+impl ReservedClaim {
+    fn current(&self) -> crate::identity::Claim { self.claim.lock().unwrap_or_else(|e| e.into_inner()).clone() }
+}
 impl Reservation {
     fn attach(&self, job: &Job) {
         *self.claim.job.lock().unwrap_or_else(|e| e.into_inner()) = job.membership();
+    }
+    fn claim(&self) -> crate::identity::Claim { self.claim.current() }
+    // Atomic with every other acquisition: a protected profile edit cannot
+    // hide an overlap with any active or in-flight generation.
+    fn set_child(&self, child: Option<crate::identity::Selector>, protected: bool) -> anyhow::Result<Option<crate::identity::Selector>> {
+        let live = self.registry.0.lock().map_err(|_| anyhow::anyhow!("application reservation unavailable"))?;
+        let mut own = self.claim.claim.lock().unwrap_or_else(|e| e.into_inner());
+        let candidate = own.with_child(child);
+        if protected {
+            if let Some(other) = live.iter().find(|other| !Arc::ptr_eq(other, &self.claim) && other.current().matches(&candidate)) {
+                anyhow::bail!("Child process identity overlaps running application {}. Stop it or explicitly allow multiple instances.", other.owner);
+            }
+        }
+        let previous = own.child().cloned();
+        *own = candidate;
+        Ok(previous)
     }
 }
 impl Reservations {
@@ -131,6 +151,7 @@ pub struct Snapshot {
     restart_policy: RestartPolicy,
     retries: u8,
     editable: bool,
+    profile_editable: bool,
     identity: Option<crate::observation::Evidence>,
     allow_multiple_instances: bool,
 }
@@ -186,6 +207,36 @@ impl Entry {
         if !self.editable() || self.inspection != ticket { return false; }
         self.identity = Some(evidence);
         true
+    }
+    /// A stable running generation (no launch/teardown worker, no queued
+    /// start) may change only its optional child profile.
+    pub(crate) fn profile_editable(&self) -> bool {
+        self.editable() || (self.job.is_some() && self.worker.is_none() && !self.stopping && self.pending.is_none())
+    }
+    pub(crate) fn profile_only(old: &ProcessConfig, new: &ProcessConfig) -> bool {
+        old.child != new.child && ProcessConfig { child: old.child.clone(), ..new.clone() } == *old
+    }
+    /// Reserve the new child selector first, then persist; `revert_profile`
+    /// restores it if persistence fails. Never terminates any process.
+    pub(crate) fn update_profile(&mut self, config: ProcessConfig, child: Option<crate::identity::Selector>)
+        -> anyhow::Result<Option<crate::identity::Selector>> {
+        anyhow::ensure!(self.profile_editable() && Self::profile_only(&self.config, &config),
+            "Stop {} before changing it. While running, only its child process may change.", self.id());
+        let previous = match &self.job {
+            Some(generation) => generation._reservation.set_child(child, !config.allow_multiple_instances)?,
+            None => None,
+        };
+        self.config = config;
+        Ok(previous)
+    }
+    pub(crate) fn revert_profile(&mut self, config: ProcessConfig, child: Option<crate::identity::Selector>) {
+        if let Some(generation) = &self.job { let _ = generation._reservation.set_child(child, false); }
+        self.config = config;
+    }
+    /// Learning reads only the verified owned job of a stable generation.
+    pub(crate) fn learning_scope(&self) -> Option<(std::sync::Weak<crate::job::Membership>, u32, u64)> {
+        let generation = self.job.as_ref().filter(|_| self.profile_editable())?;
+        Some((generation.membership(), generation.pid, self.generation()))
     }
     pub fn new_idle(config: ProcessConfig, history: Arc<crate::history::History>) -> Self {
         let mut entry = Self::new(config, history);
@@ -261,7 +312,7 @@ impl Entry {
                 return Err(LaunchFailure::Permanent(anyhow::anyhow!("launch cancelled")));
             }
             let evidence = crate::observation::inspect_resolved(
-                resolved.clone(), reservation.claim.claim.clone(), reservations.clone(), &cancelled);
+                resolved.clone(), reservation.claim(), reservations.clone(), &cancelled);
             if cancelled.load(Ordering::Acquire) {
                 return Err(LaunchFailure::Permanent(anyhow::anyhow!("launch cancelled")));
             }
@@ -460,7 +511,7 @@ impl Entry {
             root_pid:self.pid, active_processes:self.active,
             uptime_seconds:self.started.map(|s| s.elapsed().as_secs()),
             last_exit:self.exit, error:self.observation_error.clone().or_else(|| self.error.clone()), restart_policy:self.config.restart_policy,
-            retries:self.retries, editable:self.editable(), identity:self.identity.clone(),
+            retries:self.retries, editable:self.editable(), profile_editable:self.profile_editable(), identity:self.identity.clone(),
             allow_multiple_instances:self.config.allow_multiple_instances,
         }
     }
@@ -476,7 +527,7 @@ mod tests {
             id: "state-test".into(), name: "State test".into(),
             program: PathBuf::from(r"C:\nonexistent-pm-test\missing.exe"),
             runtime: None, cwd: PathBuf::from(r"C:\nonexistent-pm-test"),
-            args: vec![], autostart, restart_policy: crate::config::RestartPolicy::Always, allow_multiple_instances: false, env:Default::default(),
+            args: vec![], autostart, restart_policy: crate::config::RestartPolicy::Always, allow_multiple_instances: false, env:Default::default(), child: None,
         };
         Entry::new(config, crate::history::History::open(std::env::temp_dir().join(format!("pm-intent-store-{}", crate::config::random_token().unwrap())), 256))
     }
@@ -513,7 +564,7 @@ mod tests {
             id: "queued".into(), name: "Queued restart".into(),
             program: system.join("PING.EXE"), runtime: None, cwd: system,
             args: vec!["-n".into(), "62".into(), "127.0.0.1".into()],
-            autostart: false, restart_policy: crate::config::RestartPolicy::Always, allow_multiple_instances: false, env:Default::default(),
+            autostart: false, restart_policy: crate::config::RestartPolicy::Always, allow_multiple_instances: false, env:Default::default(), child: None,
         }, crate::history::History::open(dir.join("terminal-history"), 256));
         e.action("start").unwrap();
         let launch_deadline = Instant::now() + Duration::from_secs(10);
@@ -568,7 +619,7 @@ mod tests {
         let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
         let make = |id: &str, program: PathBuf, cwd: PathBuf, args: Vec<String>| {
             Entry::new(ProcessConfig { id: id.into(), name: id.into(), program, runtime: None, cwd,
-                args, autostart: false, restart_policy: crate::config::RestartPolicy::Never, allow_multiple_instances: false, env: Default::default() }, history.clone())
+                args, autostart: false, restart_policy: crate::config::RestartPolicy::Never, allow_multiple_instances: false, env: Default::default(), child: None }, history.clone())
         };
         let mut stalled = make("stall", system.join("PING.EXE"), system.clone(),
             vec!["-n".into(), "60".into(), "127.0.0.1".into()]);

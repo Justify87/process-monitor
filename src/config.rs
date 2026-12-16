@@ -43,6 +43,21 @@ pub struct ProcessConfig {
     pub allow_multiple_instances: bool,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// Optional user-confirmed long-lived child process (for example the
+    /// program a batch launcher starts). It supplements, never replaces, the
+    /// automatic application identity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub child: Option<ChildIdentity>,
+}
+
+/// Absolute EXE plus argument tokens that must all occur, in this order,
+/// among the process arguments. Never executed or used to launch.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ChildIdentity {
+    pub executable: PathBuf,
+    #[serde(default)]
+    pub args: Vec<String>,
 }
 
 // Legacy bool is accepted only at the input boundary. A canonical in-memory
@@ -68,6 +83,8 @@ struct ProcessConfigInput {
     allow_multiple_instances: bool,
     #[serde(default)]
     env: BTreeMap<String, String>,
+    #[serde(default)]
+    child: Option<ChildIdentity>,
 }
 impl TryFrom<ProcessConfigInput> for ProcessConfig {
     type Error = &'static str;
@@ -81,7 +98,7 @@ impl TryFrom<ProcessConfigInput> for ProcessConfig {
         };
         Ok(Self { id: input.id, name: input.name, program: input.program, runtime: input.runtime,
             cwd: input.cwd, args: input.args, autostart: input.autostart, restart_policy,
-            allow_multiple_instances: input.allow_multiple_instances, env: input.env })
+            allow_multiple_instances: input.allow_multiple_instances, env: input.env, child: input.child })
     }
 }
 

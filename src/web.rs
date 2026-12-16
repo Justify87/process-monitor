@@ -9,7 +9,7 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
-use std::{future::Future, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::Duration};
+use std::{collections::HashMap, future::Future, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::Duration};
 
 struct App {
     token: String,
@@ -52,6 +52,9 @@ struct Settings {
     can_quit: bool,
     desktop: bool,
     separate_desktop: bool,
+    // Save responses only: configured entries with overlapping identities.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -178,10 +181,65 @@ async fn refresh_identity(State(app): State<Shared>, RoutePath(id): RoutePath<St
     Json(entry.snapshot()).into_response()
 }
 
+// Explicit learning request for a stable running generation. Only processes
+// verified in this application's own job are offered; nothing is persisted.
+async fn child_candidates(State(app): State<Shared>, RoutePath(id): RoutePath<String>) -> Response {
+    let scope = {
+        let Ok(mut guard) = app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
+        let Some(state) = guard.as_mut() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
+        if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
+        let Some(entry) = state.entries.iter_mut().find(|e| e.id() == id) else { return StatusCode::NOT_FOUND.into_response(); };
+        entry.observe();
+        entry.learning_scope()
+    };
+    let Some((membership, root, generation)) = scope else {
+        return (StatusCode::CONFLICT, "Start this application and wait until it is running to detect its processes.").into_response();
+    };
+    let candidates = match tokio::task::spawn_blocking(move || crate::observation::owned_candidates(membership, root)).await {
+        Ok(Ok(candidates)) => candidates,
+        Ok(Err(e)) => return (StatusCode::SERVICE_UNAVAILABLE, format!("Process detection unavailable: {e}")).into_response(),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    let Ok(mut guard) = app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
+    let Some(state) = guard.as_mut() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
+    let Some(entry) = state.entries.iter_mut().find(|e| e.id() == id) else { return StatusCode::NOT_FOUND.into_response(); };
+    entry.observe();
+    if entry.learning_scope().is_none_or(|(_, _, current)| current != generation) {
+        return (StatusCode::CONFLICT, "Application restarted or stopped while detecting processes. Try again.").into_response();
+    }
+    Json(candidates).into_response()
+}
+
+// Advisory only: name configured pairs whose identities overlap so the user
+// is not surprised by a later blocked start. Read-only file identity checks.
+fn overlap_warnings(candidate: &Config, changed: &[String], service: bool) -> Vec<String> {
+    let claims: Vec<_> = candidate.process.iter().map(|p| crate::launch::resolve(p, service).ok()
+        .filter(|l| !service || local_paths(l))
+        .and_then(|l| crate::identity::Claim::from_launch(&l).ok())).collect();
+    let mut warnings = Vec::new();
+    for (i, a) in candidate.process.iter().enumerate() {
+        for (j, b) in candidate.process.iter().enumerate().skip(i + 1) {
+            if !(changed.contains(&a.id) || changed.contains(&b.id)) { continue; }
+            if a.allow_multiple_instances && b.allow_multiple_instances { continue; }
+            if claims[i].as_ref().zip(claims[j].as_ref()).is_some_and(|(x, y)| x.matches(y)) {
+                warnings.push(format!("{} and {} identify the same application. Only one of them can run unless multiple instances are allowed for both.", a.name, b.name));
+            }
+        }
+    }
+    warnings.truncate(8);
+    warnings
+}
+// Protected mode never opens remote paths for advisory checks.
+fn local_paths(launch: &crate::launch::ResolvedLaunch) -> bool {
+    let local = |p: &Path| matches!(p.components().next(), Some(std::path::Component::Prefix(prefix))
+        if matches!(prefix.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)));
+    local(&launch.target)
+}
+
 fn settings_view(app: &App, state: &SettingsState) -> Settings {
     Settings { instance: state.instance.clone(), revision: state.revision, port: state.config.port, config_path: app.config_path.clone(),
         log_path: app.config_path.with_file_name("monitor.log"), active_port: app.active_port, debug: state.config.debug, open_dashboard_on_launch: state.config.open_dashboard_on_launch, stop_managed_on_exit: !app.mode.desktop() || state.config.stop_managed_on_exit, terminal_retention_mib: state.config.terminal_retention_mib, process: state.config.process.clone(),
-        can_quit: app.mode.can_quit(), desktop: app.mode.desktop(), separate_desktop: app.mode.separate() }
+        can_quit: app.mode.can_quit(), desktop: app.mode.desktop(), separate_desktop: app.mode.separate(), warnings: Vec::new() }
 }
 
 async fn get_settings(State(app): State<Shared>) -> Response {
@@ -201,20 +259,43 @@ fn same_workload(a: &ProcessConfig, b: &ProcessConfig) -> bool {
     a.id == b.id && a.program == b.program && a.runtime == b.runtime && a.cwd == b.cwd && a.args == b.args && a.env == b.env
 }
 
-fn apply_settings(state: &mut SettingsState, candidate: Config, path: &Path, history: &Arc<crate::history::History>, mode: Mode) -> Result<()> {
+fn apply_settings(state: &mut SettingsState, candidate: Config, path: &Path, history: &Arc<crate::history::History>, mode: Mode,
+    mut selectors: HashMap<String, Option<crate::identity::Selector>>) -> Result<()> {
     let service = mode == Mode::Service;
     for p in &candidate.process {
         if !state.config.process.iter().any(|old| old.id == p.id) {
             anyhow::ensure!(!history.contains_app(&p.id), "A removed application identity cannot be reused while terminal history exists; create a new application.");
         }
     }
-    for entry in &state.entries {
-        if !candidate.process.iter().any(|p| p == entry.config()) {
-            anyhow::ensure!(entry.editable(), "Stop {} before changing or removing it.", entry.id());
+    // A stable running generation may change only its child profile.
+    let mut profiles = Vec::new();
+    for (index, entry) in state.entries.iter().enumerate() {
+        if candidate.process.iter().any(|p| p == entry.config()) { continue; }
+        match candidate.process.iter().find(|p| p.id == entry.id()) {
+            Some(p) if !entry.editable() && Entry::profile_only(entry.config(), p) && entry.profile_editable() => {
+                let selector = selectors.remove(&p.id).context("child process identity was not verified")?;
+                profiles.push((index, p.clone(), selector));
+            }
+            Some(_) => anyhow::ensure!(entry.editable(), "Stop {} before changing it. While running, only its child process can change.", entry.id()),
+            None => anyhow::ensure!(entry.editable(), "Stop {} before removing it.", entry.id()),
+        }
+    }
+    // Reserve updated child claims atomically before persisting; restore
+    // them if any later step fails. A conflict leaves everything unchanged.
+    let mut applied = Vec::new();
+    let mut result = Ok(());
+    for (index, config, selector) in profiles {
+        let old = state.entries[index].config().clone();
+        match state.entries[index].update_profile(config, selector) {
+            Ok(previous) => applied.push((index, old, previous)),
+            Err(e) => { result = Err(e); break; }
         }
     }
     // Persist first. A failed write does not modify the active configuration.
-    candidate.save(path)?;
+    if let Err(e) = result.and_then(|_| candidate.save(path)) {
+        for (index, old, previous) in applied.into_iter().rev() { state.entries[index].revert_profile(old, previous); }
+        return Err(e);
+    }
     let mut previous = std::mem::take(&mut state.entries);
     let reservations = state.reservations.clone();
     state.entries = candidate.process.iter().map(|p| {
@@ -235,7 +316,7 @@ async fn save_settings(State(app): State<Shared>, Json(update): Json<SettingsUpd
     let (instance, revision) = (update.instance.clone(), update.revision);
     let stale = || (StatusCode::CONFLICT, "Settings changed in another tab or monitor instance. Reload explicitly before saving.").into_response();
     let service = app.mode == Mode::Service;
-    let (candidate, changed, generations, check_port) = {
+    let (candidate, changed, generations, check_port, profiles, edited) = {
         let Ok(guard) = app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
         let Some(state) = guard.as_ref() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
         if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
@@ -250,11 +331,16 @@ async fn save_settings(State(app): State<Shared>, Json(update): Json<SettingsUpd
             if service { same_workload(old, p) } else { old == *p })).cloned().collect();
         let generations: Vec<_> = state.entries.iter().filter(|e| !candidate.process.iter().any(|p| p == e.config()))
             .map(|e| (e.id().to_owned(), e.generation())).collect();
-        (candidate, changed, generations, check_port)
+        // Child profiles are verified off the state lock like workloads.
+        let profiles: Vec<_> = candidate.process.iter().filter(|p| !state.config.process.iter()
+            .any(|old| old.id == p.id && old.child == p.child)).map(|p| (p.id.clone(), p.child.clone())).collect();
+        let edited: Vec<_> = candidate.process.iter().filter(|p| !state.config.process.contains(p)).map(|p| p.id.clone()).collect();
+        (candidate, changed, generations, check_port, profiles, edited)
     };
     let port = candidate.port;
     // Keep the sole admission permit even if the request disconnects. Native
     // path checks run outside the shared state lock and HTTP executor.
+    let advisory = candidate.clone();
     let admission = tokio::task::spawn_blocking(move || -> Result<_> {
         if check_port {
             anyhow::ensure!(std::net::TcpListener::bind(("127.0.0.1", port)).is_ok(),
@@ -267,9 +353,16 @@ async fn save_settings(State(app): State<Shared>, Json(update): Json<SettingsUpd
             guards.extend(crate::launch::admit(&resolved, service)
                 .with_context(|| format!("application {}: launch admission rejected", p.id))?);
         }
-        Ok((permit, guards))
+        let mut selectors = HashMap::new();
+        for (id, child) in profiles {
+            let selector = child.as_ref().map(crate::identity::Selector::open).transpose()
+                .with_context(|| format!("application {id}: child process file not found or inaccessible"))?;
+            selectors.insert(id, selector);
+        }
+        let warnings = overlap_warnings(&advisory, &edited, service);
+        Ok((permit, guards, selectors, warnings))
     }).await;
-    let (_permit, _guards) = match admission {
+    let (_permit, _guards, selectors, warnings) = match admission {
         Ok(Ok(value)) => value,
         Ok(Err(e)) => return (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(),
         Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "Settings validation failed.").into_response(),
@@ -284,10 +377,12 @@ async fn save_settings(State(app): State<Shared>, Json(update): Json<SettingsUpd
             return (StatusCode::CONFLICT, "An application restarted during validation. Try saving again.").into_response();
         }
     }
-    if let Err(e) = apply_settings(state, candidate, &app.config_path, &app.history, app.mode) {
+    if let Err(e) = apply_settings(state, candidate, &app.config_path, &app.history, app.mode, selectors) {
         return (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response();
     }
-    Json(settings_view(&app, state)).into_response()
+    let mut view = settings_view(&app, state);
+    view.warnings = warnings;
+    Json(view).into_response()
 }
 
 fn tail_log(path: &Path) -> Response {
@@ -863,6 +958,7 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         .route("/api/desktop/browser-failure", post(report_browser_failure))
         .route("/api/quit", post(quit))
         .route("/api/processes/{id}/refresh", post(refresh_identity))
+        .route("/api/processes/{id}/child-candidates", post(child_candidates))
         .route("/api/processes/{id}/{action}", post(action))
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app.clone());
