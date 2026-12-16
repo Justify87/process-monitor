@@ -450,7 +450,12 @@ def main():
                 connection=second_row.locator("[data-connection]").first.get_attribute("data-connection")
                 rows=page.request.get(urllib.parse.urljoin(page.url,"/api/processes"),headers=headers).json()
                 sessions=page.request.get(urllib.parse.urljoin(page.url,"/api/console/sessions"),headers=headers).json()
-                print("Parallel terminal diagnostics:",json.dumps({"status":status,"connection":connection,
+                rendered=second_row.locator("[data-console=status]").get_attribute("data-rendered-bytes")
+                second_id=next(r["id"] for r in rows if r["name"]=="Parallel terminal")
+                captured=page.request.get(urllib.parse.urljoin(page.url,f"/api/processes/{second_id}/console/download"),headers=headers)
+                print("Parallel terminal diagnostics:",json.dumps({"status":status,"connection":connection,"rendered_bytes":rendered,
+                    "captured":captured.status,"captured_bytes":repr(captured.body()[:600]) if captured.ok else captured.text()[:200],
+                    "rows_text":second_row.locator(".xterm-rows").text_content()[:300],
                     "processes":[{k:r.get(k) for k in ("id","name","phase","root_pid","error")} for r in rows],
                     "sessions":[{k:x.get(k) for k in ("app_id","recording","bytes")} for x in sessions]}),flush=True)
                 raise
