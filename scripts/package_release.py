@@ -76,8 +76,11 @@ if notices!=expected_notices:raise SystemExit("Packaged license texts differ fro
 data=asset.read_bytes()
 if not data.startswith(b"MZ"): raise SystemExit("Not a Windows executable")
 (out/"SHA256SUMS.txt").write_bytes(f"{hashlib.sha256(data).hexdigest()}  {asset.name}\n".encode("ascii"))
-footprint=json.loads((root/"target"/"idle-footprint.json").read_text(encoding="utf-8"))
-if footprint["sha256"]!=tested["sha256"]:raise SystemExit("Idle measurements refer to another binary")
+# Release runs record the measured idle footprint of the exact tested binary.
+footprint=None
+if expected:
+    footprint=json.loads((root/"target"/"idle-footprint.json").read_text(encoding="utf-8"))
+    if footprint["sha256"]!=tested["sha256"]:raise SystemExit("Idle measurements refer to another binary")
 compiler=subprocess.check_output(["rustc","+stable","--version"],text=True).strip()
 (out/"build-info.json").write_text(json.dumps(dict(sha=os.environ["GITHUB_SHA"],tree=subprocess.check_output(["git","rev-parse","HEAD^{tree}"],cwd=root,text=True).strip(),arch="X64",os="Windows",version=version,cargo_inputs=input_hashes(root,version),rustc=compiler,tested_binary=tested,idle_footprint=footprint,run_id=os.environ.get("GITHUB_RUN_ID"),run_attempt=os.environ.get("GITHUB_RUN_ATTEMPT"),event=os.environ.get("GITHUB_EVENT_NAME"),runner_image=os.environ.get("ImageVersion"))),encoding="utf-8")
 with open(os.environ["GITHUB_OUTPUT"],"a",encoding="utf-8") as f: f.write(f"version={version}\n")

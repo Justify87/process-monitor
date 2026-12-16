@@ -4,8 +4,22 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
-    types: [ready_for_review]
+    # A PR is validated once it is ready: on Draft->Ready or when opened as
+    # ready (e.g. Dependabot). Draft creation and later pushes do not run.
+    types: [opened, ready_for_review]
+  # Development runs may narrow the Windows job to one step group; PR, main
+  # and release validation always run the full suite.
   workflow_dispatch:
+    inputs:
+      scope:
+        description: Windows step group (development evidence only)
+        type: choice
+        default: all
+        options: [all, unit, smoke, service, native, browser]
+      test_filter:
+        description: Optional cargo test name filter for the unit step
+        type: string
+        default: ''
   workflow_call:
     inputs:
       expected_version:
@@ -24,21 +38,25 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   release-logic:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Record checked-out candidate
+        shell: bash
+        run: echo "::notice title=Candidate::HEAD $(git rev-parse HEAD) parents $(git cat-file -p HEAD | sed -n 's/^parent //p' | tr '\n' ' ') tree $(git rev-parse 'HEAD^{tree}')"
       - name: Verify canonical derived icon (development tooling only)
         run: |
           python3 -m venv "$RUNNER_TEMP/icon-tools"
-          "$RUNNER_TEMP/icon-tools/bin/pip" install -r scripts/icon-requirements.txt
+          "$RUNNER_TEMP/icon-tools/bin/pip" install -q -r scripts/icon-requirements.txt
           "$RUNNER_TEMP/icon-tools/bin/python" scripts/generate_icon.py --check
       - name: Verify embedded terminal assets against pinned upstream release
         run: python3 scripts/verify_terminal_vendor.py
       - name: Release and resource regression tests (no GitHub writes)
-        run: python3 -m unittest discover -s scripts/tests -v
+        run: python3 -m unittest discover -s scripts/tests
       - name: Validate automatic version assignment against actual locked Cargo project
         run: |
           RELEASE_VERSION="$(python3 -c 'from pathlib import Path; from scripts.release import read_version, version; a,b,c=version(read_version(Path("."))); print(f"{a}.{b}.{c+1}")')"
@@ -46,8 +64,11 @@ jobs:
           python3 scripts/release.py apply-version
           cargo +stable metadata --locked --format-version 1 > /dev/null
   windows:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: windows-2025
-    timeout-minutes: 20
+    timeout-minutes: 15
+    env:
+      SCOPE: ${{ inputs.scope || 'all' }}
     defaults:
       run:
         shell: cmd
@@ -57,6 +78,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Record checked-out candidate
+        shell: bash
+        run: echo "::notice title=Candidate::HEAD $(git rev-parse HEAD) parents $(git cat-file -p HEAD | sed -n 's/^parent //p' | tr '\n' ' ') tree $(git rev-parse 'HEAD^{tree}') scope $SCOPE"
       - name: Rust toolchain
         run: rustup update stable --no-self-update
       - name: Assign selected release version
@@ -67,46 +91,63 @@ jobs:
       - name: Verify exact locked dependency notices
         run: python scripts/licenses.py
       - name: Unit and process-tree tests
-        run: cargo +stable test --locked
+        if: env.SCOPE == 'all' || env.SCOPE == 'unit'
+        shell: pwsh
+        env:
+          TEST_FILTER: ${{ inputs.test_filter }}
+        run: |
+          cargo +stable -q test --locked $env:TEST_FILTER
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Release build
-        run: cargo +stable build --release --locked
+        if: env.SCOPE != 'unit'
+        run: cargo +stable -q build --release --locked
       - name: Record tested binary identity
+        if: env.SCOPE == 'all'
         run: python scripts/package_release.py --record-tested-binary
       - name: HTTP and crash cleanup smoke
-        shell: cmd
+        if: env.SCOPE == 'all' || env.SCOPE == 'smoke'
         run: python scripts/smoke_test.py target/release/process-monitor.exe
       - name: Native Windows service smoke
-        shell: cmd
+        if: env.SCOPE == 'all' || env.SCOPE == 'service'
         run: python scripts/smoke_test.py target/release/process-monitor.exe --service
       - name: Dedicated service account and native SCM contract
-        run: cargo +stable test --locked dedicated_service_native_contract -- --ignored --nocapture
+        if: env.SCOPE == 'all' || env.SCOPE == 'service'
+        run: cargo +stable -q test --locked dedicated_service_native_contract -- --ignored --nocapture
       - name: Native desktop login registration and stored command
+        if: env.SCOPE == 'all' || env.SCOPE == 'smoke'
+        env:
+          EXPECTED_VERSION: ${{ inputs.expected_version }}
         run: python scripts/smoke_test.py target/release/process-monitor.exe --desktop-startup
       - name: Install browser test tooling (CI only)
+        if: env.SCOPE == 'all' || env.SCOPE == 'browser'
         run: |
-          python -m pip install playwright==1.65.3
-          python -m playwright install chromium --only-shell
+          python -m pip install -q playwright==1.65.3
+          python -m playwright install chromium --only-shell > NUL
       - name: Set up WinApp CLI (pinned Windows x64 archive)
+        if: env.SCOPE == 'all' || env.SCOPE == 'native'
         uses: microsoft/setup-WinAppCli@9288bd0729bd3f71e2ed1b9eb247dc91470b824e # v0.3.0
         with:
           version: v0.8.0
           sha256: 67a8e1d39421a5ef5309c7017327c6a70ea6215a0e56e47ec22a7e9ec3b914e6
       - name: Native desktop preconditions
+        if: env.SCOPE == 'all' || env.SCOPE == 'native'
         env:
           WINAPP_CLI_TELEMETRY_OPTOUT: '1'
         run: python scripts/native_desktop.py
       # Verify the original cold native browser launch before service activation
       # exercises the already-installed default browser in the UI scenario.
       - name: Native shell and tray product validation
+        if: env.SCOPE == 'all' || env.SCOPE == 'native'
         env:
           WINAPP_CLI_TELEMETRY_OPTOUT: '1'
         run: python scripts/native_surfaces.py target/release/process-monitor.exe
       - name: No-argument startup and real browser UI
+        if: env.SCOPE == 'all' || env.SCOPE == 'browser'
         env:
           WINAPP_CLI_TELEMETRY_OPTOUT: '1'
         run: python scripts/browser_smoke.py target/release/process-monitor.exe
       - name: Browser evidence
-        if: always()
+        if: always() && (env.SCOPE == 'all' || env.SCOPE == 'native' || env.SCOPE == 'browser')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: desktop-ui-evidence
@@ -132,7 +173,7 @@ jobs:
             service-dashboard-dark.png
           if-no-files-found: warn
       - name: Native desktop evidence
-        if: always()
+        if: always() && (env.SCOPE == 'all' || env.SCOPE == 'native' || env.SCOPE == 'browser')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: native-desktop-evidence
@@ -140,11 +181,13 @@ jobs:
           if-no-files-found: warn
       - name: Package and verify release assets
         id: package
+        if: env.SCOPE == 'all'
         shell: cmd
         env:
           EXPECTED_VERSION: ${{ inputs.expected_version }}
         run: python scripts/package_release.py
       - name: Upload verified package
+        if: env.SCOPE == 'all'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: process-monitor-windows-x64
