@@ -1,12 +1,18 @@
+# Rust build
 /target/
-/config.toml
-/config.error.log
-/logs/
-*.local.toml
 
+# Release packages (release.py, package_release.py)
 /dist/
 
+# Python
 __pycache__/
+/.venv/
 
+# Smoke and UI evidence, uploaded only as CI artifacts
 /desktop-*.png
+/service-*.png
+/terminal-replay-metrics.json
 /native-desktop-evidence/
+
+# Local Claude Code settings
+/.claude/settings.local.json
