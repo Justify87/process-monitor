@@ -44,7 +44,7 @@ jobs:
           persist-credentials: false
       - name: Record checked-out candidate
         shell: bash
-        run: echo "::notice title=Candidate::HEAD $(git rev-parse HEAD) parents $(git cat-file -p HEAD | sed -n 's/^parent //p' | tr '\n' ' ') tree $(git rev-parse 'HEAD^{tree}') scope ${SCOPE:-all}"
+        run: echo "::notice title=Candidate::HEAD $(git rev-parse HEAD) parents $(git cat-file -p HEAD | sed -n 's/^parent //p' | tr '\n' ' ') tree $(git rev-parse 'HEAD^{tree}')"
       - name: Verify canonical derived icon (development tooling only)
         run: |
           python3 -m venv "$RUNNER_TEMP/icon-tools"
@@ -76,7 +76,7 @@ jobs:
           persist-credentials: false
       - name: Record checked-out candidate
         shell: bash
-        run: echo "::notice title=Candidate::HEAD $(git rev-parse HEAD) parents $(git cat-file -p HEAD | sed -n 's/^parent //p' | tr '\n' ' ') tree $(git rev-parse 'HEAD^{tree}') scope ${SCOPE:-all}"
+        run: echo "::notice title=Candidate::HEAD $(git rev-parse HEAD) parents $(git cat-file -p HEAD | sed -n 's/^parent //p' | tr '\n' ' ') tree $(git rev-parse 'HEAD^{tree}') scope $SCOPE"
       - name: Rust toolchain
         run: rustup update stable --no-self-update
       - name: Assign selected release version
@@ -141,7 +141,7 @@ jobs:
           WINAPP_CLI_TELEMETRY_OPTOUT: '1'
         run: python scripts/browser_smoke.py target/release/process-monitor.exe
       - name: Browser evidence
-        if: always()
+        if: always() && (env.SCOPE == 'all' || env.SCOPE == 'native' || env.SCOPE == 'browser')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: desktop-ui-evidence
@@ -167,7 +167,7 @@ jobs:
             service-dashboard-dark.png
           if-no-files-found: warn
       - name: Native desktop evidence
-        if: always()
+        if: always() && (env.SCOPE == 'all' || env.SCOPE == 'native' || env.SCOPE == 'browser')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: native-desktop-evidence
