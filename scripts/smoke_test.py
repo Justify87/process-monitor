@@ -645,7 +645,11 @@ def smoke(exe):
         def app(id, program, cwd, args, retry):
             return dict(id=id, name=id, program=str(program), cwd=str(cwd), args=args, autostart=True, autorestart=retry)
         entries = [app("ping", system/"PING.EXE", system, ["-n","120","127.0.0.1"], True),
-                   app("listener", sys.executable, root, [str(script), str(listener_port)], False)]
+                   # The listener measures generation teardown handles below.
+                   # Opt out of instance discovery: the Windows WMI/RPC client
+                   # keeps its own self-trimming handle pool (bounded, run
+                   # 49830287893) that is unrelated to job/ConPTY cleanup.
+                   {**app("listener", sys.executable, root, [str(script), str(listener_port)], False),"allow_multiple_instances":True}]
         pause_script=root/"pause.cmd"
         pause_script.write_text("@echo off\necho CMD_PAUSE_READY\npause >nul\necho CMD_PAUSE_RETURNED\nping -n 120 127.0.0.1 >nul\n",encoding="ascii")
         input_script=root/"input.py"
