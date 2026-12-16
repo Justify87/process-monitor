@@ -525,8 +525,7 @@ pub fn prepare(source: &Path, source_config: Option<&Path>, sid: &str) -> Result
     let imported = if let Some(path) = source_config {
         let _guard = protected(path).context("service configuration import must be administrator-protected")?;
         let text = String::from_utf8(read_locked(path)?)?;
-        let mut candidate = crate::config::Config::parse(&text)?;
-        candidate.token = crate::config::random_token()?;
+        let candidate = crate::config::Config::parse(&text)?;
         candidate.validate_service_port()?;
         for entry in &candidate.process {
             let resolved = crate::launch::resolve(entry, true)?;

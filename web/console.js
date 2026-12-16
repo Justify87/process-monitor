@@ -10,7 +10,7 @@ function terminalAssets(){
   return consoleAssets;
 }
 export function cloneConsole(){return document.getElementById('console-template').content.firstElementChild.cloneNode(true);}
-export function createConsole(root,selection,visible,{el,notice,exclusive,nativeDownload,getToken}){
+export function createConsole(root,selection,visible,{el,notice,exclusive,nativeDownload,isLive}){
   const node=role=>root.querySelector('[data-console="'+role+'"]');
   const defaultFontSize=root.classList.contains('inline-console')?11:13;
   let consoleSession=null,terminalFontSize=defaultFontSize;
@@ -26,7 +26,7 @@ export function createConsole(root,selection,visible,{el,notice,exclusive,native
     node('search').value='';
     node('fullscreen').textContent='Full screen';
   }
-  function consoleVisible(){return visible()&&!root.hidden&&!!getToken()&&!document.hidden;}
+  function consoleVisible(){return visible()&&!root.hidden&&isLive()&&!document.hidden;}
   async function openConsole(){
     if(!consoleVisible()||consoleSession)return;
     const controller=new AbortController();
@@ -54,7 +54,7 @@ export function createConsole(root,selection,visible,{el,notice,exclusive,native
       }
       const endpoint=session.history?'/api/console/sessions/'+encodeURIComponent(session.history)+'/stream':'/api/processes/'+encodeURIComponent(session.id)+'/console';
       const res=await fetch(endpoint,{
-        headers:{Authorization:'Bearer '+getToken()},cache:'no-store',credentials:'omit',signal});
+        cache:'no-store',credentials:'omit',signal});
       if(!active())return;
       if(res.status===429)throw new Error('Three console viewers are already in use. Close another console, then reconnect.');
       if(!res.ok||!res.body)throw new Error('Console unavailable (HTTP '+res.status+')');

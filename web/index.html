@@ -3,16 +3,12 @@
 <body><main>
 <header class="app-header">
   <div class="brand"><img class="brand-mark" src="/process-monitor.svg" alt="" width="36" height="36"><div><h1>Process Monitor</h1></div></div>
-  <div class="session"><span id="connection" class="phase" data-state="neutral" role="status">Not connected</span><label class="theme-label" for="theme">Theme</label><select id="theme"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select><button id="logout" hidden>Lock</button></div>
+  <div class="session"><span id="connection" class="phase" data-state="neutral" role="status">Not connected</span><label class="theme-label" for="theme">Theme</label><select id="theme"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></div>
 </header>
 <p id="message" role="status" hidden></p>
 <p id="operation" role="status" hidden></p>
 <p id="log-warning" class="surface error" role="status" hidden></p>
 <p id="separate-session" class="surface" role="status" hidden>Separate desktop session: automatic application startup was skipped. This session uses a free port without changing your preference. Only start workloads that are not managed by the Windows service.</p>
-<section id="login" class="surface">
-  <h2>Unlock dashboard</h2><p class="muted">Open the EXE again or enter your local access token. A disconnected draft is retained until you explicitly discard it.</p>
-  <form id="login-form"><label for="token">Access token</label><div class="input-row"><input id="token" type="password" required autocomplete="off" spellcheck="false"><button class="primary" type="submit">Connect</button></div></form>
-</section>
 <div id="dashboard" class="workspace" hidden>
 <nav aria-label="Main navigation">
   <button id="show-processes" aria-current="page">Applications</button>
@@ -54,9 +50,12 @@
     <label id="manual-launch-setting" class="check" hidden><input id="open-dashboard-on-launch" type="checkbox">Open dashboard on manual launch</label>
     <label for="port">Preferred dashboard port</label><input id="port" type="number" min="0" max="65535" required>
     <p id="port-status" class="muted" role="status"></p>
+    <label class="check"><input id="network-access" type="checkbox">Allow access from the local network</label>
+    <p class="caution">Off by default. When on, every device that can reach this PC on your local network or VPN (for example Tailscale) has full control of Process Monitor without signing in, including adding and starting applications. Only enable it on networks you trust. Requires a fixed port; Windows asks once whether to allow access through its firewall.</p>
+    <div id="network-status" role="status" hidden><p class="muted">Open from another device:</p><ul id="network-addresses" class="path"></ul></div>
     <label class="check"><input id="debug" type="checkbox">Verbose diagnostics</label>
     <label for="terminal-retention">Terminal history budget (MiB)</label><input id="terminal-retention" type="number" min="16" max="1024" step="1" required>
-    <p class="muted note">The oldest inactive, unpinned sessions are reclaimed when space is needed. Each session retains at most 16 MiB. Port, diagnostic level, retention and launch preference changes apply on the next monitor start.</p>
+    <p class="muted note">The oldest inactive, unpinned sessions are reclaimed when space is needed. Each session retains at most 16 MiB. Port, network access, diagnostic level, retention and launch preference changes apply on the next monitor start.</p>
     <div class="form-actions"><span id="general-draft" class="muted" role="status"></span><button type="button" id="reload-settings">Discard / reload</button><button type="submit" class="primary">Save settings</button></div>
   </form>
   <section class="surface"><h3>Data location</h3><p id="config-location" class="path"></p></section>
@@ -81,8 +80,8 @@
     <div class="controls note"><button data-service="install-local" class="primary">Install with LocalService</button><button data-service="install-dedicated">Use dedicated account</button></div>
   </section>
   <section class="surface"><h3>Workload handover and access</h3>
-    <p>Stop the former supervisor and disable duplicate application startup before configuring the same applications in the service. Setup does not copy desktop workloads or access tokens. Service data remains after removal.</p>
-    <p class="muted note">Only authorized operators can access the protected configuration and service credential. Use its configured local port and token to unlock a separate service dashboard; ordinary desktop clients do not receive that token. Session 0 does not display a tray, file chooser or browser. Verify application, GPU and network access under the selected account.</p>
+    <p>Stop the former supervisor and disable duplicate application startup before configuring the same applications in the service. Setup does not copy desktop workloads. Service data remains after removal.</p>
+    <p class="muted note">The service dashboard is separate and uses the service's configured port; network access is set in its own settings. Windows shows no firewall prompt for services: an administrator allows the protected service EXE in Windows Defender Firewall. Session 0 does not display a tray, file chooser or browser. Verify application, GPU and network access under the selected account.</p>
   </section>
 </section>
 <section id="diagnostics-panel" hidden aria-labelledby="log-title">

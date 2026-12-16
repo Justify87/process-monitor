@@ -25,6 +25,8 @@ mod manager;
 #[cfg(windows)]
 mod web;
 #[cfg(windows)]
+mod network;
+#[cfg(windows)]
 mod service;
 #[cfg(windows)]
 mod tray;

@@ -12,11 +12,8 @@ use axum::{
 use std::{collections::HashMap, future::Future, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::Duration};
 
 struct App {
-    token: String,
-    session_token: String,
     active_port: u16,
-    host: String,
-    localhost: String,
+    network_active: bool,
     state: Mutex<Option<SettingsState>>,
     config_path: PathBuf,
     history: Arc<crate::history::History>,
@@ -44,6 +41,10 @@ struct Settings {
     config_path: PathBuf,
     log_path: PathBuf,
     active_port: u16,
+    network_access: bool,
+    network_active: bool,
+    // Dashboard URLs for other devices while network access is active.
+    addresses: Vec<String>,
     debug: bool,
     open_dashboard_on_launch: bool,
     stop_managed_on_exit: bool,
@@ -62,6 +63,8 @@ struct SettingsUpdate {
     instance: String,
     revision: u64,
     port: u16,
+    #[serde(default)]
+    network_access: Option<bool>,
     #[serde(default)]
     debug: bool,
     #[serde(default)]
@@ -86,25 +89,25 @@ impl Mode {
     fn separate(self) -> bool { matches!(self, Self::Desktop { separate: true }) }
 }
 
-fn same_token(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |diff, (x, y)| diff | (x ^ y)) == 0
+// No authentication: every client that reaches the listener has full
+// control. Websites must not gain it through the user's browser, so only
+// Host names that address this machine (DNS rebinding) are served and the
+// API accepts only same-origin requests. Static pages stay reachable from
+// links on other sites; they carry no data or control.
+fn allowed(headers: &axum::http::HeaderMap, port: u16, api: bool) -> bool {
+    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else { return false; };
+    if !api { return crate::network::host_allowed(host, port, || crate::network::local().ok()); }
+    let origin_ok = headers.get(header::ORIGIN).is_none_or(|v| v.to_str().ok()
+        .is_some_and(|v| v.strip_prefix("http://").is_some_and(|o| o.eq_ignore_ascii_case(host))));
+    let site_ok = headers.get("sec-fetch-site").is_none_or(|v| v == "same-origin" || v == "none");
+    origin_ok && site_ok && crate::network::host_allowed(host, port, || crate::network::local().ok())
 }
 
 async fn guard(State(app): State<Shared>, req: Request, next: Next) -> Response {
-    let host_ok = req.headers().get(header::HOST).and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v == app.host || v == app.localhost);
-    let origin_ok = req.headers().get(header::ORIGIN).is_none_or(|v| {
-        v.to_str().ok().is_some_and(|v| v == format!("http://{}", app.host) || v == format!("http://{}", app.localhost))
-    });
-    let mut response = if !host_ok || !origin_ok {
-        (StatusCode::FORBIDDEN, "local origin required").into_response()
-    } else if req.uri().path().starts_with("/api/") && !is_download_grant(&req) &&
-        !req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "))
-            .is_some_and(|v| same_token(v.as_bytes(), app.token.as_bytes()) || same_token(v.as_bytes(), app.session_token.as_bytes()))
-    {
-        (StatusCode::UNAUTHORIZED, "invalid or missing token").into_response()
-    } else {
+    let mut response = if allowed(req.headers(), app.active_port, req.uri().path().starts_with("/api/")) {
         next.run(req).await
+    } else {
+        (StatusCode::FORBIDDEN, "Access from this address or website is not allowed").into_response()
     };
     let h = response.headers_mut();
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -237,8 +240,13 @@ fn local_paths(launch: &crate::launch::ResolvedLaunch) -> bool {
 }
 
 fn settings_view(app: &App, state: &SettingsState) -> Settings {
+    let addresses = if !app.network_active { Vec::new() } else {
+        crate::network::local().map(|local| std::iter::once(local.hostname).map(|name| format!("http://{name}:{}/", app.active_port))
+            .chain(local.addresses.iter().map(|ip| format!("http://{ip}:{}/", app.active_port))).collect()).unwrap_or_default()
+    };
     Settings { instance: state.instance.clone(), revision: state.revision, port: state.config.port, config_path: app.config_path.clone(),
-        log_path: app.config_path.with_file_name("monitor.log"), active_port: app.active_port, debug: state.config.debug, open_dashboard_on_launch: state.config.open_dashboard_on_launch, stop_managed_on_exit: !app.mode.desktop() || state.config.stop_managed_on_exit, terminal_retention_mib: state.config.terminal_retention_mib, process: state.config.process.clone(),
+        log_path: app.config_path.with_file_name("monitor.log"), active_port: app.active_port,
+        network_access: state.config.network_access, network_active: app.network_active, addresses, debug: state.config.debug, open_dashboard_on_launch: state.config.open_dashboard_on_launch, stop_managed_on_exit: !app.mode.desktop() || state.config.stop_managed_on_exit, terminal_retention_mib: state.config.terminal_retention_mib, process: state.config.process.clone(),
         can_quit: app.mode.can_quit(), desktop: app.mode.desktop(), separate_desktop: app.mode.separate(), warnings: Vec::new() }
 }
 
@@ -250,7 +258,7 @@ async fn get_settings(State(app): State<Shared>) -> Response {
 
 fn settings_candidate(state: &SettingsState, update: SettingsUpdate, mode: Mode) -> Config {
     let service = mode == Mode::Service;
-    Config { port: update.port, token: state.config.token.clone(), debug: update.debug, open_dashboard_on_launch: if service { state.config.open_dashboard_on_launch } else { update.open_dashboard_on_launch.unwrap_or(state.config.open_dashboard_on_launch) }, stop_managed_on_exit: if mode.desktop() { update.stop_managed_on_exit.unwrap_or(state.config.stop_managed_on_exit) } else { state.config.stop_managed_on_exit }, terminal_retention_mib: update.terminal_retention_mib.unwrap_or(state.config.terminal_retention_mib), process: update.process }
+    Config { port: update.port, network_access: update.network_access.unwrap_or(state.config.network_access), _legacy_token: None, debug: update.debug, open_dashboard_on_launch: if service { state.config.open_dashboard_on_launch } else { update.open_dashboard_on_launch.unwrap_or(state.config.open_dashboard_on_launch) }, stop_managed_on_exit: if mode.desktop() { update.stop_managed_on_exit.unwrap_or(state.config.stop_managed_on_exit) } else { state.config.stop_managed_on_exit }, terminal_retention_mib: update.terminal_retention_mib.unwrap_or(state.config.terminal_retention_mib), process: update.process }
 }
 
 // Only execution-relevant changes require re-admission of a retained service
@@ -324,8 +332,9 @@ async fn save_settings(State(app): State<Shared>, Json(update): Json<SettingsUpd
         if service && update.port == 0 {
             return (StatusCode::BAD_REQUEST, "Windows service requires a fixed nonzero dashboard port.").into_response();
         }
-        let check_port = update.port != 0 && update.port != state.config.port && update.port != app.active_port;
         let candidate = settings_candidate(state, update, app.mode);
+        let check_port = candidate.port != 0 && candidate.port != app.active_port
+            && (candidate.port != state.config.port || candidate.network_access != state.config.network_access);
         if let Err(e) = candidate.validate() { return (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(); }
         let changed: Vec<_> = candidate.process.iter().filter(|p| !state.config.process.iter().any(|old|
             if service { same_workload(old, p) } else { old == *p })).cloned().collect();
@@ -337,13 +346,13 @@ async fn save_settings(State(app): State<Shared>, Json(update): Json<SettingsUpd
         let edited: Vec<_> = candidate.process.iter().filter(|p| !state.config.process.contains(p)).map(|p| p.id.clone()).collect();
         (candidate, changed, generations, check_port, profiles, edited)
     };
-    let port = candidate.port;
+    let (port, network) = (candidate.port, candidate.network_access);
     // Keep the sole admission permit even if the request disconnects. Native
     // path checks run outside the shared state lock and HTTP executor.
     let advisory = candidate.clone();
     let admission = tokio::task::spawn_blocking(move || -> Result<_> {
         if check_port {
-            anyhow::ensure!(std::net::TcpListener::bind(("127.0.0.1", port)).is_ok(),
+            anyhow::ensure!(std::net::TcpListener::bind((listen_address(network), port)).is_ok(),
                 "The selected port is already in use. Choose another.");
         }
         let mut guards = Vec::new();
@@ -636,11 +645,6 @@ async fn console_download(State(app): State<Shared>, RoutePath(id): RoutePath<St
     }
 }
 struct DownloadGrant { download: DownloadFile, expires: std::time::Instant }
-fn is_download_grant(req: &Request) -> bool {
-    req.method() == axum::http::Method::GET &&
-        req.uri().path().strip_prefix("/api/console/grant/").is_some_and(|s|
-            s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
-}
 #[derive(Serialize)]
 struct GrantView { url: String }
 fn grant(app: &App, download: DownloadFile) -> Response {
@@ -891,6 +895,10 @@ async fn quit(State(app): State<Shared>, axum::extract::Query(expected): axum::e
     (StatusCode::ACCEPTED, Json(true)).into_response()
 }
 
+fn listen_address(network: bool) -> std::net::Ipv4Addr {
+    if network { std::net::Ipv4Addr::UNSPECIFIED } else { std::net::Ipv4Addr::LOCALHOST }
+}
+
 pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shutdown: impl Future<Output = ()>, ready: impl FnOnce(&str, bool) -> Result<()>, stopping: impl FnOnce() -> Result<()>, picker: Option<crate::picker::Client>, mode: Mode) -> Result<()> {
     let interactive = mode.can_quit();
     let mut quit_rx = stop.subscribe();
@@ -904,12 +912,14 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
     if !interactive {
         config.validate_service_port()?;
     }
+    // A separate desktop session always uses a free loopback port.
+    let network_active = config.network_access && !mode.separate();
     let requested_port = if mode.separate() { 0 } else { config.port };
-    let listener = match tokio::net::TcpListener::bind(("127.0.0.1", requested_port)).await {
+    let listener = match tokio::net::TcpListener::bind((listen_address(network_active), requested_port)).await {
         Ok(listener) => listener,
         // Windows exclusive/reserved port conflicts may appear as WSAEACCES.
-        // Only a desktop preference can fall back; never rewrite it on disk.
-        Err(e) if interactive && config.port != 0 && (e.kind() == std::io::ErrorKind::AddrInUse || e.raw_os_error() == Some(10013)) => {
+        // Only a loopback desktop preference can fall back; never rewrite it on disk.
+        Err(e) if interactive && !network_active && config.port != 0 && (e.kind() == std::io::ErrorKind::AddrInUse || e.raw_os_error() == Some(10013)) => {
             tracing::warn!(preferred_port = config.port, error = %e, "preferred dashboard port unavailable; using automatic port for this session");
             tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.context("find available local port")?
         }
@@ -920,11 +930,11 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         config.save(config_path)?;
         tracing::info!("created initial configuration");
     }
-    let host = format!("127.0.0.1:{active_port}");
-    // The automatic browser credential expires with this monitor instance.
-    let session_token = crate::config::random_token()?;
-    let url = format!("http://{host}/#{session_token}");
-    let desktop_exit = if mode.desktop() { Some(crate::desktop_session::ExitEvent::create(&session_token)?) } else { None };
+    // The fragment identifies this monitor instance to its own tray (desktop
+    // exit event); it is not a dashboard credential.
+    let instance = crate::config::random_token()?;
+    let url = format!("http://127.0.0.1:{active_port}/#{instance}");
+    let desktop_exit = if mode.desktop() { Some(crate::desktop_session::ExitEvent::create(&instance)?) } else { None };
     let reservations = Arc::new(Reservations::default());
     let entries = config.process.iter().cloned().map(|p| {
         let entry = if mode.separate() { Entry::new_idle(p, history.clone()) }
@@ -934,11 +944,8 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
     if mode.separate() { tracing::info!("Separate desktop session: automatic workload startup suppressed"); }
     let open_dashboard_on_launch = config.open_dashboard_on_launch;
     let app = Arc::new(App {
-        token: config.token.clone(),
-        session_token,
         active_port,
-        host,
-        localhost: format!("localhost:{active_port}"),
+        network_active,
         state: Mutex::new(Some(SettingsState { config, revision: 0, instance: crate::config::random_token()?, entries, reservations })),
         config_path: config_path.to_owned(),
         history,
@@ -990,7 +997,7 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app.clone());
     // Serve on the existing runtime before publishing readiness or launching
-    // the browser. Confirm an actual authenticated HTTP exchange over TCP.
+    // the browser. Confirm an actual HTTP exchange over TCP.
     let mut server_stop = stop.subscribe();
     let mut server = tokio::spawn(async move {
         axum::serve(listener, router).with_graceful_shutdown(async move {
@@ -1014,7 +1021,7 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         }
         return Err(error);
     }
-    tracing::info!(host = %app.host, "dashboard ready");
+    tracing::info!(port = app.active_port, network = app.network_active, "dashboard ready");
     let mut interval = tokio::time::interval(Duration::from_millis(500));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     tokio::pin!(shutdown);
@@ -1123,12 +1130,11 @@ async fn confirm_ready(app: &App) -> Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", app.active_port)).await?;
-        let request = format!("GET /api/settings HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
-            app.host, app.session_token);
+        let request = format!("GET /api/settings HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", app.active_port);
         stream.write_all(request.as_bytes()).await?;
         let mut response = Vec::new();
         (&mut stream).take(4096).read_to_end(&mut response).await?;
-        anyhow::ensure!(response.starts_with(b"HTTP/1.1 200 "), "dashboard readiness authentication failed");
+        anyhow::ensure!(response.starts_with(b"HTTP/1.1 200 "), "dashboard readiness check failed");
         Ok::<(), anyhow::Error>(())
     }).await.context("dashboard readiness timed out")??;
     Ok(())
@@ -1159,10 +1165,25 @@ async fn shutdown_entries(entries: &mut [Entry]) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
-    fn compares_tokens() {
-        assert!(same_token(b"abc", b"abc"));
-        assert!(!same_token(b"abc", b"abd"));
-        assert!(!same_token(b"abc", b"abcd"));
+    fn rejects_foreign_hosts_and_cross_origin_requests() {
+        let headers = |pairs: &[(&'static str, &'static str)]| {
+            let mut map = axum::http::HeaderMap::new();
+            for (name, value) in pairs { map.insert(*name, HeaderValue::from_static(value)); }
+            map
+        };
+        assert!(allowed(&headers(&[("host", "127.0.0.1:8787")]), 8787, true));
+        assert!(allowed(&headers(&[("host", "192.168.1.20:8787"), ("origin", "http://192.168.1.20:8787"), ("sec-fetch-site", "same-origin")]), 8787, true));
+        assert!(allowed(&headers(&[("host", "localhost:8787"), ("sec-fetch-site", "none")]), 8787, true));
+        assert!(!allowed(&headers(&[]), 8787, true));
+        assert!(!allowed(&headers(&[("host", "127.0.0.1:8787"), ("origin", "http://evil.example")]), 8787, true));
+        assert!(!allowed(&headers(&[("host", "127.0.0.1:8787"), ("origin", "null")]), 8787, true));
+        assert!(!allowed(&headers(&[("host", "127.0.0.1:8787"), ("origin", "https://127.0.0.1:8787")]), 8787, true));
+        assert!(!allowed(&headers(&[("host", "127.0.0.1:8787"), ("sec-fetch-site", "cross-site")]), 8787, true));
+        assert!(!allowed(&headers(&[("host", "127.0.0.1:8787"), ("sec-fetch-site", "same-site")]), 8787, true));
+        assert!(!allowed(&headers(&[("host", "rebound.invalid:8787")]), 8787, true));
+        // A link from another site may open the page, never use the API.
+        assert!(allowed(&headers(&[("host", "127.0.0.1:8787"), ("sec-fetch-site", "cross-site")]), 8787, false));
+        assert!(!allowed(&headers(&[("host", "rebound.invalid:8787")]), 8787, false));
     }
 }
 

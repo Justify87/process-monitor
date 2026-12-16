@@ -70,7 +70,7 @@ Use one small coherent set of original or appropriately licensed SVG icons, 24x2
 | Start / Stop / Restart | play triangle / square / circular restart arrow |
 | Add / Edit / Remove | plus / pencil / trash |
 | Browse / Open folder / Copy | folder / folder-open / overlapping sheets |
-| Lock / Exit / Back / Refresh | conventional lock / exit / back / refresh |
+| Exit / Back / Refresh | conventional exit / back / refresh |
 | Running / Stopped / Exited / Stopping | check / square / neutral terminal state / progress indicator with label |
 | Restart scheduled / Failed / Unknown | clock / alert / question or warning |
 | Connection / Recovery enabled | actual connection indicator / recovery capability with text |
@@ -82,14 +82,14 @@ One restrained optional illustration for the empty applications state: indigo br
 
 ## 6. UI composition and actual state semantics
 
-A compact header, horizontal wrapping navigation and workspace shell; authenticated navigation stays available across all main panels, editor belongs to Applications, active item uses aria-current and visible indication. Main content headings and semantic landmarks, clear page actions; lock/disconnect and global notices remain visible. Login is a focused branded unlock form, not a marketing screen. Use one prominent primary action per region; destructive operations are labelled and visually secondary/destructive, with existing confirmations. Preserve all capability-based visibility and service/desktop distinctions.
+A compact header, horizontal wrapping navigation and workspace shell; navigation stays available across all main panels, editor belongs to Applications, active item uses aria-current and visible indication. Main content headings and semantic landmarks, clear page actions; connection state and global notices remain visible. The dashboard opens directly without a sign-in screen. Use one prominent primary action per region; destructive operations are labelled and visually secondary/destructive, with existing confirmations. Preserve all capability-based visibility and service/desktop distinctions.
 
 | Surface | Required design treatment |
 | --- | --- |
-| Unlock / reconnect | shared lockup, explicit token field and connection feedback; preserve draft handling; no token in screenshots |
+| Reconnect | connection feedback; preserve draft handling |
 | Applications | actual three counters (Running, Configured, Needs attention), readable process cards with name, status, PID/tree count, uptime/exit/recovery fields currently provided, direct contextual controls, real empty/loading/error states |
 | Add/edit application | focused form grouped by identity, paths, script runtime (scripts only), arguments, optional process-local environment overrides (desktop/foreground only, no credentials), managed-app startup, restart policy select, instance protection and optional child process; labels, help, field validation, browse controls, visible draft/save/discard states. A running entry opens with only the child process section enabled and an explanatory note |
-| General settings | separate sign-in startup, dashboard/logging and data-location sections; real observed registration and immediate/restart effects; desktop-only saved exit preference with truthful confirmations, background supervision explanation and keep-running default |
+| General settings | separate sign-in startup, dashboard/logging and data-location sections; network access switch with a plain full-control caution and the reachable addresses while active; real observed registration and immediate/restart effects; desktop-only saved exit preference with truthful confirmations, background supervision explanation and keep-running default |
 | Windows Service | observed SCM state/account/start type/path, setup guidance, explicit privileged boundary, current mode restrictions, workload handover and errors; no fake credentials field or custom elevation flow |
 | Diagnostics | readable actual monitor logs, refresh/copy/open-data, path and retention text; expanded application rows and retained-session history reuse one embedded xterm.js component with independent viewer lifecycles; Console uses a restrained dark technical surface with distinct process, connection, session and recording states; current/latest versus explicit retained session, including removed applications; fixed native cell geometry with xterm-owned vertical scrolling and horizontal overflow, smaller default inline font (11px, independently adjustable), direct follow/pause, fullscreen and reconnect, native expandable Tools containing displayed-row search, copy, zoom and native download; explicit partial/unavailable indicators and separate original legacy-file export; read-only input boundary, lazy rendering and no live subscription when hidden |
 | About | product name/identity, actual version, MIT and locked third-party notices, accessible expandable license content |

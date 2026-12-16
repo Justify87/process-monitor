@@ -167,7 +167,6 @@ jobs:
           path: |
             desktop-smoke.png
             desktop-dashboard-dark.png
-            desktop-unlock.png
             desktop-empty.png
             desktop-settings.png
             desktop-general.png

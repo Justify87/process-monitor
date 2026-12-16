@@ -29,7 +29,6 @@ const glyphs={
   add:'<path d="M12 5v14M5 12h14"/>',
   folder:'<path d="M3 6h7l2 3h9v12H3z"/>',
   copy:'<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 5V4H4v12h1"/>',
-  lock:'<rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/>',
   exit:'<path d="M11 4H4v16h7M9 12h12m-5-5 5 5-5 5"/>',
   back:'<path d="m10 5-7 7 7 7M3 12h18"/>',
   check:'<path d="m5 12 4 4L19 6"/>',
@@ -48,14 +47,14 @@ function icon(name){
 }
 function withIcon(node,name){node.prepend(icon(name));return node;}
 const phaseIcons={starting:'wait',running:'check',stopped:'stop',stopping:'wait',restart_wait:'wait',exited:'exited',failed:'alert',unknown:'unknown'};
-for(const [id,name] of Object.entries({'show-processes':'apps','show-settings':'settings','show-service':'service','show-diagnostics':'logs','show-about':'info','quit':'exit','logout':'lock','add-process':'add','cancel-editor':'back','reload-editor':'restart','reload-settings':'restart','refresh-service':'restart','monitor-log':'logs','refresh-log':'restart','copy-log':'copy','open-data':'folder'}))withIcon($(id),name);
+for(const [id,name] of Object.entries({'show-processes':'apps','show-settings':'settings','show-service':'service','show-diagnostics':'logs','show-about':'info','quit':'exit','add-process':'add','cancel-editor':'back','reload-editor':'restart','reload-settings':'restart','refresh-service':'restart','monitor-log':'logs','refresh-log':'restart','copy-log':'copy','open-data':'folder'}))withIcon($(id),name);
 for(const button of document.querySelectorAll('[data-service]')){
   const name={start:'start',stop:'stop',automatic:'settings',manual:'settings',remove:'remove','install-local':'add','install-dedicated':'add'}[button.dataset.service];
   if(name)withIcon(button,name);
 }
 function connection(text,state){$('connection').textContent=text;$('connection').dataset.state=state;}
 const phases = {starting:'Starting',running:'Running', stopped:'Stopped', stopping:'Stopping', restart_wait:'Restart scheduled', exited:'Exited', failed:'Failed', unknown:'Unknown'};
-let token='', panel='process', base=null, editorId=null, selectedHistory=null;
+let live=false, panel='process', base=null, editorId=null, selectedHistory=null;
 const applicationRows=new Map();
 let generalDirty=false, editorDirty=false, startupDirty=false, startupAvailable=false;
 let busy=false, generation=0, timer, refreshing=false, pickerPending=false, closing=false;
@@ -64,31 +63,26 @@ const el=(tag,text,cls)=>{const n=document.createElement(tag);if(text!==undefine
 function notice(text,kind='info'){
   $('message').textContent=text;$('message').dataset.kind=kind;$('message').hidden=!text;
 }
-function remember(value){
-  if(token!==value)closeAllConsoles(true);
-  token=value;try{if(value)sessionStorage.setItem('pm-token',value);else sessionStorage.removeItem('pm-token');}catch{}
-}
 class HttpError extends Error{constructor(status,text){super(text||'HTTP '+status);this.status=status;}}
-async function request(path,method='GET',body,signal=AbortSignal.timeout(8000),credential=token){
-  const res=await fetch(path,{method,headers:{Authorization:'Bearer '+credential,...(body===undefined?{}:{'Content-Type':'application/json'})},body:body===undefined?undefined:JSON.stringify(body),cache:'no-store',credentials:'omit',signal});
-  if(!res.ok)throw new HttpError(res.status,res.status===401?'Access expired or invalid. Reconnect to retain your draft.':await res.text());
+async function request(path,method='GET',body,signal=AbortSignal.timeout(8000)){
+  const res=await fetch(path,{method,headers:body===undefined?{}:{'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body),cache:'no-store',credentials:'omit',signal});
+  if(!res.ok)throw new HttpError(res.status,await res.text());
   return res.json();
 }
 function connected(){
-  connection('Connected','connected');$('login').hidden=true;$('dashboard').hidden=false;$('logout').hidden=false;resumeConsoles();
+  connection('Connected','connected');$('dashboard').hidden=false;resumeConsoles();
 }
 function disconnected(error){
   // Keep the detached rows (and their expansion intent) across transient
   // failures. No renderer or stream survives disconnection.
   closeAllConsoles();
   connection('Disconnected','warning');
-  if(error?.status===401){remember('');applicationRows.clear();$('login').hidden=false;$('dashboard').hidden=true;$('separate-session').hidden=true;}
   $('processes').replaceChildren(el('p','Status unavailable. Reconnect or wait for the monitor.','empty'));
   for(const id of ['running','total','attention'])$(id).textContent='—';
 }
 function schedule(){
   clearTimeout(timer);
-  if(token&&!busy&&!closing)timer=setTimeout(refresh,2000);
+  if(live&&!busy&&!closing)timer=setTimeout(refresh,2000);
 }
 function reportDraft(){
   $('editor-draft').textContent=editorDirty?'Unsaved application changes':'No unsaved changes';
@@ -117,12 +111,12 @@ async function exclusive(label,work){
   if(busy||closing)return;
   busy=true;generation++;clearTimeout(timer);
   const focus=document.activeElement;
-  $('dashboard').inert=true;$('login').inert=true;$('logout').disabled=true;
+  $('dashboard').inert=true;
   $('operation').textContent=label;$('operation').hidden=false;
   try{await work();}
-  catch(e){if(e.status===401)disconnected(e);notice(e.message||String(e),'error');}
+  catch(e){notice(e.message||String(e),'error');}
   finally{
-    busy=false;$('dashboard').inert=false;$('login').inert=false;$('logout').disabled=false;
+    busy=false;$('dashboard').inert=false;
     $('operation').hidden=true;
     reportDraft();
     if(focus?.isConnected&&focus.getClientRects().length)focus.focus({preventScroll:true});
@@ -144,7 +138,7 @@ function createApplicationRow(id){
   let viewer=null,terminalLabel='';
   function close(){if(viewer){viewer.close();viewer=null;root.replaceChildren();}}
   function open(){
-    if(!row.isConnected||root.hidden||panel!=='process'||!token||closing||document.hidden||$('dashboard').hidden||$('connection').dataset.state!=='connected')return;
+    if(!row.isConnected||root.hidden||panel!=='process'||!live||closing||document.hidden||$('dashboard').hidden||$('connection').dataset.state!=='connected')return;
     if(!viewer){
       const view=cloneConsole();view.hidden=false;view.classList.add('inline-console');
       root.append(view);
@@ -243,7 +237,7 @@ function render(items){
   for(let i=0;i<rows.length;i++)if(container.children[i]!==rows[i])container.insertBefore(rows[i],container.children[i]||null);
 }
 async function refresh(){
-  if(!token||busy||closing)return;
+  if(!live||busy||closing)return;
   if(refreshing){schedule();return;}
   const epoch=generation;refreshing=true;
   try{
@@ -256,23 +250,17 @@ async function refresh(){
   }catch(e){if(epoch===generation&&!busy&&!closing){disconnected(e);notice(e.message,'error');}}
   finally{refreshing=false;schedule();}
 }
-async function connect(value,initial=null){
+async function connect(initial=null){
+  live=true;
   await exclusive('Connecting…',async()=>{
-    const s=await request('/api/settings','GET',undefined,undefined,value);
-    const rows=await request('/api/processes','GET',undefined,undefined,value);
-    remember(value);canQuit(s);render(rows);connected();
+    const s=await request('/api/settings');
+    const rows=await request('/api/processes');
+    canQuit(s);render(rows);connected();
     $('separate-session').hidden=!s.separate_desktop;
     notice('Connected.');
     if(['settings','service','diagnostics','about'].includes(initial))await loadView(initial);
   });
 }
-$('login-form').onsubmit=e=>{e.preventDefault();const value=$('token').value.trim();$('token').value='';connect(value);};
-$('logout').onclick=()=>{
-  if(busy||!mayLeave())return;
-  generation++;clearTimeout(timer);remember('');clearDraft();showPanel('process');
-  applicationRows.clear();$('processes').replaceChildren();$('diagnostic-log').textContent='';$('log-warning').hidden=true;
-  $('login').hidden=false;$('dashboard').hidden=true;$('logout').hidden=true;$('separate-session').hidden=true;connection('Not connected','neutral');notice('');
-};
 function unquote(s){return s.length>=2&&s.startsWith('"')&&s.endsWith('"')?s.slice(1,-1):s;}
 function parentDirectory(s){
   const path=unquote(s.trim()),end=Math.max(path.lastIndexOf('\\'),path.lastIndexOf('/'));
@@ -473,7 +461,7 @@ function readEditor(){
   if(/\.(bat|cmd)$/i.test(value.program)&&value.args.length)throw new Error('Batch files require an empty argument list.');
   return value;
 }
-const payload=(s,process=s.process,port=s.port,debug=s.debug,terminal_retention_mib=s.terminal_retention_mib,open_dashboard_on_launch=s.open_dashboard_on_launch,stop_managed_on_exit=s.desktop?s.stop_managed_on_exit:undefined)=>({instance:s.instance,revision:s.revision,port,debug,terminal_retention_mib,open_dashboard_on_launch,stop_managed_on_exit,process});
+const payload=(s,process=s.process,port=s.port,debug=s.debug,terminal_retention_mib=s.terminal_retention_mib,open_dashboard_on_launch=s.open_dashboard_on_launch,stop_managed_on_exit=s.desktop?s.stop_managed_on_exit:undefined,network_access=s.network_access)=>({instance:s.instance,revision:s.revision,port,network_access,debug,terminal_retention_mib,open_dashboard_on_launch,stop_managed_on_exit,process});
 let editorRunning=false;
 // A stable running generation may change only its child profile.
 async function isRunning(id){
@@ -533,7 +521,7 @@ function renderStartup(s){
 }
 function renderGeneral(s,startup,error){
   clearDraft();base=s;canQuit(s);
-  $('port').value=s.port;$('port').min=s.can_quit?'0':'1';$('debug').checked=s.debug;$('terminal-retention').value=s.terminal_retention_mib;
+  $('port').value=s.port;$('port').min=s.can_quit?'0':'1';$('network-access').checked=s.network_access;$('debug').checked=s.debug;$('terminal-retention').value=s.terminal_retention_mib;
   $('manual-launch-setting').hidden=!s.desktop;
   $('exit-policy-setting').hidden=!s.desktop;
   $('exit-policy-help').hidden=!s.desktop;
@@ -549,14 +537,19 @@ function renderGeneral(s,startup,error){
   showPanel('settings');
 }
 function portStatus(s){
-  $('port-status').textContent='Active endpoint: http://127.0.0.1:'+s.active_port+' · '+(s.separate_desktop?'Separate session · saved preference '+(s.port||'Automatic'):s.port===0?'Automatic port':s.port===s.active_port?'Fixed port':'Preferred port '+s.port+' unavailable at startup or not yet applied.');
+  $('network-status').hidden=!s.network_active;
+  $('network-addresses').replaceChildren(...s.addresses.map(url=>el('li',url)));
+  const network=s.network_active?' · Network access on':s.network_access?' · '+(s.separate_desktop?'Network access is not used by separate sessions':'Network access applies after restart'):'';
+  $('port-status').textContent='Active endpoint: http://127.0.0.1:'+s.active_port+' · '+(s.separate_desktop?'Separate session · saved preference '+(s.port||'Automatic'):s.port===0?'Automatic port':s.port===s.active_port?'Fixed port':'Preferred port '+s.port+' unavailable at startup or not yet applied.')+network;
 }
 $('settings-form').oninput=()=>{generalDirty=true;reportDraft();};
+// Network access needs a fixed port: suggest the current one.
+$('network-access').onchange=()=>{if($('network-access').checked&&Number($('port').value)===0)$('port').value=base.active_port;};
 $('settings-form').onsubmit=e=>{
   e.preventDefault();
   exclusive('Saving preferences…',async()=>{
-    const s=await request('/api/settings','PUT',payload(base,base.process,Number($('port').value),$('debug').checked,Number($('terminal-retention').value),$('open-dashboard-on-launch').checked,base.desktop?$('stop-managed-on-exit').checked:undefined));
-    base=s;generalDirty=false;portStatus(s);notice('Settings saved. Port, diagnostic level, terminal retention and launch preference apply after restart.','success');
+    const s=await request('/api/settings','PUT',payload(base,base.process,Number($('port').value),$('debug').checked,Number($('terminal-retention').value),$('open-dashboard-on-launch').checked,base.desktop?$('stop-managed-on-exit').checked:undefined,$('network-access').checked));
+    base=s;generalDirty=false;portStatus(s);notice('Settings saved. Port, network access, diagnostic level, terminal retention and launch preference apply after restart.','success');
   });
 };
 $('startup-enabled').onchange=()=>{
@@ -642,7 +635,7 @@ async function navigate(name,force=false){
 
 async function nativeDownload(endpoint,name){
   if(!confirm('Download the original raw file? Application output may contain passwords or other sensitive information.'))return;
-  const res=await fetch(endpoint,{method:'POST',headers:{Authorization:'Bearer '+token},cache:'no-store',credentials:'omit'});
+  const res=await fetch(endpoint,{method:'POST',cache:'no-store',credentials:'omit'});
   if(res.status===429)throw new Error('Another export is in progress. Finish it or retry after its grant expires.');
   if(!res.ok)throw new Error('Transcript unavailable (HTTP '+res.status+')');
   if(res.status===204){notice('No transcript yet.');return;}
@@ -651,7 +644,7 @@ async function nativeDownload(endpoint,name){
   const a=el('a');a.href=url;a.download=name;a.click();
 }
 
-const consoleDependencies={el,notice,exclusive,nativeDownload,getToken:()=>token};
+const consoleDependencies={el,notice,exclusive,nativeDownload,isLive:()=>live};
 const historyRoot=cloneConsole();
 historyRoot.id='console-view';
 // Stable diagnostics selectors are retained for accessibility and existing tests.
@@ -722,13 +715,11 @@ $('quit').onclick=()=>{
     const s=await request('/api/settings');
     const stop=s.stop_managed_on_exit;
     if(!confirm((stop?'Exit Process Monitor and stop all managed applications?':'Exit Process Monitor? Managed applications will keep running in the background.')+(dirty()?' Unsaved changes will be discarded.':'')))return;
-    await request('/api/quit?stop_managed_on_exit='+stop,'POST');closing=true;clearDraft();remember('');$('dashboard').hidden=true;$('logout').hidden=true;$('login').hidden=true;$('separate-session').hidden=true;
+    await request('/api/quit?stop_managed_on_exit='+stop,'POST');closing=true;live=false;closeAllConsoles(true);clearDraft();$('dashboard').hidden=true;$('separate-session').hidden=true;
     connection('Exit requested','warning');notice(stop?'Exit requested. Process Monitor will stop its managed applications and exit.':'Exit requested. Active applications remain supervised in the background. Open the EXE again to reconnect.');
   });
 };
 window.addEventListener('beforeunload',event=>{if(dirty()||busy||pickerPending){event.preventDefault();event.returnValue='';}});
-const initialView=new URLSearchParams(location.search).get('view'),fragment=location.hash.slice(1);
+const initialView=new URLSearchParams(location.search).get('view');
 if(location.hash||location.search)history.replaceState(null,'',location.pathname+(['settings','service','diagnostics','about'].includes(initialView)?'?view='+initialView:''));
-let credential=/^[0-9a-f]{64}$/i.test(fragment)?fragment:'';
-if(!credential){try{credential=sessionStorage.getItem('pm-token')||'';}catch{}}
-if(credential)connect(credential,initialView);
+connect(initialView);

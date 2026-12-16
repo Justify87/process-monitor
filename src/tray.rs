@@ -385,7 +385,7 @@ pub fn run(config: PathBuf, launch_override: Option<bool>, separate: bool) -> Re
     })?;
     let result = (|| -> Result<()> {
         // The exclusive tray lock also publishes attachment readiness. This is
-        // separate from the supervisor's authenticated listener identity.
+        // separate from the supervisor's listener identity.
         use std::io::Write;
         let mut record = &tray_lock;
         writeln!(record, "{}", std::process::id())?;

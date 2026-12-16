@@ -375,7 +375,7 @@ def recovery_case(exe):
             return record[0].split("#")[0].rstrip("/")
         endpoint=until(ready,"recovered monitor endpoint unavailable")
         current=tomllib.loads(config.read_text(encoding="utf-8"))
-        require(current["port"]==0 and len(current["token"])==64 and not current.get("process"),
+        require(current["port"]==0 and "token" not in current and not current.get("process"),
                 "recovery did not create clean configuration")
         backups=list(root.glob("config.invalid-*.toml"))
         require(len(backups)==2 and all(b.read_bytes()==original for b in backups),"backup data changed")
@@ -383,8 +383,7 @@ def recovery_case(exe):
         # visible native confirmation; do not click Yes/No after requesting it.
         tray_action(process.pid,lambda:process.poll() is None,"shutdown-modal","Exit Process Monitor")
         modal=dialog("shutdown-modal-before","Process Monitor")
-        req=urllib.request.Request(endpoint+"/api/quit",method="POST",
-            headers={"Authorization":"Bearer "+current["token"]})
+        req=urllib.request.Request(endpoint+"/api/quit",method="POST")
         with urllib.request.urlopen(req,timeout=4) as response:
             require(response.status==202,"recovered monitor rejected shutdown")
         require(process.wait(timeout=15)==0,"recovered monitor shutdown blocked by native modal")
@@ -406,7 +405,7 @@ def recovery_case(exe):
         suspended_thread=None
         try:
             def api(path,method="GET",body=None,timeout=4):
-                headers={"Authorization":"Bearer "+current["token"]}
+                headers={}
                 if body is not None: headers["Content-Type"]="application/json"
                 req=urllib.request.Request(endpoint+path,method=method,headers=headers,
                     data=None if body is None else json.dumps(body).encode())
@@ -490,7 +489,7 @@ def recovery_case(exe):
             port=urllib.parse.urlsplit(endpoint).port
             with socket.create_connection(("127.0.0.1",port),timeout=4) as connection:
                 request=(f"POST /api/picker/file HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
-                         f"Authorization: Bearer {current['token']}\r\nContent-Length: 0\r\n\r\n")
+                         f"Content-Length: 0\r\n\r\n")
                 connection.sendall(request.encode("ascii"))
                 picker=until(picker_window,"aborted HTTP fixture did not open picker")
                 picker_handle=retained_picker(picker,owner_pid)
@@ -1075,8 +1074,7 @@ def shell_case(exe, saved_config=None, manual_open=False, mode=None):
         # The full tray/Explorer/keyboard suite runs once. Other preference
         # combinations exercise the real startup and normal API shutdown.
         if not first_launch:
-            req = urllib.request.Request(f"http://127.0.0.1:{port}/api/quit", method="POST",
-                                         headers={"Authorization":"Bearer "+config["token"]})
+            req = urllib.request.Request(f"http://127.0.0.1:{port}/api/quit", method="POST")
             with urllib.request.urlopen(req,timeout=4) as response:
                 require(response.status == 202 and json.load(response) is True,
                         "startup matrix shutdown not accepted")
