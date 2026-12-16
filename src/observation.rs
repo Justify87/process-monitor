@@ -124,24 +124,57 @@ impl Drop for Operation {
     }
 }
 
-fn query(session_id: u32, cancelled: &AtomicBool) -> Result<Vec<Row>> {
-    // Reverse declaration order closes operation/options/session/application
-    // before unloading the module and its function tables.
+// MI is initialized once per application (Microsoft's contract for
+// MI_Application_InitializeV1). Native evidence (dev runs 49825994121 and
+// 49826901981): initialize/query/close per scan retained two OS handles each
+// time; one application with a new session per query stays constant.
+// Loaded lazily on the first explicit request; closed after supervisor
+// shutdown once the last in-flight scan returns its reference.
+struct Provider {
+    // Declaration order: close the application before unloading the module.
+    application: Application,
+    _library: Library,
+}
+// The MI application handle is used only through MI's own thread-safe API.
+unsafe impl Send for Provider {}
+unsafe impl Sync for Provider {}
+static PROVIDER: std::sync::Mutex<Option<Arc<Provider>>> = std::sync::Mutex::new(None);
+static RELEASED: AtomicBool = AtomicBool::new(false);
+fn provider() -> Result<Arc<Provider>> {
+    let mut slot = PROVIDER.lock().map_err(|_| anyhow::anyhow!("native MI provider unavailable"))?;
+    ensure!(!RELEASED.load(Ordering::Acquire), "native discovery unavailable during shutdown");
+    if let Some(provider) = slot.as_ref() { return Ok(provider.clone()); }
     let library = Library::open()?;
     let mut application = Application(MI_Application::default());
     library.initialize(&mut application.0)?;
     ensure!(!application.0.ft.is_null(), "native MI missing application table");
+    let provider = Arc::new(Provider { application, _library: library });
+    *slot = Some(provider.clone());
+    Ok(provider)
+}
+/// After supervisor shutdown: no new scans; close MI with the last reference.
+pub(crate) fn release() {
+    RELEASED.store(true, Ordering::Release);
+    let provider = PROVIDER.lock().ok().and_then(|mut slot| slot.take());
+    drop(provider);
+}
+
+fn query(session_id: u32, cancelled: &AtomicBool) -> Result<Vec<Row>> {
+    // Reverse declaration order closes operation/options/session before the
+    // shared application reference is released.
+    let provider = provider()?;
+    let application = &provider.application.0 as *const MI_Application as *mut MI_Application;
     let mut session = Session(MI_Session::default());
     // NULL destination + NULL protocol is the documented local WMIDCOM path.
-    mi_ok(unsafe { mi_fn!((*application.0.ft).NewSession, unsafe extern "system" fn(
+    mi_ok(unsafe { mi_fn!((*(*application).ft).NewSession, unsafe extern "system" fn(
         *mut MI_Application, *const u16, *const u16, *mut MI_DestinationOptions,
         *mut MI_SessionCallbacks, *mut *mut MI_Instance, *mut MI_Session) -> MI_Result)(
-        &mut application.0, null(), null(), null_mut(), null_mut(), null_mut(), &mut session.0) }, "local session")?;
+        application, null(), null(), null_mut(), null_mut(), null_mut(), &mut session.0) }, "local session")?;
     ensure!(!session.0.ft.is_null(), "native MI missing session table");
     let mut options = Options(MI_OperationOptions::default());
-    mi_ok(unsafe { mi_fn!((*application.0.ft).NewOperationOptions, unsafe extern "system" fn(
+    mi_ok(unsafe { mi_fn!((*(*application).ft).NewOperationOptions, unsafe extern "system" fn(
         *mut MI_Application, u8, *mut MI_OperationOptions) -> MI_Result)(
-        &mut application.0, 0, &mut options.0) }, "operation options")?;
+        application, 0, &mut options.0) }, "operation options")?;
     ensure!(!options.0.ft.is_null(), "native MI missing options table");
     let timeout = MI_Interval { seconds: 2, ..Default::default() };
     let option = wide("__MI_OPERATIONOPTIONS_TIMEOUT");

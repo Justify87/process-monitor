@@ -1089,6 +1089,7 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         std::process::exit(1);
     }
     drop(entries);
+    crate::observation::release();
     result.and(status_result).and(http_result)
 }
 
