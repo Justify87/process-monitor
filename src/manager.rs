@@ -53,7 +53,7 @@ pub(crate) struct Reservations(Mutex<Vec<Arc<ReservedClaim>>>);
 struct ReservedClaim {
     owner: String,
     claim: crate::identity::Claim,
-    job: Mutex<std::sync::Weak<std::os::windows::io::OwnedHandle>>,
+    job: Mutex<std::sync::Weak<crate::job::Membership>>,
 }
 struct Reservation {
     registry: Arc<Reservations>,
@@ -85,7 +85,7 @@ impl Reservations {
         let claims = self.0.lock().ok()?.clone();
         for claim in claims {
             let handle = claim.job.lock().ok()?.upgrade();
-            if handle.as_ref().is_some_and(|job| Job::contains(job, process).unwrap_or(false)) {
+            if handle.as_ref().is_some_and(|job| job.contains(process).unwrap_or(false)) {
                 return Some(claim.owner.clone());
             }
         }

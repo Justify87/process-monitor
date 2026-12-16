@@ -150,8 +150,23 @@ impl PickerJob {
     }
 }
 
+// Non-owning membership view. The only job handle remains in Job. A
+// membership query holds this small lock for IsProcessInJob; Drop clears
+// the view under the same lock before closing the handle. No observer can
+// extend the handle lifetime or defeat JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.
+pub(crate) struct Membership(std::sync::Mutex<Option<usize>>);
+impl Membership {
+    pub(crate) fn contains(&self, process: &OwnedHandle) -> io::Result<bool> {
+        let handle = self.0.lock().map_err(|_| io::Error::other("job membership unavailable"))?;
+        let Some(raw) = *handle else { return Ok(false); };
+        let mut member = 0;
+        unsafe { check(IsProcessInJob(process.as_raw_handle(), raw as HANDLE, &mut member))?; }
+        Ok(member != 0)
+    }
+}
 pub struct Job {
-    handle: std::sync::Arc<OwnedHandle>,
+    handle: OwnedHandle,
+    membership: std::sync::Arc<Membership>,
     root: OwnedHandle,
     pub pid: u32,
     // Dropped after the job/root handles; the reader drains the final frame.
@@ -191,19 +206,12 @@ impl Job {
         // Both handles are returned by successful CreateProcessW.
         let root = owned(info.hProcess)?;
         let _thread = owned(info.hThread)?;
-        Ok(Self { handle: std::sync::Arc::new(handle), root, pid: info.dwProcessId, _terminal: terminal })
+        let membership = std::sync::Arc::new(Membership(std::sync::Mutex::new(Some(handle.as_raw_handle() as usize))));
+        Ok(Self { handle, membership, root, pid: info.dwProcessId, _terminal: terminal })
     }
 
-    // Only weak references leave the owner. Membership checks briefly borrow
-    // a live job handle; there is no duplicate retained handle or PID registry.
-    pub(crate) fn membership(&self) -> std::sync::Weak<OwnedHandle> {
-        std::sync::Arc::downgrade(&self.handle)
-    }
-
-    pub(crate) fn contains(handle: &OwnedHandle, process: &OwnedHandle) -> io::Result<bool> {
-        let mut member = 0;
-        unsafe { check(IsProcessInJob(process.as_raw_handle(), handle.as_raw_handle(), &mut member))?; }
-        Ok(member != 0)
+    pub(crate) fn membership(&self) -> std::sync::Weak<Membership> {
+        std::sync::Arc::downgrade(&self.membership)
     }
 
     pub fn active(&self) -> io::Result<u32> {
@@ -228,6 +236,12 @@ impl Job {
     }
 }
 
+impl Drop for Job {
+    fn drop(&mut self) {
+        *self.membership.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -249,6 +263,36 @@ mod tests {
         assert_eq!(unsafe { WaitForSingleObject(picker.process(), 0) }, 258);
         picker.terminate().unwrap();
         assert_eq!(unsafe { WaitForSingleObject(picker.process(), 0) }, WAIT_OBJECT_0);
+    }
+    #[test]
+    fn membership_view_does_not_keep_native_job_alive() {
+        let dir = std::env::temp_dir().join(format!("pm-membership-{}", crate::config::random_token().unwrap()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let system = crate::launch::system_directory().unwrap();
+        let p = crate::config::ProcessConfig { id:"membership".into(), name:"Membership".into(),
+            program:system.join("PING.EXE"), runtime:None, cwd:system,
+            args:vec!["-n".into(),"63".into(),"127.0.0.1".into()], autostart:false,
+            restart_policy:crate::config::RestartPolicy::Never, allow_multiple_instances:false, env:Default::default() };
+        let history = crate::history::History::open(dir.join("terminal-history"), 256);
+        let job = Job::launch(&crate::launch::resolve(&p, false).unwrap(), &history, crate::terminal::output()).unwrap();
+        let view = job.membership().upgrade().unwrap();
+        let process = owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, job.pid) }).unwrap();
+        assert!(view.contains(&process).unwrap());
+        assert_eq!(unsafe { WaitForSingleObject(process.as_raw_handle(), 0) }, 258);
+        // Keep the observer view alive throughout native job destruction.
+        drop(job);
+        assert_eq!(unsafe { WaitForSingleObject(process.as_raw_handle(), 5000) }, WAIT_OBJECT_0);
+        assert!(!view.contains(&process).unwrap());
+        drop(process); drop(view); drop(history);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match std::fs::remove_dir_all(&dir) {
+                Ok(()) => break,
+                Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) && Instant::now() < deadline =>
+                    thread::sleep(Duration::from_millis(50)),
+                Err(e) => panic!("test directory cleanup failed: {e}"),
+            }
+        }
     }
     #[test]
     fn batch_descendant_remains_tracked_after_root_exits() {

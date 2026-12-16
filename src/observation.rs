@@ -408,6 +408,7 @@ impl Evidence {
         evidence
     }
 }
+#[derive(Clone, Copy)]
 enum Match { None, Possible, Definite }
 fn relevant(launch: &ResolvedLaunch, name: &str) -> bool {
     match launch.kind {
@@ -509,6 +510,8 @@ fn inspect_inner(launch: &ResolvedLaunch, claim: &Claim, reservations: &Reservat
             Live::Gone | Live::Foreign => {},
             Live::Unverified => if relevant(&launch, &row.name) { possible.push(row.pid); },
             Live::Verified { process, image } => {
+                let matched = matching(launch, claim, &runtimes, &row, &image);
+                if matches!(matched, Match::None) { continue; }
                 let owner = reservations.owner_of(&process);
                 if owner.as_deref() == Some(launch.id.as_str()) { continue; }
                 if self_image.as_ref().is_some_and(|own| local_path(&image) &&
@@ -516,7 +519,6 @@ fn inspect_inner(launch: &ResolvedLaunch, claim: &Claim, reservations: &Reservat
                     row.command.as_deref().and_then(args).is_some_and(|argv| internal_role(&argv)) {
                     continue;
                 }
-                let matched = matching(launch, claim, &runtimes, &row, &image);
                 // Hold the original handle through matching and reject an
                 // ended process even if its PID has already been reused.
                 if unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } != WAIT_TIMEOUT { continue; }
@@ -552,15 +554,15 @@ impl Permit {
 }
 impl Drop for Permit { fn drop(&mut self) { SCANS.fetch_sub(1, Ordering::AcqRel); } }
 fn bounded<T: Send + 'static>(work: impl FnOnce(&AtomicBool) -> Result<T> + Send + 'static) -> Result<T> {
-    bounded_request(&AtomicBool::new(false), work)
+    bounded_request(&AtomicBool::new(false), false, work)
 }
-fn bounded_request<T: Send + 'static>(request_cancel: &AtomicBool,
+fn bounded_request<T: Send + 'static>(request_cancel: &AtomicBool, wait_for_permit: bool,
     work: impl FnOnce(&AtomicBool) -> Result<T> + Send + 'static) -> Result<T> {
     let deadline = std::time::Instant::now() + WAIT;
     let permit = loop {
         ensure!(!request_cancel.load(Ordering::Acquire), "Native discovery cancelled");
         if let Some(permit) = Permit::acquire() { break permit; }
-        ensure!(std::time::Instant::now() < deadline, "Native discovery is busy");
+        ensure!(wait_for_permit && std::time::Instant::now() < deadline, "Native discovery is busy");
         thread::sleep(Duration::from_millis(10));
     };
     let cancel = Arc::new(AtomicBool::new(false));
@@ -590,7 +592,7 @@ fn bounded_request<T: Send + 'static>(request_cancel: &AtomicBool,
 }
 pub(crate) fn inspect_resolved(launch: ResolvedLaunch, claim: Claim, reservations: Arc<Reservations>, cancel: &AtomicBool) -> Evidence {
     if launch.allow_multiple_instances { return Evidence::new(State::Disabled, vec![]); }
-    match bounded_request(cancel, move |cancel| inspect_inner(&launch, &claim, &reservations, cancel)) {
+    match bounded_request(cancel, true, move |cancel| inspect_inner(&launch, &claim, &reservations, cancel)) {
         Ok(evidence) => evidence,
         Err(error) => Evidence::unavailable(&error.to_string()),
     }
