@@ -152,7 +152,7 @@ async fn action(State(app): State<Shared>, RoutePath((id, action)): RoutePath<(S
 // native discovery. Fence publication by settings revision and entry ticket;
 // a start/edit/remove racing this call cannot publish stale evidence.
 async fn refresh_identity(State(app): State<Shared>, RoutePath(id): RoutePath<String>) -> Response {
-    let (revision, config, ticket) = {
+    let (revision, config, ticket, reservations) = {
         let Ok(mut guard) = app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
         let Some(state) = guard.as_mut() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
         if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
@@ -161,10 +161,10 @@ async fn refresh_identity(State(app): State<Shared>, RoutePath(id): RoutePath<St
         let Some((config, ticket)) = entry.begin_inspection() else {
             return (StatusCode::CONFLICT, "Stop this application before checking other instances.").into_response();
         };
-        (state.revision, config, ticket)
+        (state.revision, config, ticket, state.reservations.clone())
     };
     let service = app.mode == Mode::Service;
-    let Ok(evidence) = tokio::task::spawn_blocking(move || crate::observation::inspect(config, service)).await else {
+    let Ok(evidence) = tokio::task::spawn_blocking(move || crate::observation::inspect(config, service, reservations)).await else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     let Ok(mut guard) = app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };

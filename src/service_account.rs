@@ -489,7 +489,7 @@ mod tests {
         let response = request_json("POST", "/api/processes/dedicated-check/refresh")?;
         let evidence = &response["identity"];
         println!("ULR native MI dedicated SCM: {evidence}");
-        ensure!(evidence["state"] == "running_elsewhere"
+        ensure!(evidence["state"] == "running_managed"
             && evidence["pids"].as_array().is_some_and(|pids| pids.iter().any(|pid| pid.as_u64() == Some(root_pid))),
             "native MI did not verify actual dedicated account fixture");
         crate::service::manage_registered(Stop)?;

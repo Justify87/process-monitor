@@ -151,7 +151,7 @@ impl PickerJob {
 }
 
 pub struct Job {
-    handle: OwnedHandle,
+    handle: std::sync::Arc<OwnedHandle>,
     root: OwnedHandle,
     pub pid: u32,
     // Dropped after the job/root handles; the reader drains the final frame.
@@ -191,7 +191,19 @@ impl Job {
         // Both handles are returned by successful CreateProcessW.
         let root = owned(info.hProcess)?;
         let _thread = owned(info.hThread)?;
-        Ok(Self { handle, root, pid: info.dwProcessId, _terminal: terminal })
+        Ok(Self { handle: std::sync::Arc::new(handle), root, pid: info.dwProcessId, _terminal: terminal })
+    }
+
+    // Only weak references leave the owner. Membership checks briefly borrow
+    // a live job handle; there is no duplicate retained handle or PID registry.
+    pub(crate) fn membership(&self) -> std::sync::Weak<OwnedHandle> {
+        std::sync::Arc::downgrade(&self.handle)
+    }
+
+    pub(crate) fn contains(handle: &OwnedHandle, process: &OwnedHandle) -> io::Result<bool> {
+        let mut member = 0;
+        unsafe { check(IsProcessInJob(process.as_raw_handle(), handle.as_raw_handle(), &mut member))?; }
+        Ok(member != 0)
     }
 
     pub fn active(&self) -> io::Result<u32> {

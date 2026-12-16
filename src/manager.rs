@@ -43,6 +43,7 @@ impl Drop for LifecyclePermit {
 enum LaunchFailure {
     Permanent(anyhow::Error),
     Transient(anyhow::Error),
+    Blocked(crate::observation::Evidence),
 }
 // One reservation set per supervisor. A generation acquires its claim
 // after resolution on the native worker and holds it through Job destruction
@@ -52,6 +53,7 @@ pub(crate) struct Reservations(Mutex<Vec<Arc<ReservedClaim>>>);
 struct ReservedClaim {
     owner: String,
     claim: crate::identity::Claim,
+    job: Mutex<std::sync::Weak<std::os::windows::io::OwnedHandle>>,
 }
 struct Reservation {
     registry: Arc<Reservations>,
@@ -66,9 +68,28 @@ impl Reservations {
                 anyhow::bail!("Application already reserved by {}. Stop that application or explicitly allow multiple instances.", other.owner);
             }
         }
-        let claim = Arc::new(ReservedClaim { owner: launch.id.clone(), claim });
+        let claim = Arc::new(ReservedClaim { owner: launch.id.clone(), claim, job: Mutex::new(std::sync::Weak::new()) });
         live.push(claim.clone());
         Ok(Reservation { registry: self.clone(), claim })
+    }
+}
+impl Reservation {
+    fn attach(&self, job: &Job) {
+        *self.claim.job.lock().unwrap_or_else(|e| e.into_inner()) = job.membership();
+    }
+}
+impl Reservations {
+    // OS membership, never PID/name heuristics. The registry lock is not
+    // held across native queries, and observers cannot control owned jobs.
+    pub(crate) fn owner_of(&self, process: &std::os::windows::io::OwnedHandle) -> Option<String> {
+        let claims = self.0.lock().ok()?.clone();
+        for claim in claims {
+            let handle = claim.job.lock().ok()?.upgrade();
+            if handle.as_ref().is_some_and(|job| Job::contains(job, process).unwrap_or(false)) {
+                return Some(claim.owner.clone());
+            }
+        }
+        None
     }
 }
 impl Drop for Reservation {
@@ -88,7 +109,7 @@ impl std::ops::Deref for Generation {
     fn deref(&self) -> &Job { &self.job }
 }
 enum Worker {
-    Launch { task: JoinHandle<Result<Generation, LaunchFailure>>, cancel: Arc<AtomicBool> },
+    Launch { task: JoinHandle<Result<(Generation, crate::observation::Evidence), LaunchFailure>>, cancel: Arc<AtomicBool> },
     Close(JoinHandle<()>),
 }
 impl Worker {
@@ -191,6 +212,12 @@ impl Entry {
             let (e, retryable) = match failure {
                 LaunchFailure::Permanent(e) => (e, false),
                 LaunchFailure::Transient(e) => (e, true),
+                LaunchFailure::Blocked(evidence) => {
+                    let message = evidence.block_message().unwrap_or("Instance protection rejected this launch");
+                    let error = anyhow::anyhow!("{message}. Resolve the conflict and retry, or explicitly allow multiple instances.");
+                    self.identity = Some(evidence);
+                    (error, false)
+                }
             };
             tracing::warn!(process = %self.config.id, error = %e, "launch failed");
             self.error = Some(format!("{e:#}"));
@@ -233,10 +260,17 @@ impl Entry {
             if cancelled.load(Ordering::Acquire) {
                 return Err(LaunchFailure::Permanent(anyhow::anyhow!("launch cancelled")));
             }
-            let job = Generation {
-                job: Job::launch(&resolved, &history, updates).map_err(LaunchFailure::Transient)?,
-                _reservation: reservation,
-            };
+            let evidence = crate::observation::inspect_resolved(
+                resolved.clone(), reservation.claim.claim.clone(), reservations.clone(), &cancelled);
+            if cancelled.load(Ordering::Acquire) {
+                return Err(LaunchFailure::Permanent(anyhow::anyhow!("launch cancelled")));
+            }
+            if evidence.block_message().is_some() {
+                return Err(LaunchFailure::Blocked(evidence));
+            }
+            let native = Job::launch(&resolved, &history, updates).map_err(LaunchFailure::Transient)?;
+            reservation.attach(&native);
+            let job = Generation { job: native, _reservation: reservation };
             if cancelled.load(Ordering::Acquire) {
                 let _ = job.stop();
                 // Job's kill-on-close and terminal drain complete before this
@@ -244,7 +278,7 @@ impl Entry {
                 drop(job);
                 return Err(LaunchFailure::Permanent(anyhow::anyhow!("launch cancelled")));
             }
-            Ok(job)
+            Ok((job, evidence))
         }) {
             Ok(task) => self.worker = Some(Worker::Launch { task, cancel }),
             Err(e) => self.launch_failed(LaunchFailure::Transient(e.into())),
@@ -293,7 +327,8 @@ impl Entry {
         if let Some(worker) = self.worker.take() {
             match worker {
                 Worker::Launch { task, .. } => match task.join() {
-                    Ok(Ok(job)) => {
+                    Ok(Ok((job, evidence))) => {
+                        self.identity = Some(evidence);
                         self.pid = Some(job.pid);
                         self.active = None;
                         self.job = Some(job);
@@ -477,7 +512,7 @@ mod tests {
         let mut e = Entry::new(ProcessConfig {
             id: "queued".into(), name: "Queued restart".into(),
             program: system.join("PING.EXE"), runtime: None, cwd: system,
-            args: vec!["-n".into(), "60".into(), "127.0.0.1".into()],
+            args: vec!["-n".into(), "62".into(), "127.0.0.1".into()],
             autostart: false, restart_policy: crate::config::RestartPolicy::Always, allow_multiple_instances: false, env:Default::default(),
         }, crate::history::History::open(dir.join("terminal-history"), 256));
         e.action("start").unwrap();
@@ -538,7 +573,7 @@ mod tests {
         let mut stalled = make("stall", system.join("PING.EXE"), system.clone(),
             vec!["-n".into(), "60".into(), "127.0.0.1".into()]);
         let mut other = make("other", system.join("PING.EXE"), system,
-            vec!["-n".into(), "60".into(), "127.0.0.1".into()]);
+            vec!["-n".into(), "61".into(), "127.0.0.1".into()]);
         let (entered, release) = history.stall_recording_for_test("stall");
         stalled.action("start").unwrap();
         let blocked_since = entered.recv_timeout(Duration::from_secs(5))

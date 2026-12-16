@@ -52,6 +52,7 @@ pub(crate) fn validate(p: &ProcessConfig) -> Result<TargetKind> {
 
 /// Fully constructed native command for a single generation. Only the
 /// supervisor's job owner may execute this request.
+#[derive(Clone)]
 pub(crate) struct ResolvedLaunch {
     pub(crate) kind: TargetKind,
     pub(crate) target: PathBuf,

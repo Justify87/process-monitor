@@ -2,7 +2,7 @@
 //! supplies Win32_Process properties; live OS handles establish account,
 //! session, image and creation identity independently. No raw command lines
 //! leave this module, no permanent scanner, no foreign process control.
-use crate::{config::ProcessConfig, identity::{Claim, FileIdentity}, launch::{ResolvedLaunch, TargetKind}};
+use crate::{manager::Reservations, config::ProcessConfig, identity::{Claim, FileIdentity}, launch::{ResolvedLaunch, TargetKind}};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use std::{ffi::c_void, mem::{size_of, transmute}, os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -380,7 +380,7 @@ fn entrypoint(kind: TargetKind, argv: &[String]) -> Entrypoint<'_> {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum State { Clear, RunningElsewhere, PossibleDuplicate, DiscoveryUnavailable, Unconfigured, Disabled }
+pub(crate) enum State { Clear, RunningElsewhere, RunningManaged, PossibleDuplicate, DiscoveryUnavailable, Unconfigured, Disabled }
 #[derive(Clone, Serialize)]
 pub(crate) struct Evidence {
     pub(crate) state: State,
@@ -392,6 +392,15 @@ pub(crate) struct Evidence {
 impl Evidence {
     fn new(state: State, pids: Vec<u32>) -> Self {
         Self { state, pids, reason: None, checked_at: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() }
+    }
+    pub(crate) fn block_message(&self) -> Option<&'static str> {
+        match self.state {
+            State::RunningElsewhere => Some("Matching external application is running"),
+            State::RunningManaged => Some("Matching application is running in another managed job"),
+            State::PossibleDuplicate => Some("Possible duplicate application; process identity could not be verified"),
+            State::DiscoveryUnavailable => Some("Application instance discovery unavailable"),
+            State::Clear | State::Unconfigured | State::Disabled => None,
+        }
     }
     fn unavailable(reason: &str) -> Self {
         let mut evidence = Self::new(State::DiscoveryUnavailable, vec![]);
@@ -459,14 +468,22 @@ fn matching(launch: &ResolvedLaunch, claim: &Claim, runtimes: &[FileIdentity], r
     }
 }
 
-fn inspect_inner(config: &ProcessConfig, service: bool, cancelled: &AtomicBool) -> Result<Evidence> {
-    let launch = crate::launch::resolve(config, service)
-        .map_err(|_| anyhow::anyhow!("Application configuration cannot be resolved"))?;
+fn internal_role(argv: &[String]) -> bool {
+    match argv.get(1..).unwrap_or_default() {
+        [] => true,
+        [role] => matches!(role.as_str(), "--login" | "--login-dashboard" | "--desktop-supervisor"),
+        [role, option] => match role.as_str() {
+            "--desktop-supervisor" => option == "--separate",
+            "--native-picker" => crate::picker::Kind::parse(option).is_some(),
+            "--service-admin" => crate::service::AdminAction::parse(option).is_some(),
+            "run" | "service" => Path::new(option).is_absolute(),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+fn inspect_inner(launch: &ResolvedLaunch, claim: &Claim, reservations: &Reservations, cancelled: &AtomicBool) -> Result<Evidence> {
     if launch.allow_multiple_instances { return Ok(Evidence::new(State::Disabled, vec![])); }
-    let _guards = crate::launch::admit(&launch, service)
-        .map_err(|_| anyhow::anyhow!("Application or interpreter is unavailable or untrusted"))?;
-    let claim = Claim::from_launch(&launch)
-        .map_err(|_| anyhow::anyhow!("Application file identity cannot be verified"))?;
     let mut runtimes = Vec::new();
     if launch.kind != TargetKind::Exe {
         runtimes.push(FileIdentity::open(&launch.executable)
@@ -479,7 +496,9 @@ fn inspect_inner(config: &ProcessConfig, service: bool, cancelled: &AtomicBool) 
         }
     }
     let scope = Scope::process(unsafe { GetCurrentProcess() })?;
+    let self_image = std::env::current_exe().ok().and_then(|path| FileIdentity::open(&path).ok());
     let mut definite = Vec::new();
+    let mut managed = Vec::new();
     let mut possible = Vec::new();
     for row in query(scope.session, cancelled)? {
         ensure!(!cancelled.load(Ordering::Acquire), "native observation cancelled");
@@ -490,19 +509,28 @@ fn inspect_inner(config: &ProcessConfig, service: bool, cancelled: &AtomicBool) 
             Live::Gone | Live::Foreign => {},
             Live::Unverified => if relevant(&launch, &row.name) { possible.push(row.pid); },
             Live::Verified { process, image } => {
-                let matched = matching(&launch, &claim, &runtimes, &row, &image);
+                let owner = reservations.owner_of(&process);
+                if owner.as_deref() == Some(launch.id.as_str()) { continue; }
+                if self_image.as_ref().is_some_and(|own| local_path(&image) &&
+                    FileIdentity::open(&image).ok().is_some_and(|file| own.matches(&file))) &&
+                    row.command.as_deref().and_then(args).is_some_and(|argv| internal_role(&argv)) {
+                    continue;
+                }
+                let matched = matching(launch, claim, &runtimes, &row, &image);
                 // Hold the original handle through matching and reject an
                 // ended process even if its PID has already been reused.
                 if unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } != WAIT_TIMEOUT { continue; }
                 match matched {
                     Match::None => {},
                     Match::Possible => possible.push(row.pid),
+                    Match::Definite if owner.is_some() => managed.push(row.pid),
                     Match::Definite => definite.push(row.pid),
                 }
             }
         }
     }
     let (state, mut pids) = if !definite.is_empty() { (State::RunningElsewhere, definite) }
+        else if !managed.is_empty() { (State::RunningManaged, managed) }
         else if !possible.is_empty() { (State::PossibleDuplicate, possible) }
         else if launch.kind == TargetKind::Batch { (State::Unconfigured, Vec::new()) }
         else { (State::Clear, Vec::new()) };
@@ -524,28 +552,61 @@ impl Permit {
 }
 impl Drop for Permit { fn drop(&mut self) { SCANS.fetch_sub(1, Ordering::AcqRel); } }
 fn bounded<T: Send + 'static>(work: impl FnOnce(&AtomicBool) -> Result<T> + Send + 'static) -> Result<T> {
-    let permit = Permit::acquire().context("Native discovery is busy")?;
+    bounded_request(&AtomicBool::new(false), work)
+}
+fn bounded_request<T: Send + 'static>(request_cancel: &AtomicBool,
+    work: impl FnOnce(&AtomicBool) -> Result<T> + Send + 'static) -> Result<T> {
+    let deadline = std::time::Instant::now() + WAIT;
+    let permit = loop {
+        ensure!(!request_cancel.load(Ordering::Acquire), "Native discovery cancelled");
+        if let Some(permit) = Permit::acquire() { break permit; }
+        ensure!(std::time::Instant::now() < deadline, "Native discovery is busy");
+        thread::sleep(Duration::from_millis(10));
+    };
     let cancel = Arc::new(AtomicBool::new(false));
     let cancelled = cancel.clone();
     let (tx, rx) = mpsc::sync_channel(1);
     thread::Builder::new().name("application-observation".into()).spawn(move || {
-        let _permit = permit;
-        let _ = tx.send(work(&cancelled));
+        let result = work(&cancelled);
+        drop(permit);
+        let _ = tx.send(result);
     }).context("Native discovery worker unavailable")?;
-    match rx.recv_timeout(WAIT) {
-        Ok(result) => result,
-        Err(mpsc::RecvTimeoutError::Timeout) => {
+    loop {
+        if request_cancel.load(Ordering::Acquire) {
             cancel.store(true, Ordering::Release);
-            anyhow::bail!("Native discovery did not complete within its time limit");
+            anyhow::bail!("Native discovery cancelled");
         }
-        Err(mpsc::RecvTimeoutError::Disconnected) => anyhow::bail!("Native discovery worker ended without returning evidence"),
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        match rx.recv_timeout(remaining.min(Duration::from_millis(20))) {
+            Ok(result) => return result,
+            Err(mpsc::RecvTimeoutError::Timeout) if remaining.is_zero() => {
+                cancel.store(true, Ordering::Release);
+                anyhow::bail!("Native discovery did not complete within its time limit");
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {},
+            Err(mpsc::RecvTimeoutError::Disconnected) => anyhow::bail!("Native discovery worker ended without returning evidence"),
+        }
     }
 }
-pub(crate) fn inspect(config: ProcessConfig, service: bool) -> Evidence {
-    match bounded(move |cancel| inspect_inner(&config, service, cancel)) {
+pub(crate) fn inspect_resolved(launch: ResolvedLaunch, claim: Claim, reservations: Arc<Reservations>, cancel: &AtomicBool) -> Evidence {
+    if launch.allow_multiple_instances { return Evidence::new(State::Disabled, vec![]); }
+    match bounded_request(cancel, move |cancel| inspect_inner(&launch, &claim, &reservations, cancel)) {
         Ok(evidence) => evidence,
-        // All errors from inspect_inner are fixed stage messages or native
-        // numeric error codes. No provider error text, paths or argv.
+        Err(error) => Evidence::unavailable(&error.to_string()),
+    }
+}
+pub(crate) fn inspect(config: ProcessConfig, service: bool, reservations: Arc<Reservations>) -> Evidence {
+    match bounded(move |cancel| {
+        let launch = crate::launch::resolve(&config, service)
+            .map_err(|_| anyhow::anyhow!("Application configuration cannot be resolved"))?;
+        if launch.allow_multiple_instances { return Ok(Evidence::new(State::Disabled, vec![])); }
+        let _guards = crate::launch::admit(&launch, service)
+            .map_err(|_| anyhow::anyhow!("Application or interpreter is unavailable or untrusted"))?;
+        let claim = Claim::from_launch(&launch)
+            .map_err(|_| anyhow::anyhow!("Application file identity cannot be verified"))?;
+        inspect_inner(&launch, &claim, &reservations, cancel)
+    }) {
+        Ok(evidence) => evidence,
         Err(error) => Evidence::unavailable(&error.to_string()),
     }
 }
@@ -553,6 +614,25 @@ pub(crate) fn inspect(config: ProcessConfig, service: bool) -> Evidence {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn internal_roles_require_exact_argument_shape() {
+        let role = |line: &str| internal_role(&args(line).unwrap());
+        assert!(role("monitor.exe --desktop-supervisor --separate"));
+        assert!(role("monitor.exe --native-picker file"));
+        assert!(!role("monitor.exe --native-picker wrong"));
+        assert!(!role("monitor.exe arbitrary --desktop-supervisor"));
+        assert!(!role("monitor.exe --desktop-supervisor extra"));
+        assert!(!role("monitor.exe --version"));
+    }
+    #[test]
+    fn external_evidence_admission_is_fail_closed() {
+        for state in [State::RunningElsewhere, State::RunningManaged, State::PossibleDuplicate, State::DiscoveryUnavailable] {
+            assert!(Evidence::new(state, vec![]).block_message().is_some());
+        }
+        for state in [State::Clear, State::Unconfigured, State::Disabled] {
+            assert!(Evidence::new(state, vec![]).block_message().is_none());
+        }
+    }
     #[test]
     fn native_mi_self_matches_handle_scope_and_creation() {
         bounded(|cancel| {

@@ -401,7 +401,8 @@ def ulr_native_observation(root,system,api):
     ps51=system/"WindowsPowerShell"/"v1.0"/"powershell.exe"
     ps7=Path(os.environ["ProgramFiles"])/"PowerShell"/"7"/"pwsh.exe"
     configs=[
-        dict(id="observe-python",name="Observed Python",program=str(target),runtime=sys.executable,cwd=str(root)),
+        dict(id="observe-python",name="Observed Python",program=str(target),runtime=sys.executable,cwd=str(root),
+             restart_policy="always",env={"PM_OBSERVE_READY":str(root/"managed-observe.ready")}),
         dict(id="observe-ps",name="Observed PowerShell",program=str(ps),runtime=str(ps7),cwd=str(root)),
         dict(id="observe-exe",name="Observed EXE",program=str(system/"PING.EXE"),cwd=str(system),args=["-n","61","127.0.0.1"]),
         dict(id="observe-batch",name="Observed batch",program=str(batch),cwd=str(root)),
@@ -422,6 +423,19 @@ def ulr_native_observation(root,system,api):
               f"unexpected native identity evidence for {id}: {evidence!r}")
         check(row["editable"] and row["root_pid"] is None,"read-only observation changed managed lifecycle")
         check(set(evidence)<= {"state","pids","checked_at","reason"},"raw observation data leaked")
+    def row(id):
+        return next(p for p in api("/api/processes") if p["id"]==id)
+    def action(id,action):
+        return api("/api/processes/"+id+"/"+action,"POST")
+    def blocked(id,expected,pid):
+        action(id,"start")
+        result=wait(lambda:row(id) if row(id)["phase"]=="failed" and row(id)["editable"] else None)
+        check(result["identity"]["state"]==expected and pid in result["identity"]["pids"]
+              and result["root_pid"] is None and result["active_processes"]==0 and result["retries"]==0,
+              "protected launch did not block permanently: "+str(result))
+    def stop(id):
+        action(id,"stop")
+        wait(lambda:row(id)["editable"])
     def spawn(command,ready=True,**kwargs):
         marker=root/(uuid.uuid4().hex+".ready")
         env={**os.environ,"PM_OBSERVE_READY":str(marker)}
@@ -445,18 +459,42 @@ def ulr_native_observation(root,system,api):
         end(different)
         relative=spawn([sys.executable,target.name],cwd=root)
         check_state("observe-python","possible_duplicate",relative.pid)
+        blocked("observe-python","possible_duplicate",relative.pid)
+        stop("observe-python")
+        check(relative.poll() is None,"blocked/stop affected ambiguous external process")
         end(relative)
         exact=spawn([sys.executable,str(target),"different-port"])
         check_state("observe-python","running_elsewhere",exact.pid)
-        check(exact.poll() is None,"inspection affected external process")
+        blocked("observe-python","running_elsewhere",exact.pid)
+        stop("observe-python")
+        check(exact.poll() is None,"blocked/stop affected external process")
+        # Directional opt-out lets the configured entry launch, not adopt
+        # the external process. Stopping it leaves that process alive.
+        configs[0]["allow_multiple_instances"]=True
+        save(original+configs)
+        action("observe-python","start")
+        own=wait(lambda:row("observe-python") if row("observe-python")["phase"]=="running" else None)
+        check(own["identity"]["state"]=="disabled" and own["root_pid"]!=exact.pid,
+              "opt-out did not create its own generation")
+        wait(lambda:(root/"managed-observe.ready").is_file())
+        stop("observe-python")
+        check(exact.poll() is None,"opt-out stop affected external process")
+        configs[0]["allow_multiple_instances"]=False
+        save(original+configs)
         end(exact)
         check_state("observe-python","clear")
+        action("observe-python","start")
+        own=wait(lambda:row("observe-python") if row("observe-python")["phase"]=="running" else None)
+        check(own["identity"]["state"]=="clear","manual retry did not execute after external process ended")
+        stop("observe-python")
         shell=spawn([str(ps51),"-NoProfile","-NonInteractive","-File",str(ps)])
         check_state("observe-ps","running_elsewhere",shell.pid)
+        blocked("observe-ps","running_elsewhere",shell.pid)
         end(shell)
         check_state("observe-exe","clear")
         ping=spawn([str(system/"PING.EXE"),"-n","61","127.0.0.1"],ready=False)
         check_state("observe-exe","running_elsewhere",ping.pid)
+        blocked("observe-exe","running_elsewhere",ping.pid)
         end(ping)
         check_state("observe-batch","unconfigured")
         cmd=system/"cmd.exe"
@@ -464,8 +502,12 @@ def ulr_native_observation(root,system,api):
         # disposable fixture ping; kill its tree explicitly in cleanup.
         launcher=spawn(f'"{cmd}" /D /V:OFF /S /C ""{batch}""',executable=str(cmd),cwd=root)
         check_state("observe-batch","running_elsewhere",launcher.pid)
-        print("ULR native MI desktop: exact entrypoints, alternate runtime, relative ambiguity, ended PID and read-only state verified",flush=True)
+        blocked("observe-batch","running_elsewhere",launcher.pid)
+        print("ULR native MI desktop: exact entrypoints, alternate runtime, relative ambiguity, ended PID, permanent admission blocks, explicit opt-out, manual recovery and no foreign process control verified",flush=True)
     finally:
+        for config in configs:
+            if not row(config["id"])["editable"]:
+                stop(config["id"])
         for process in children:
             if process.poll() is None:
                 subprocess.run([str(system/"taskkill.exe"),"/PID",str(process.pid),"/T","/F"],
@@ -1152,7 +1194,7 @@ def protected_service_smoke(exe):
         start_python()
         native=api("/api/processes/protected-python-check/refresh","POST")["identity"]
         print("ULR native MI LocalService:",json.dumps(native),flush=True)
-        check(native["state"]=="running_elsewhere" and python_row()["root_pid"] in native["pids"],
+        check(native["state"]=="running_managed" and python_row()["root_pid"] in native["pids"],
               "native MI did not verify real protected venv root: "+str(native))
         stop_python()
         ended_evidence=api("/api/processes/protected-python-check/refresh","POST")["identity"]

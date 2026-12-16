@@ -6,7 +6,7 @@ use std::{fs::OpenOptions, mem::size_of, os::windows::{fs::OpenOptionsExt, io::A
     path::{Component, Path, PathBuf, Prefix}};
 use windows_sys::Win32::Storage::FileSystem::{FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx};
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct FileIdentity {
     path: PathBuf,
     id: (u64, [u8; 16]),
@@ -34,7 +34,7 @@ impl FileIdentity {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Claim {
     kind: TargetKind,
     file: FileIdentity,

@@ -196,7 +196,7 @@ function createApplicationRow(id){
     const recovery={never:'Never',on_failure:'On failure',always:'Always'}[p.restart_policy]??'Unknown';
     setText(metadata,pid+' · Uptime: '+uptime(p.uptime_seconds)+' · Last exit: '+(p.last_exit??'—')+' · Restart: '+recovery+(p.restart_policy==='never'?'':' ('+p.retries+'/5)'));
     const evidence=p.identity;
-    const evidenceLabels={clear:'No matching instance found',running_elsewhere:'Matching process outside this entry',
+    const evidenceLabels={clear:'No matching instance found',running_elsewhere:'Matching external application is running',running_managed:'Matching application in another managed job',
       possible_duplicate:'Possible duplicate',discovery_unavailable:'Discovery unavailable',
       unconfigured:'Launcher child identity not configured',disabled:'Instance protection disabled'};
     setText(identity,p.allow_multiple_instances?'Instance protection disabled':evidence?
