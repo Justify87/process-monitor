@@ -4,7 +4,9 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
-    types: [ready_for_review]
+    # A PR is validated once it is ready: on Draft->Ready or when opened as
+    # ready (e.g. Dependabot). Draft creation and later pushes do not run.
+    types: [opened, ready_for_review]
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -24,6 +26,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   release-logic:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -46,8 +49,9 @@ jobs:
           python3 scripts/release.py apply-version
           cargo +stable metadata --locked --format-version 1 > /dev/null
   windows:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: windows-2025
-    timeout-minutes: 20
+    timeout-minutes: 15
     defaults:
       run:
         shell: cmd
@@ -81,6 +85,8 @@ jobs:
       - name: Dedicated service account and native SCM contract
         run: cargo +stable test --locked dedicated_service_native_contract -- --ignored --nocapture
       - name: Native desktop login registration and stored command
+        env:
+          EXPECTED_VERSION: ${{ inputs.expected_version }}
         run: python scripts/smoke_test.py target/release/process-monitor.exe --desktop-startup
       - name: Install browser test tooling (CI only)
         run: |
