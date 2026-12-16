@@ -1532,10 +1532,10 @@ def desktop_startup_smoke(exe):
                 return tomllib.loads(response.read().decode("utf-8"))
         check(preferences()=={"open_dashboard_on_launch":False,"stop_managed_on_exit":False}, "unexpected desktop preferences")
         try:
-            urllib.request.urlopen(base+"/api/desktop/preferences",timeout=4)
-            raise AssertionError("desktop preferences accessible without authorization")
+            urllib.request.urlopen(urllib.request.Request(base+"/api/desktop/preferences",headers={"Origin":"http://example.org"}),timeout=4)
+            raise AssertionError("desktop preferences accessible from a foreign website")
         except urllib.error.HTTPError as error:
-            check(error.code==401,"desktop preferences authorization failed")
+            check(error.code==403,"cross-origin desktop preferences request was not rejected")
         get = lambda: api(base, "/api/startup")
         update = lambda on, dash: api(base, "/api/startup", "PUT",
             {"enabled": on, "open_dashboard": dash})
