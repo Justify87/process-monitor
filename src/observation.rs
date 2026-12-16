@@ -545,6 +545,10 @@ fn inspect_inner(launch: &ResolvedLaunch, claim: &Claim, reservations: &Reservat
 // per supervisor; no persistent worker, scheduler or implicit polling.
 const MAX_SCANS: usize = 2;
 const WAIT: Duration = Duration::from_secs(3);
+// Launch admission queues for a slot instead of failing as unavailable when
+// concurrent starts (at most 16 lifecycle workers) exceed the two scans.
+// Each slot is released within its own provider deadline in normal operation.
+const PERMIT_WAIT: Duration = Duration::from_secs(30);
 static SCANS: AtomicUsize = AtomicUsize::new(0);
 struct Permit;
 impl Permit {
@@ -558,13 +562,14 @@ fn bounded<T: Send + 'static>(work: impl FnOnce(&AtomicBool) -> Result<T> + Send
 }
 fn bounded_request<T: Send + 'static>(request_cancel: &AtomicBool, wait_for_permit: bool,
     work: impl FnOnce(&AtomicBool) -> Result<T> + Send + 'static) -> Result<T> {
-    let deadline = std::time::Instant::now() + WAIT;
+    let queued = std::time::Instant::now() + PERMIT_WAIT;
     let permit = loop {
         ensure!(!request_cancel.load(Ordering::Acquire), "Native discovery cancelled");
         if let Some(permit) = Permit::acquire() { break permit; }
-        ensure!(wait_for_permit && std::time::Instant::now() < deadline, "Native discovery is busy");
+        ensure!(wait_for_permit && std::time::Instant::now() < queued, "Native discovery is busy");
         thread::sleep(Duration::from_millis(10));
     };
+    let deadline = std::time::Instant::now() + WAIT;
     let cancel = Arc::new(AtomicBool::new(false));
     let cancelled = cancel.clone();
     let (tx, rx) = mpsc::sync_channel(1);
@@ -637,7 +642,8 @@ mod tests {
     }
     #[test]
     fn native_mi_self_matches_handle_scope_and_creation() {
-        bounded(|cancel| {
+        // Parallel unit tests start real launches that also hold scan slots.
+        bounded_request(&AtomicBool::new(false), true, |cancel| {
             let scope = Scope::process(unsafe { GetCurrentProcess() })?;
             let rows = query(scope.session, cancel)?;
             let row = rows.iter().find(|r| r.pid == std::process::id()).context("native MI did not return current process")?;
