@@ -573,12 +573,13 @@ def ulr_child_profile(root,system,api):
         evidence("child-batch","running_elsewhere",outside.pid)
         outside.terminate();outside.wait(timeout=10)
         # A running profile edit that would hide an overlap is rejected and
+        # (scoped to 127.0.0.2: the main ping fixture is another PING.EXE)
         # leaves both generations and the saved profile unchanged.
         configs[0].pop("child")
         save(original+configs)
         action("child-exe","start");exe=running("child-exe")
         action("child-batch","start");launcher=running("child-batch")
-        rejected(original+[dict(configs[0],child={"executable":child["executable"],"args":[]}),configs[1]],"overlaps running application child-exe")
+        rejected(original+[dict(configs[0],child={"executable":child["executable"],"args":["127.0.0.2"]}),configs[1]],"overlaps running application child-exe")
         check(row("child-exe")["root_pid"]==exe["root_pid"] and row("child-batch")["root_pid"]==launcher["root_pid"],"rejected edit affected running applications")
         check("child" not in next(p for p in api("/api/settings")["process"] if p["id"]=="child-batch"),"rejected child profile persisted")
         print("ULR child profile: owned-job detection, running profile edit, reservation, external match, overlap warning and conflict rejection verified",flush=True)
