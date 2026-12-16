@@ -256,7 +256,7 @@ fn settings_candidate(state: &SettingsState, update: SettingsUpdate, mode: Mode)
 // Only execution-relevant changes require re-admission of a retained service
 // entry. An unavailable old entry must not prevent unrelated settings repairs.
 fn same_workload(a: &ProcessConfig, b: &ProcessConfig) -> bool {
-    a.id == b.id && a.program == b.program && a.runtime == b.runtime && a.cwd == b.cwd && a.args == b.args && a.env == b.env
+    a.id == b.id && a.program == b.program && a.runtime == b.runtime && a.cwd == b.cwd && a.args == b.args && a.env == b.env && a.child == b.child
 }
 
 fn apply_settings(state: &mut SettingsState, candidate: Config, path: &Path, history: &Arc<crate::history::History>, mode: Mode,

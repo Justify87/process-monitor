@@ -68,7 +68,13 @@ impl Claim {
     pub(crate) fn from_launch(launch: &ResolvedLaunch) -> Result<Self> {
         Ok(Self { kind: launch.kind, file: FileIdentity::open(&launch.target)?,
             args: if launch.kind == TargetKind::Exe { launch.args.clone() } else { Vec::new() },
-            child: launch.child.as_ref().map(Selector::open).transpose()? })
+            child: launch.child.as_ref().map(Selector::open).transpose().or_else(|e| {
+                // A launcher may create its child EXE on first run. A file
+                // that does not exist cannot be running; other errors fail.
+                if e.chain().any(|c| c.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)) {
+                    Ok(None)
+                } else { Err(e) }
+            })? })
     }
     /// The automatic identity is frozen for a generation; only the optional
     /// child selector may change through a profile edit.

@@ -30,6 +30,8 @@ impl TargetKind {
     }
 }
 
+pub(crate) const MAX_CHILD_ARGS: usize = 32;
+
 pub(crate) fn validate(p: &ProcessConfig) -> Result<TargetKind> {
     ensure!(p.program.is_absolute() && p.cwd.is_absolute(), "{}: absolute program and cwd required", p.id);
     ensure!(!p.program.to_string_lossy().contains('\0') && !p.cwd.to_string_lossy().contains('\0') && p.args.iter().all(|a| !a.contains('\0')), "{}: NUL in command", p.id);
@@ -56,8 +58,8 @@ pub(crate) fn validate(p: &ProcessConfig) -> Result<TargetKind> {
             && child.executable.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"))
             && !child.executable.to_string_lossy().contains('\0'),
             "{}: child process must be an absolute local EXE path", p.id);
-        ensure!(child.args.len() <= 32 && child.args.iter().all(|a| !a.is_empty() && !a.contains('\0')),
-            "{}: child process arguments must be nonempty (at most 32)", p.id);
+        ensure!(child.args.len() <= MAX_CHILD_ARGS && child.args.iter().all(|a| !a.is_empty() && !a.contains('\0')),
+            "{}: child process arguments must be nonempty (at most {MAX_CHILD_ARGS})", p.id);
     }
     Ok(kind)
 }

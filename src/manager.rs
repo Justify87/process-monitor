@@ -230,7 +230,13 @@ impl Entry {
         Ok(previous)
     }
     pub(crate) fn revert_profile(&mut self, config: ProcessConfig, child: Option<crate::identity::Selector>) {
-        if let Some(generation) = &self.job { let _ = generation._reservation.set_child(child, false); }
+        // Another generation may have reserved an overlap meanwhile. Never
+        // restore an unchecked claim; keep the narrower one in that case.
+        if let Some(generation) = &self.job {
+            if let Err(error) = generation._reservation.set_child(child, !config.allow_multiple_instances) {
+                tracing::warn!(process = %self.config.id, %error, "previous child process claim not restored");
+            }
+        }
         self.config = config;
     }
     /// Learning reads only the verified owned job of a stable generation.

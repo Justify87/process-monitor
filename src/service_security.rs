@@ -480,6 +480,9 @@ fn workload_with_context(p: &crate::launch::ResolvedLaunch, context: AdmissionCo
     // launch call site rather than releasing all handles before CreateProcessW.
     let mut guards = vec![protected(&p.target)?, protected(&p.cwd)?];
     if p.executable != p.target { guards.push(protected(&p.executable).context("untrusted service runtime executable")?); }
+    // Never executed, but opened for identity: same local protected path
+    // rules (no UNC, reparse or traversal) before any identity query.
+    if let Some(child) = &p.child { guards.push(protected(&child.executable).context("untrusted service child process path")?); }
     ensure!(p.target.is_file() && p.executable.is_file() && p.cwd.is_dir(), "service application, runtime or working directory is unavailable");
     use crate::launch::TargetKind;
     if matches!(p.kind, TargetKind::Python | TargetKind::PowerShell) {

@@ -568,10 +568,6 @@ fn inspect_inner(launch: &ResolvedLaunch, claim: &Claim, reservations: &Reservat
 // per supervisor; no persistent worker, scheduler or implicit polling.
 const MAX_SCANS: usize = 2;
 const WAIT: Duration = Duration::from_secs(3);
-// Launch admission queues for a slot instead of failing as unavailable when
-// concurrent starts (at most 16 lifecycle workers) exceed the two scans.
-// Each slot is released within its own provider deadline in normal operation.
-const PERMIT_WAIT: Duration = Duration::from_secs(30);
 static SCANS: AtomicUsize = AtomicUsize::new(0);
 struct Permit;
 impl Permit {
@@ -585,14 +581,13 @@ fn bounded<T: Send + 'static>(work: impl FnOnce(&AtomicBool) -> Result<T> + Send
 }
 fn bounded_request<T: Send + 'static>(request_cancel: &AtomicBool, wait_for_permit: bool,
     work: impl FnOnce(&AtomicBool) -> Result<T> + Send + 'static) -> Result<T> {
-    let queued = std::time::Instant::now() + PERMIT_WAIT;
+    let deadline = std::time::Instant::now() + WAIT;
     let permit = loop {
         ensure!(!request_cancel.load(Ordering::Acquire), "Native discovery cancelled");
         if let Some(permit) = Permit::acquire() { break permit; }
-        ensure!(wait_for_permit && std::time::Instant::now() < queued, "Native discovery is busy");
+        ensure!(wait_for_permit && std::time::Instant::now() < deadline, "Native discovery is busy");
         thread::sleep(Duration::from_millis(10));
     };
-    let deadline = std::time::Instant::now() + WAIT;
     let cancel = Arc::new(AtomicBool::new(false));
     let cancelled = cancel.clone();
     let (tx, rx) = mpsc::sync_channel(1);
@@ -627,7 +622,6 @@ pub(crate) struct Candidate {
     args: Vec<String>,
 }
 const MAX_CANDIDATES: usize = 32;
-const MAX_TOKENS: usize = 64;
 pub(crate) fn owned_candidates(membership: std::sync::Weak<crate::job::Membership>, root: u32) -> Result<Vec<Candidate>> {
     bounded(move |cancel| {
         let scope = Scope::process(unsafe { GetCurrentProcess() })?;
@@ -647,7 +641,7 @@ pub(crate) fn owned_candidates(membership: std::sync::Weak<crate::job::Membershi
             if unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } != WAIT_TIMEOUT { continue; }
             // Any ordered subset of the actual tokens is a valid selector, so
             // bounding the suggestion never produces a non-matching profile.
-            let args = argv.into_iter().skip(1).filter(|a| !a.is_empty() && a.len() <= 1024).take(MAX_TOKENS).collect();
+            let args = argv.into_iter().skip(1).filter(|a| !a.is_empty() && a.len() <= 1024).take(crate::launch::MAX_CHILD_ARGS).collect();
             found.push(Candidate { pid: row.pid, executable: image, args });
             if found.len() >= MAX_CANDIDATES { break; }
         }
