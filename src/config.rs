@@ -19,21 +19,87 @@ pub struct Config {
     pub process: Vec<ProcessConfig>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RestartPolicy {
+    #[default]
+    Never,
+    OnFailure,
+    Always,
+}
+
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "ProcessConfigInput")]
 pub struct ProcessConfig {
     pub id: String,
     pub name: String,
     pub program: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<PathBuf>,
     pub cwd: PathBuf,
+    pub args: Vec<String>,
+    pub autostart: bool,
+    pub restart_policy: RestartPolicy,
+    pub allow_multiple_instances: bool,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// Optional user-confirmed long-lived child process (for example the
+    /// program a batch launcher starts). It supplements, never replaces, the
+    /// automatic application identity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub child: Option<ChildIdentity>,
+}
+
+/// Absolute EXE plus argument tokens that must all occur, in this order,
+/// among the process arguments. Never executed or used to launch.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ChildIdentity {
+    pub executable: PathBuf,
     #[serde(default)]
     pub args: Vec<String>,
+}
+
+// Legacy bool is accepted only at the input boundary. A canonical in-memory
+// policy and canonical output prevent contradictory persisted state.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProcessConfigInput {
+    id: String,
+    name: String,
+    program: PathBuf,
     #[serde(default)]
-    pub autostart: bool,
+    runtime: Option<PathBuf>,
+    cwd: PathBuf,
     #[serde(default)]
-    pub autorestart: bool,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub env: BTreeMap<String, String>,
+    args: Vec<String>,
+    #[serde(default)]
+    autostart: bool,
+    #[serde(default)]
+    restart_policy: Option<RestartPolicy>,
+    #[serde(default)]
+    autorestart: Option<bool>,
+    #[serde(default)]
+    allow_multiple_instances: bool,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    #[serde(default)]
+    child: Option<ChildIdentity>,
+}
+impl TryFrom<ProcessConfigInput> for ProcessConfig {
+    type Error = &'static str;
+    fn try_from(input: ProcessConfigInput) -> std::result::Result<Self, Self::Error> {
+        let legacy = input.autorestart.map(|value| if value { RestartPolicy::Always } else { RestartPolicy::Never });
+        let restart_policy = match (input.restart_policy, legacy) {
+            (Some(current), Some(old)) if current != old => return Err("conflicting restart_policy and legacy autorestart"),
+            (Some(current), _) => current,
+            (_, Some(old)) => old,
+            (None, None) => RestartPolicy::Never,
+        };
+        Ok(Self { id: input.id, name: input.name, program: input.program, runtime: input.runtime,
+            cwd: input.cwd, args: input.args, autostart: input.autostart, restart_policy,
+            allow_multiple_instances: input.allow_multiple_instances, env: input.env, child: input.child })
+    }
 }
 
 pub fn random_token() -> Result<String> {
@@ -124,15 +190,7 @@ impl Config {
             // Prefix log names to avoid reserved Windows device names.
             ensure!(ids.insert(&p.id), "duplicate process ID: {}", p.id);
             ensure!(!p.name.trim().is_empty(), "empty process name");
-            ensure!(p.program.is_absolute() && p.cwd.is_absolute(), "{}: absolute program and cwd required", p.id);
-            ensure!(!p.program.to_string_lossy().contains('\0') && !p.cwd.to_string_lossy().contains('\0') && p.args.iter().all(|a| !a.contains('\0')), "{}: NUL in command", p.id);
-            crate::environment::validate(&p.env).with_context(|| format!("{}: invalid environment overrides", p.id))?;
-            let extension = p.program.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-            ensure!(matches!(extension.as_str(), "exe" | "bat" | "cmd"), "{}: use EXE, BAT or CMD", p.id);
-            if extension != "exe" {
-                ensure!(p.args.is_empty(), "{}: batch arguments not supported; use a wrapper script", p.id);
-                ensure!(!p.program.to_string_lossy().chars().any(|c| "%!&|<>^\"\r\n".contains(c)), "{}: unsafe batch path", p.id);
-            }
+            crate::launch::validate(p)?;
         }
         Ok(())
     }
@@ -284,6 +342,48 @@ program = 'C:\Apps\test.exe'
 cwd = 'C:\Apps'
 "#, "ab".repeat(32))).unwrap()
     }
+    #[test]
+    fn restart_policy_migrates_legacy_input_and_serializes_only_canonical() {
+        let fixture = r#"id="test"
+name="Test"
+program='C:\Apps\test.exe'
+cwd='C:\Apps'
+"#;
+        for (fields, expected) in [
+            ("", RestartPolicy::Never),
+            ("autorestart=false", RestartPolicy::Never),
+            ("autorestart=true", RestartPolicy::Always),
+            ("restart_policy=\"on_failure\"", RestartPolicy::OnFailure),
+            ("restart_policy=\"always\"\nautorestart=true", RestartPolicy::Always),
+            ("restart_policy=\"never\"\nautorestart=false", RestartPolicy::Never),
+        ] {
+            let config: ProcessConfig = toml::from_str(&format!("{fixture}{fields}")).unwrap();
+            assert_eq!(config.restart_policy, expected);
+            let serialized = toml::to_string(&config).unwrap();
+            assert!(!serialized.contains("autorestart"));
+            assert!(serialized.contains("restart_policy"));
+            assert_eq!(toml::from_str::<ProcessConfig>(&serialized).unwrap().restart_policy, expected);
+            let serialized = serde_json::to_value(&config).unwrap();
+            assert!(serialized.get("autorestart").is_none());
+            assert!(serialized.get("restart_policy").is_some());
+        }
+        for fields in [
+            "restart_policy=\"never\"\nautorestart=true",
+            "restart_policy=\"on_failure\"\nautorestart=true",
+            "restart_policy=\"always\"\nautorestart=false",
+            "restart_policy=\"invalid\"",
+            "restart_polciy=\"never\"",
+        ] {
+            assert!(toml::from_str::<ProcessConfig>(&format!("{fixture}{fields}")).is_err(), "{fields}");
+        }
+        let mut legacy = serde_json::to_value(&config().process[0]).unwrap();
+        legacy.as_object_mut().unwrap().remove("restart_policy");
+        legacy["autorestart"] = true.into();
+        assert_eq!(serde_json::from_value::<ProcessConfig>(legacy.clone()).unwrap().restart_policy, RestartPolicy::Always);
+        legacy["restart_policy"] = "never".into();
+        assert!(serde_json::from_value::<ProcessConfig>(legacy).is_err());
+    }
+
     #[test]
     fn config_roundtrip_and_failed_validation_preserve_disk() {
         let dir = std::env::temp_dir().join(format!("pm-config-{}", random_token().unwrap()));

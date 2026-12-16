@@ -394,7 +394,27 @@ mod tests {
         let check_account = Account::from_credentials(
             account.local_user.as_ref().unwrap().to_str().unwrap(),
             Password(account.password.as_ref().unwrap().0.clone()))?;
-        crate::service::install_as(&image, None, account).context("provision and register dedicated account")?;
+        // Use the real tested executable, actual SCM account and the same
+        // protected PS1 resolver. No additional product process role.
+        let script = cleanup.stage.join("dedicated-fixture.ps1");
+        service_security::stage_test_file(&script,
+            b"param([switch]$KeepAlive)\r\nWrite-Output 'ULR_DEDICATED_FIXTURE_OK'\r\nif ($KeepAlive) { Start-Sleep -Seconds 90 }\r\nexit 0\r\n")?;
+        let source = cleanup.stage.join("source.toml");
+        let mut candidate = crate::config::Config::initial()?;
+        candidate.port = 8787;
+        candidate.process.push(crate::config::ProcessConfig {
+            id: "dedicated-observation".into(), name: "Dedicated observation fixture".into(),
+            program: script, runtime: Some(crate::launch::system_directory()?.join(r"WindowsPowerShell\v1.0\powershell.exe")),
+            cwd: cleanup.stage.clone(), args: vec!["-KeepAlive".into()], autostart: true, restart_policy: crate::config::RestartPolicy::Never, allow_multiple_instances: false, env: Default::default(), child: None,
+        });
+        let mut inspect = candidate.process[0].clone();
+        inspect.id = "dedicated-check".into();
+        inspect.name = "Dedicated identity check".into();
+        inspect.autostart = false;
+        inspect.args.clear();
+        candidate.process.push(inspect);
+        service_security::stage_test_file(&source, toml::to_string_pretty(&candidate)?.as_bytes())?;
+        crate::service::install_as(&image, Some(&source), account).context("provision and register dedicated account")?;
         cleanup.installed = true;
         check_account.logon(LOGON32_LOGON_SERVICE)?;
         let actual_image = service_security::image()?;
@@ -432,6 +452,47 @@ mod tests {
         ensure!(unsafe { OpenProcessToken(process.as_raw_handle(), TOKEN_QUERY, &mut token) } != 0, "query actual service token");
         let token = unsafe { OwnedHandle::from_raw_handle(token) };
         ensure!(non_admin_sid(token.as_raw_handle())? == sid, "SCM process ran under wrong principal");
+        let history_dir = config.parent().context("missing service data directory")?.join("logs").join("terminal-history");
+        let observation_deadline = Instant::now()+Duration::from_secs(30);
+        loop {
+            let evidence = fs::read_dir(&history_dir).ok().into_iter().flatten().filter_map(|e| e.ok())
+                .filter_map(|e| fs::read(e.path().join("output.vt")).ok()).find(|bytes|
+                    bytes.windows(b"ULR_DEDICATED_FIXTURE_OK".len()).any(|w| w == b"ULR_DEDICATED_FIXTURE_OK"));
+            if let Some(bytes) = evidence {
+                println!("ULR dedicated fixture output: {}", String::from_utf8_lossy(&bytes));
+                break;
+            }
+            ensure!(Instant::now()<observation_deadline, "dedicated PowerShell fixture did not start under the SCM account");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        // Exercise the product's native MI adapter in the actual SCM
+        // process, not an impersonation test or a PowerShell inspection.
+        let installed = crate::config::Config::load(&config)?;
+        let request_json = |method: &str, path: &str| -> Result<serde_json::Value> {
+            use std::io::{Read, Write};
+            let mut stream = std::net::TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([127,0,0,1], installed.port)), Duration::from_secs(3))?;
+            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+            stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+            write!(stream, "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                installed.port, installed.token)?;
+            let mut bytes = Vec::new();
+            (&mut stream).take(64 * 1024).read_to_end(&mut bytes)?;
+            let response = String::from_utf8(bytes)?;
+            ensure!(response.starts_with("HTTP/1.1 200 "), "dedicated native identity HTTP request failed");
+            let (_, body) = response.split_once("\r\n\r\n").context("missing identity response body")?;
+            Ok(serde_json::from_str(body)?)
+        };
+        let entries = request_json("GET", "/api/processes")?;
+        let root_pid = entries.as_array().context("invalid applications response")?.iter()
+            .find(|p| p["id"] == "dedicated-observation").and_then(|p| p["root_pid"].as_u64())
+            .context("dedicated native fixture no longer running")?;
+        let response = request_json("POST", "/api/processes/dedicated-check/refresh")?;
+        let evidence = &response["identity"];
+        println!("ULR native MI dedicated SCM: {evidence}");
+        ensure!(evidence["state"] == "running_managed"
+            && evidence["pids"].as_array().is_some_and(|pids| pids.iter().any(|pid| pid.as_u64() == Some(root_pid))),
+            "native MI did not verify actual dedicated account fixture");
         crate::service::manage_registered(Stop)?;
         ensure!(service.query_status()?.current_state == ServiceState::Stopped, "dedicated stop failed");
         drop(service);

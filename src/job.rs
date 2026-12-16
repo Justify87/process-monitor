@@ -1,6 +1,6 @@
 //! Windows 10 1809+ atomic job assignment and native ConPTY.
 //! All raw handles are scoped here; the rest of the app uses safe OwnedHandle.
-use crate::{config::ProcessConfig, terminal::{Output, Terminal}};
+use crate::{launch::{ResolvedLaunch, quote}, terminal::{Output, Terminal}};
 use anyhow::{Result, Context, ensure};
 use std::{
     ffi::{OsStr, c_void},
@@ -8,7 +8,6 @@ use std::{
     io,
     mem::{size_of, size_of_val, zeroed},
     os::windows::{ffi::OsStrExt, io::{AsRawHandle, FromRawHandle, OwnedHandle}},
-    path::PathBuf,
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
@@ -18,7 +17,6 @@ use windows_sys::Win32::{
     System::{
         JobObjects::*,
         Pipes::CreatePipe,
-        SystemInformation::GetSystemDirectoryW,
         Threading::*,
     },
 };
@@ -38,46 +36,6 @@ fn owned(h: HANDLE) -> io::Result<OwnedHandle> {
     if h.is_null() || h as isize == -1 { return Err(io::Error::last_os_error()); }
     // SAFETY: caller transfers a newly acquired, non-pseudo handle.
     Ok(unsafe { OwnedHandle::from_raw_handle(h) })
-}
-
-// Standard Windows CRT argument quoting, including trailing backslashes.
-fn quote(s: &str) -> String {
-    let mut out = String::from("\"");
-    let mut slashes = 0;
-    for c in s.chars() {
-        match c {
-            '\\' => slashes += 1,
-            '"' => {
-                out.extend(std::iter::repeat_n('\\', slashes * 2 + 1));
-                out.push('"');
-                slashes = 0;
-            }
-            _ => {
-                out.extend(std::iter::repeat_n('\\', slashes));
-                slashes = 0;
-                out.push(c);
-            }
-        }
-    }
-    out.extend(std::iter::repeat_n('\\', slashes * 2));
-    out.push('"');
-    out
-}
-
-fn command(p: &ProcessConfig) -> Result<(PathBuf, String)> {
-    let path = p.program.to_str().context("non-Unicode program path")?;
-    if p.program.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
-        let mut cmd = quote(path);
-        for arg in &p.args { cmd.push(' '); cmd.push_str(&quote(arg)); }
-        return Ok((p.program.clone(), cmd));
-    }
-    // Never resolve cmd.exe through PATH or a user-controlled COMSPEC.
-    let mut buf = vec![0u16; 32768];
-    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
-    ensure!(len > 0 && len < buf.len(), "cannot resolve Windows system directory");
-    let exe = PathBuf::from(String::from_utf16(&buf[..len])?).join("cmd.exe");
-    let cmd = format!("{} /D /V:OFF /S /C \"\"{}\"\"", quote(exe.to_str().context("system path")?), path);
-    Ok((exe, cmd))
 }
 
 struct Attributes {
@@ -128,7 +86,7 @@ pub(crate) struct PickerJob {
 }
 impl PickerJob {
     pub fn launch(kind: &str) -> Result<(Self, File)> {
-        ensure!(matches!(kind, "file" | "folder"), "invalid native picker role");
+        ensure!(matches!(kind, "file" | "folder" | "runtime"), "invalid native picker role");
         let exe = std::env::current_exe().context("resolve native picker executable")?;
         let command = format!("{} --native-picker {kind}", quote(exe.to_str().context("non-Unicode executable path")?));
         let mut command = wide(OsStr::new(&command));
@@ -192,18 +150,32 @@ impl PickerJob {
     }
 }
 
+// Non-owning membership view. The only job handle remains in Job. A
+// membership query holds this small lock for IsProcessInJob; Drop clears
+// the view under the same lock before closing the handle. No observer can
+// extend the handle lifetime or defeat JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.
+pub(crate) struct Membership(std::sync::Mutex<Option<usize>>);
+impl Membership {
+    pub(crate) fn contains(&self, process: &OwnedHandle) -> io::Result<bool> {
+        let handle = self.0.lock().map_err(|_| io::Error::other("job membership unavailable"))?;
+        let Some(raw) = *handle else { return Ok(false); };
+        let mut member = 0;
+        unsafe { check(IsProcessInJob(process.as_raw_handle(), raw as HANDLE, &mut member))?; }
+        Ok(member != 0)
+    }
+}
 pub struct Job {
     handle: OwnedHandle,
+    membership: std::sync::Arc<Membership>,
     root: OwnedHandle,
     pub pid: u32,
     // Dropped after the job/root handles; the reader drains the final frame.
     _terminal: Terminal,
 }
 impl Job {
-    pub fn launch(p: &ProcessConfig, history: &std::sync::Arc<crate::history::History>, updates: Output) -> Result<Self> {
-        let (exe, cmd) = command(p)?;
-        let mut cmd = wide(OsStr::new(&cmd));
-        let exe = wide(exe.as_os_str());
+    pub fn launch(p: &ResolvedLaunch, history: &std::sync::Arc<crate::history::History>, updates: Output) -> Result<Self> {
+        let mut cmd = wide(OsStr::new(&p.command_line));
+        let exe = wide(p.executable.as_os_str());
         let cwd = wide(p.cwd.as_os_str());
         let env = crate::environment::block(&p.env)?;
         let (env_ptr, env_flag) = env.as_ref().map_or((null(), 0), |block| (block.as_ptr().cast::<c_void>(), CREATE_UNICODE_ENVIRONMENT));
@@ -234,7 +206,12 @@ impl Job {
         // Both handles are returned by successful CreateProcessW.
         let root = owned(info.hProcess)?;
         let _thread = owned(info.hThread)?;
-        Ok(Self { handle, root, pid: info.dwProcessId, _terminal: terminal })
+        let membership = std::sync::Arc::new(Membership(std::sync::Mutex::new(Some(handle.as_raw_handle() as usize))));
+        Ok(Self { handle, membership, root, pid: info.dwProcessId, _terminal: terminal })
+    }
+
+    pub(crate) fn membership(&self) -> std::sync::Weak<Membership> {
+        std::sync::Arc::downgrade(&self.membership)
     }
 
     pub fn active(&self) -> io::Result<u32> {
@@ -256,6 +233,12 @@ impl Job {
     }
     pub fn stop(&self) -> io::Result<()> {
         unsafe { check(TerminateJobObject(self.handle.as_raw_handle(), 1)) }
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        *self.membership.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -282,14 +265,44 @@ mod tests {
         assert_eq!(unsafe { WaitForSingleObject(picker.process(), 0) }, WAIT_OBJECT_0);
     }
     #[test]
+    fn membership_view_does_not_keep_native_job_alive() {
+        let dir = std::env::temp_dir().join(format!("pm-membership-{}", crate::config::random_token().unwrap()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let system = crate::launch::system_directory().unwrap();
+        let p = crate::config::ProcessConfig { id:"membership".into(), name:"Membership".into(),
+            program:system.join("PING.EXE"), runtime:None, cwd:system,
+            args:vec!["-n".into(),"63".into(),"127.0.0.1".into()], autostart:false,
+            restart_policy:crate::config::RestartPolicy::Never, allow_multiple_instances:false, env:Default::default(), child: None };
+        let history = crate::history::History::open(dir.join("terminal-history"), 256);
+        let job = Job::launch(&crate::launch::resolve(&p, false).unwrap(), &history, crate::terminal::output()).unwrap();
+        let view = job.membership().upgrade().unwrap();
+        let process = owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, job.pid) }).unwrap();
+        assert!(view.contains(&process).unwrap());
+        assert_eq!(unsafe { WaitForSingleObject(process.as_raw_handle(), 0) }, 258);
+        // Keep the observer view alive throughout native job destruction.
+        drop(job);
+        assert_eq!(unsafe { WaitForSingleObject(process.as_raw_handle(), 5000) }, WAIT_OBJECT_0);
+        assert!(!view.contains(&process).unwrap());
+        drop(process); drop(view); drop(history);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match std::fs::remove_dir_all(&dir) {
+                Ok(()) => break,
+                Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) && Instant::now() < deadline =>
+                    thread::sleep(Duration::from_millis(50)),
+                Err(e) => panic!("test directory cleanup failed: {e}"),
+            }
+        }
+    }
+    #[test]
     fn batch_descendant_remains_tracked_after_root_exits() {
         let dir = std::env::temp_dir().join(format!("pm-job-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let script = dir.join("child.cmd");
         std::fs::write(&script, "@echo off\r\nstart \"\" /b ping.exe -n 60 127.0.0.1\r\nexit /b 0\r\n").unwrap();
-        let p = ProcessConfig { id:"test".into(), name:"Test".into(), program:script, cwd:dir.clone(), args:vec![], autostart:false, autorestart:false, env:Default::default() };
+        let p = crate::config::ProcessConfig { id:"test".into(), name:"Test".into(), program:script, runtime: None, cwd:dir.clone(), args:vec![], autostart:false, restart_policy: crate::config::RestartPolicy::Never, allow_multiple_instances: false, env:Default::default(), child: None };
         let history = crate::history::History::open(dir.join("terminal-history"), 256);
-        let job = Job::launch(&p, &history, crate::terminal::output()).unwrap();
+        let job = Job::launch(&crate::launch::resolve(&p, false).unwrap(), &history, crate::terminal::output()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         while job.root_pid().unwrap().is_some() && Instant::now() < deadline { thread::sleep(Duration::from_millis(50)); }
         assert!(job.root_pid().unwrap().is_none());

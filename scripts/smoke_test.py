@@ -197,6 +197,442 @@ def service_state():
     match = re.search(r"STATE\s*:\s*(\d+)", result)
     return int(match.group(1)) if match else None
 
+def ulr_runtime_feasibility(root, system, api, act, find, base, token):
+    """Native direct-script contract through the shared resolver and job path."""
+    ps_script=root/"ULR native probe.ps1"
+    ps_script.write_text("""param([string]$Named,[switch]$Flag)
+$ErrorActionPreference = 'Stop'
+$data = [ordered]@{Version=$PSVersionTable.PSVersion.ToString(); Named=$Named; Flag=[bool]$Flag; Arguments=@($args)}
+[System.IO.File]::WriteAllText($env:PM_ULR_RESULT, ($data | ConvertTo-Json -Compress -Depth 4), (New-Object System.Text.UTF8Encoding($false)))
+exit 23
+""",encoding="ascii")
+    py_script=root/"ULR native probe.py"
+    py_script.write_text("""import ctypes,json,os,sys,time
+from ctypes import wintypes
+from pathlib import Path
+k=ctypes.WinDLL('kernel32',use_last_error=True)
+k.GetCurrentProcess.restype=wintypes.HANDLE
+k.QueryFullProcessImageNameW.argtypes=[wintypes.HANDLE,wintypes.DWORD,wintypes.LPWSTR,ctypes.POINTER(wintypes.DWORD)]
+k.QueryFullProcessImageNameW.restype=wintypes.BOOL
+buffer=ctypes.create_unicode_buffer(32768)
+length=wintypes.DWORD(len(buffer))
+if not k.QueryFullProcessImageNameW(k.GetCurrentProcess(),0,buffer,ctypes.byref(length)):
+    raise ctypes.WinError(ctypes.get_last_error())
+result=Path(os.environ['PM_ULR_RESULT'])
+data=dict(argv=sys.argv[1:], executable=sys.executable, base_executable=sys._base_executable,
+          prefix=sys.prefix, base_prefix=sys.base_prefix, image=buffer.value, pid=os.getpid(), ppid=os.getppid())
+temp=result.with_suffix('.tmp')
+temp.write_text(json.dumps(data),encoding='utf-8')
+temp.replace(result)
+deadline=time.monotonic()+45
+while not result.with_suffix('.release').exists() and time.monotonic()<deadline:
+    time.sleep(.05)
+sys.exit(23)
+""",encoding="ascii")
+    venv=root/".venv"
+    subprocess.run([sys.executable,"-m","venv","--without-pip",str(venv)],check=True,timeout=30)
+    ps_candidates=[("ps51",system/"WindowsPowerShell"/"v1.0"/"powershell.exe"),
+                   ("ps7",Path(os.environ["ProgramFiles"])/"PowerShell"/"7"/"pwsh.exe")]
+    basic=["plain","two words","雪"]
+    edge=["","a\"b","trailing\\","-Literal"]
+    probes=[]
+    def add(id,program,args,expected,kind):
+        result=root/(id+".json")
+        check(program.is_file(),f"ULR native probe interpreter unavailable: {program}")
+        target=ps_script if kind.startswith("ps-") else py_script
+        probes.append((dict(id=id,name=id,program=str(target),runtime=str(program),cwd=str(root),args=args,
+            autostart=False,autorestart=False,env={"PM_ULR_RESULT":str(result)}),result,expected,kind))
+    for label,program in ps_candidates:
+        for case,args in (("basic",basic),("edge",basic+edge)):
+            add("ulr-"+label+"-"+case,program,
+                ["-Named","value","-Flag"]+args,args,
+                "ps-basic" if case=="basic" else "ps-edge")
+    add("ulr-python-venv",venv/"Scripts"/"python.exe",basic+edge,basic+edge,"python")
+    add("ulr-policy",ps_candidates[0][1],["-Named","policy"],[],"ps-policy")
+    probes[-1][0]["env"]["PSExecutionPolicyPreference"]="AllSigned"
+    settings=api("/api/settings")
+    update={k:settings[k] for k in ("instance","revision","port","debug","process")}
+    original=list(update["process"])
+    update["process"]=original+[p for p,_,_,_ in probes]
+    api("/api/settings","PUT",update)
+    failures=[]
+    def assert_runtime_candidates(target, expected):
+        available=api("/api/runtime-candidates","POST",{"target":str(target)})
+        print("ULR runtime discovery:",json.dumps({"target":str(target),"expected":[str(p) for p in expected],"available":available},ensure_ascii=True),flush=True)
+        for candidate in available:
+            check(Path(candidate).is_absolute() and Path(candidate).is_file(),
+                  f"runtime suggestion is not an existing absolute file: {candidate}")
+        for path in expected:
+            # GetSystemDirectoryW and the environment can spell the same
+            # Windows path differently. Require the actual file, not casing
+            # or spelling equality; never accept only a matching basename.
+            check(any(os.path.samefile(path,candidate) for candidate in available),
+                  f"installed interpreter {path} not suggested; available: {available!r}")
+    try:
+        saved=api("/api/settings")
+        for config,_,_,_ in probes:
+            check(next(p for p in saved["process"] if p["id"]==config["id"])["runtime"]==config["runtime"],"selected runtime changed")
+        assert_runtime_candidates(py_script,[venv/"Scripts"/"python.exe"])
+        assert_runtime_candidates(ps_script,[path for _,path in ps_candidates])
+        for config,result,expected,kind in probes:
+            id=config["id"]
+            act("start",id)
+            native=None
+            if kind=="python":
+                def live_report():
+                    item=find(id)
+                    return item if result.is_file() and item.get("phase")=="running" and item.get("root_pid") and item.get("active_processes") else None
+                native=wait(live_report,timeout=15)
+                result.with_suffix(".release").touch()
+            def completed():
+                item=find(id)
+                return item if item.get("phase") in ("exited","failed") and item.get("editable") else None
+            end=wait(completed,timeout=15)
+            data=json.loads(result.read_text(encoding="utf-8-sig")) if result.is_file() else None
+            print("ULR feasibility:",json.dumps({"id":id,"requested":expected,"actual":data,
+                  "root_exit":end["last_exit"],"native":native},ensure_ascii=True),flush=True)
+            if data is None or end["last_exit"]!=23:
+                with urllib.request.urlopen(urllib.request.Request(base+f"/api/processes/{id}/console/download",
+                        headers={"Authorization":"Bearer "+token}),timeout=4) as response:
+                    print("ULR fixture console:",repr(response.read(4096)),flush=True)
+            if kind in ("ps-basic","ps-edge") and (data is None or end["last_exit"]!=23 or
+                    data["Named"]!="value" or not data["Flag"] or data["Arguments"]!=expected):
+                failures.append(id+": baseline -File invocation did not round-trip")
+            if kind=="ps-policy" and (data is not None or end["last_exit"] in (None,0,23)):
+                failures.append(id+": unsigned script executed despite restrictive process policy")
+            if kind=="python" and (data is None or end["last_exit"]!=23 or data["argv"]!=expected or
+                    Path(data["executable"])!=Path(config["runtime"]) or
+                    Path(data["prefix"])!=venv or Path(data["base_prefix"])==venv or
+                    native["active_processes"]<2 or data["pid"]==native["root_pid"] or
+                    data["ppid"]!=native["root_pid"]):
+                failures.append(id+": venv identity or argument round-trip failed")
+        check(not failures,"; ".join(failures))
+    finally:
+        # The main smoke monitor owns the probe processes; release/stop before
+        # removing only these temporary configured applications.
+        for config,result,_,_ in probes:
+            result.with_suffix(".release").touch()
+            if not find(config["id"]).get("editable"):
+                act("stop",config["id"])
+                wait(lambda:find(config["id"]).get("editable"))
+        settings=api("/api/settings")
+        update={k:settings[k] for k in ("instance","revision","port","debug")}
+        update["process"]=original
+        api("/api/settings","PUT",update)
+
+
+def ulr_managed_claims(root,api,act,find):
+    """Competing script generations, opt-out direction and full cleanup."""
+    script=root/"managed claims.py"
+    script.write_text("import time\nprint('CLAIM_RUNNING',flush=True)\ntime.sleep(120)\n",encoding="ascii")
+    distinct=root/"distinct claims.py"
+    distinct.write_bytes(script.read_bytes())
+    # Same script through another absolute pathname, independent of args.
+    alias=root/"alias claims.py"
+    os.link(script,alias)
+    configs=[]
+    for id,target,allow in [("claim-a",script,False),("claim-b",alias,False),
+                             ("claim-optout",script,True),("claim-distinct",distinct,False)]:
+        configs.append(dict(id=id,name=id,program=str(target),runtime=sys.executable,cwd=str(root),
+            args=[id],autostart=False,autorestart=True,allow_multiple_instances=allow))
+    original=api("/api/settings")["process"]
+    def save(process):
+        settings=api("/api/settings")
+        update={k:settings[k] for k in ("instance","revision","port","debug")}
+        update["process"]=process
+        api("/api/settings","PUT",update)
+    save(original+configs)
+    def running(id):
+        return wait(lambda:find(id) if find(id).get("phase")=="running" and find(id).get("root_pid") else None)
+    def blocked(id):
+        row=wait(lambda:find(id) if find(id).get("phase")=="failed" and find(id).get("editable") else None)
+        check(row["root_pid"] is None and row["active_processes"]==0 and row["retries"]==0
+              and "already reserved by" in row["error"],"duplicate was not blocked permanently: "+str(row))
+    def stop(id):
+        act("stop",id)
+        wait(lambda:find(id).get("editable"))
+    try:
+        # Concurrent admission requests, without relying on winning order.
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(lambda id:act("start",id),("claim-a","claim-b")))
+        def pair_ready():
+            rows=[find(id) for id in ("claim-a","claim-b")]
+            return rows if sorted(r["phase"] for r in rows)==["failed","running"] else None
+        rows=wait(pair_ready)
+        winner=next(r["id"] for r in rows if r["phase"]=="running")
+        loser=next(r["id"] for r in rows if r["phase"]=="failed")
+        blocked(loser)
+        act("start","claim-distinct");running("claim-distinct")
+        act("start","claim-optout");running("claim-optout")
+        stop(winner)
+        act("start",loser);blocked(loser) # opt-out is still a reserved identity
+        stop("claim-optout")
+        act("start",loser);running(loser)
+        check(find("claim-distinct")["phase"]=="running","distinct script was interrupted")
+        print("ULR internal reservations: concurrent admission, file alias, distinct scripts, directional opt-out and cleanup verified",flush=True)
+    finally:
+        for config in configs:
+            if not find(config["id"]).get("editable"):
+                stop(config["id"])
+        save(original)
+
+
+def ulr_native_observation(root,system,api):
+    """Native provider against real external same-user processes.
+    No WMI script or mocked provider in this explicit application check."""
+    target=root/"Observed entry.py"
+    distinct=root/"Different entry.py"
+    for path in (target,distinct):
+        path.write_text("import os,time\nfrom pathlib import Path\nPath(os.environ['PM_OBSERVE_READY']).write_text('ready')\ntime.sleep(90)\n",encoding="ascii")
+    ps=root/"Observed entry.ps1"
+    ps.write_text("[IO.File]::WriteAllText($env:PM_OBSERVE_READY,'ready')\nStart-Sleep -Seconds 90\n",encoding="ascii")
+    batch=root/"Observed launcher.cmd"
+    batch.write_text('@echo off\r\necho ready > "%PM_OBSERVE_READY%"\r\nping -n 90 127.0.0.1 >nul\r\n',encoding="ascii")
+    ps51=system/"WindowsPowerShell"/"v1.0"/"powershell.exe"
+    ps7=Path(os.environ["ProgramFiles"])/"PowerShell"/"7"/"pwsh.exe"
+    configs=[
+        dict(id="observe-python",name="Observed Python",program=str(target),runtime=sys.executable,cwd=str(root),
+             restart_policy="always",env={"PM_OBSERVE_READY":str(root/"managed-observe.ready")}),
+        dict(id="observe-ps",name="Observed PowerShell",program=str(ps),runtime=str(ps7),cwd=str(root)),
+        dict(id="observe-exe",name="Observed EXE",program=str(system/"PING.EXE"),cwd=str(system),args=["-n","61","127.0.0.1"]),
+        dict(id="observe-batch",name="Observed batch",program=str(batch),cwd=str(root)),
+    ]
+    original=api("/api/settings")["process"]
+    def save(process):
+        settings=api("/api/settings")
+        update={k:settings[k] for k in ("instance","revision","port","debug")}
+        update["process"]=process
+        api("/api/settings","PUT",update)
+    save(original+configs)
+    children=[]
+    def check_state(id,expected,pid=None):
+        row=api("/api/processes/"+id+"/refresh","POST")
+        evidence=row["identity"]
+        print("ULR native MI observation:",id,json.dumps(evidence),flush=True)
+        check(evidence["state"]==expected and (pid is None or pid in evidence["pids"]),
+              f"unexpected native identity evidence for {id}: {evidence!r}")
+        check(row["editable"] and row["root_pid"] is None,"read-only observation changed managed lifecycle")
+        check(set(evidence)<= {"state","pids","checked_at","reason"},"raw observation data leaked")
+    def row(id):
+        return next(p for p in api("/api/processes") if p["id"]==id)
+    def action(id,action):
+        return api("/api/processes/"+id+"/"+action,"POST")
+    def blocked(id,expected,pid):
+        action(id,"start")
+        result=wait(lambda:row(id) if row(id)["phase"]=="failed" and row(id)["editable"] else None)
+        check(result["identity"]["state"]==expected and pid in result["identity"]["pids"]
+              and result["root_pid"] is None and result["active_processes"]==0 and result["retries"]==0,
+              "protected launch did not block permanently: "+str(result))
+    def stop(id):
+        action(id,"stop")
+        wait(lambda:row(id)["editable"])
+    def spawn(command,ready=True,**kwargs):
+        marker=root/(uuid.uuid4().hex+".ready")
+        env={**os.environ,"PM_OBSERVE_READY":str(marker)}
+        process=subprocess.Popen(command,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,stdin=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW,env=env,**kwargs)
+        children.append(process)
+        if ready:
+            def started():
+                check(process.poll() is None,"external observation fixture exited before readiness")
+                return marker.is_file()
+            wait(started)
+        return process
+    def end(process):
+        if process.poll() is None: process.terminate()
+        process.wait(timeout=10)
+    try:
+        # A matching script name in a later ordinary argument is not an
+        # entry-point match; distinct scripts on one runtime remain distinct.
+        different=spawn([sys.executable,str(distinct),str(target)])
+        check_state("observe-python","clear")
+        end(different)
+        relative=spawn([sys.executable,target.name],cwd=root)
+        check_state("observe-python","possible_duplicate",relative.pid)
+        blocked("observe-python","possible_duplicate",relative.pid)
+        stop("observe-python")
+        check(relative.poll() is None,"blocked/stop affected ambiguous external process")
+        end(relative)
+        exact=spawn([sys.executable,str(target),"different-port"])
+        check_state("observe-python","running_elsewhere",exact.pid)
+        blocked("observe-python","running_elsewhere",exact.pid)
+        stop("observe-python")
+        check(exact.poll() is None,"blocked/stop affected external process")
+        # Directional opt-out lets the configured entry launch, not adopt
+        # the external process. Stopping it leaves that process alive.
+        configs[0]["allow_multiple_instances"]=True
+        save(original+configs)
+        action("observe-python","start")
+        own=wait(lambda:row("observe-python") if row("observe-python")["phase"]=="running" else None)
+        check(own["identity"]["state"]=="disabled" and own["root_pid"]!=exact.pid,
+              "opt-out did not create its own generation")
+        wait(lambda:(root/"managed-observe.ready").is_file())
+        stop("observe-python")
+        check(exact.poll() is None,"opt-out stop affected external process")
+        configs[0]["allow_multiple_instances"]=False
+        save(original+configs)
+        end(exact)
+        check_state("observe-python","clear")
+        action("observe-python","start")
+        own=wait(lambda:row("observe-python") if row("observe-python")["phase"]=="running" else None)
+        check(own["identity"]["state"]=="clear","manual retry did not execute after external process ended")
+        stop("observe-python")
+        shell=spawn([str(ps51),"-NoProfile","-NonInteractive","-File",str(ps)])
+        check_state("observe-ps","running_elsewhere",shell.pid)
+        blocked("observe-ps","running_elsewhere",shell.pid)
+        end(shell)
+        check_state("observe-exe","clear")
+        ping=spawn([str(system/"PING.EXE"),"-n","61","127.0.0.1"],ready=False)
+        check_state("observe-exe","running_elsewhere",ping.pid)
+        blocked("observe-exe","running_elsewhere",ping.pid)
+        end(ping)
+        check_state("observe-batch","unconfigured")
+        cmd=system/"cmd.exe"
+        # This is the exact resolver grammar. The child is only the
+        # disposable fixture ping; kill its tree explicitly in cleanup.
+        launcher=spawn(f'"{cmd}" /D /V:OFF /S /C ""{batch}""',executable=str(cmd),cwd=root)
+        check_state("observe-batch","running_elsewhere",launcher.pid)
+        blocked("observe-batch","running_elsewhere",launcher.pid)
+        print("ULR native MI desktop: exact entrypoints, alternate runtime, relative ambiguity, ended PID, permanent admission blocks, explicit opt-out, manual recovery and no foreign process control verified",flush=True)
+    finally:
+        for config in configs:
+            if not row(config["id"])["editable"]:
+                stop(config["id"])
+        for process in children:
+            if process.poll() is None:
+                subprocess.run([str(system/"taskkill.exe"),"/PID",str(process.pid),"/T","/F"],
+                    stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=False,timeout=10)
+            end(process)
+        save(original)
+
+
+def ulr_child_profile(root,system,api):
+    """Learned child identity of a batch launcher: owned-job detection,
+    running profile edit without interruption, reservation, external match,
+    overlap warning and conflicting running edit rejection."""
+    batch=root/"child launcher.cmd"
+    batch.write_text('@echo off\r\nping -n 120 127.0.0.2 >nul\r\n',encoding="ascii")
+    ping=system/"PING.EXE"
+    configs=[dict(id="child-batch",name="Child batch",program=str(batch),cwd=str(root)),
+             dict(id="child-exe",name="Child EXE",program=str(ping),cwd=str(system),args=["-n","120","127.0.0.2"])]
+    original=api("/api/settings")["process"]
+    def save(process):
+        settings=api("/api/settings")
+        update={k:settings[k] for k in ("instance","revision","port","debug")}
+        update["process"]=process
+        return api("/api/settings","PUT",update)
+    def rejected(process,marker):
+        try: save(process)
+        except urllib.error.HTTPError as error:
+            detail=error.read(8192).decode("utf-8",errors="replace")
+            check(error.code==400 and marker in detail,f"unexpected rejection: {error.code} {detail}")
+            return
+        raise AssertionError("settings change was accepted: "+marker)
+    def row(id): return next(p for p in api("/api/processes") if p["id"]==id)
+    def action(id,name): return api("/api/processes/"+id+"/"+name,"POST")
+    def running(id): return wait(lambda:row(id) if row(id)["phase"]=="running" and row(id)["root_pid"] else None)
+    def stop(id):
+        action(id,"stop");wait(lambda:row(id)["editable"])
+    def evidence(id,expected,pid=None):
+        found=api("/api/processes/"+id+"/refresh","POST")["identity"]
+        print("ULR child profile evidence:",id,json.dumps(found),flush=True)
+        check(found["state"]==expected and (pid is None or pid in found["pids"]),f"unexpected evidence for {id}: {found!r}")
+    external=[]
+    save(original+configs)
+    try:
+        evidence("child-batch","unconfigured")
+        action("child-batch","start");launcher=running("child-batch")
+        def detected():
+            try: found=api("/api/processes/child-batch/child-candidates","POST")
+            except urllib.error.HTTPError as error:
+                if error.code==503: return None  # native scan slot busy; explicit retry
+                raise
+            return found if any(Path(c["executable"]).name.lower()=="ping.exe" for c in found) else None
+        candidates=wait(detected)
+        print("ULR child candidates:",json.dumps(candidates),flush=True)
+        check(all(c["pid"]!=launcher["root_pid"] for c in candidates),"launcher root offered as child")
+        child=next(c for c in candidates if Path(c["executable"]).name.lower()=="ping.exe")
+        check(child["args"]==["-n","120","127.0.0.2"],"owned child arguments not detected exactly: "+str(child))
+        configs[0]["child"]={"executable":child["executable"],"args":["127.0.0.2"]}
+        saved=save(original+configs)
+        check(any("identify the same application" in w for w in saved.get("warnings",[])),"overlap warning missing: "+str(saved.get("warnings")))
+        after=row("child-batch")
+        check(after["phase"]=="running" and after["root_pid"]==launcher["root_pid"],"profile edit interrupted running generation")
+        stored=next(p for p in api("/api/settings")["process"] if p["id"]=="child-batch")
+        check(stored.get("child")==configs[0]["child"],"child profile not persisted")
+        rejected(original+[dict(configs[0],name="Renamed while running"),configs[1]],"only its child process")
+        action("child-exe","start")
+        blocked=wait(lambda:row("child-exe") if row("child-exe")["phase"]=="failed" and row("child-exe")["editable"] else None)
+        check("already reserved by child-batch" in blocked["error"] and blocked["root_pid"] is None,"child claim did not reserve: "+str(blocked))
+        stop("child-batch")
+        evidence("child-batch","clear")
+        outside=subprocess.Popen([str(ping),"-n","120","127.0.0.2"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,creationflags=subprocess.CREATE_NO_WINDOW)
+        external.append(outside)
+        evidence("child-batch","running_elsewhere",outside.pid)
+        outside.terminate();outside.wait(timeout=10)
+        # A running profile edit that would hide an overlap is rejected and
+        # (scoped to 127.0.0.2: the main ping fixture is another PING.EXE)
+        # leaves both generations and the saved profile unchanged.
+        configs[0].pop("child")
+        save(original+configs)
+        action("child-exe","start");exe=running("child-exe")
+        action("child-batch","start");launcher=running("child-batch")
+        rejected(original+[dict(configs[0],child={"executable":child["executable"],"args":["127.0.0.2"]}),configs[1]],"overlaps running application child-exe")
+        check(row("child-exe")["root_pid"]==exe["root_pid"] and row("child-batch")["root_pid"]==launcher["root_pid"],"rejected edit affected running applications")
+        check("child" not in next(p for p in api("/api/settings")["process"] if p["id"]=="child-batch"),"rejected child profile persisted")
+        print("ULR child profile: owned-job detection, running profile edit, reservation, external match, overlap warning and conflict rejection verified",flush=True)
+    finally:
+        for config in configs:
+            if not row(config["id"])["editable"]: stop(config["id"])
+        for process in external:
+            if process.poll() is None: process.kill()
+            process.wait(timeout=10)
+        save(original)
+
+
+def ulr_restart_policies(root,api,act,find):
+    """Actual root exit codes exercise the canonical recovery policy."""
+    script=root/"restart policy.py"
+    script.write_text("import sys\nsys.exit(int(sys.argv[1]))\n",encoding="ascii")
+    original=api("/api/settings")["process"]
+    cases=[]
+    for policy in ("never","on_failure","always"):
+        for code in (0,23):
+            id="retry-"+policy.replace("_","-")+"-"+str(code)
+            expected=policy=="always" or (policy=="on_failure" and code!=0)
+            cases.append((dict(id=id,name=id,program=str(script),runtime=sys.executable,cwd=str(root),
+                args=[str(code)],autostart=False,restart_policy=policy),code,expected))
+    def save(process):
+        settings=api("/api/settings")
+        update={k:settings[k] for k in ("instance","revision","port","debug")}
+        update["process"]=process
+        api("/api/settings","PUT",update)
+    save(original+[config for config,_,_ in cases])
+    try:
+        for config,code,expected in cases:
+            id=config["id"]
+            act("start",id)
+            def completed():
+                row=find(id)
+                return row if row.get("phase") in ("exited","failed","restart_wait") else None
+            row=wait(completed)
+            phase="restart_wait" if expected else ("exited" if code==0 else "failed")
+            check(row["last_exit"]==code and row["phase"]==phase and row["retries"]==int(expected),
+                  "incorrect native recovery policy: "+str(row))
+            # The operator's stop cancels a pending retry under all policies.
+            act("stop",id)
+            wait(lambda:find(id).get("editable"))
+        print("ULR recovery policy: native zero/nonzero exits, canonical policies and explicit stop verified",flush=True)
+    finally:
+        for config,_,_ in cases:
+            if not find(config["id"]).get("editable"):
+                act("stop",config["id"])
+                wait(lambda:find(config["id"]).get("editable"))
+        save(original)
+
+
 def smoke(exe):
     with tempfile.TemporaryDirectory(prefix="pm-smoke-") as directory:
         root = Path(directory)
@@ -210,7 +646,11 @@ def smoke(exe):
         def app(id, program, cwd, args, retry):
             return dict(id=id, name=id, program=str(program), cwd=str(cwd), args=args, autostart=True, autorestart=retry)
         entries = [app("ping", system/"PING.EXE", system, ["-n","120","127.0.0.1"], True),
-                   app("listener", sys.executable, root, [str(script), str(listener_port)], False)]
+                   # The listener measures generation teardown handles below.
+                   # Opt out of instance discovery: the Windows WMI/RPC client
+                   # keeps its own self-trimming handle pool (bounded, run
+                   # 49830287893) that is unrelated to job/ConPTY cleanup.
+                   {**app("listener", sys.executable, root, [str(script), str(listener_port)], False),"allow_multiple_instances":True}]
         pause_script=root/"pause.cmd"
         pause_script.write_text("@echo off\necho CMD_PAUSE_READY\npause >nul\necho CMD_PAUSE_RETURNED\nping -n 120 127.0.0.1 >nul\n",encoding="ascii")
         input_script=root/"input.py"
@@ -290,6 +730,10 @@ time.sleep(180)
             settings=api("/api/settings")
             check("token" not in settings,"token leaked")
             check(settings["terminal_retention_mib"]==256,"legacy configuration default retention missing")
+            policies={p["id"]:p for p in settings["process"]}
+            check(policies["ping"]["restart_policy"]=="always" and policies["listener"]["restart_policy"]=="never",
+                  "legacy restart policy migration changed intent")
+            check(all("autorestart" not in p for p in settings["process"]),"legacy policy leaked into canonical settings")
             denied("/api/console/legacy","GET",401,auth=False)
             denied("/api/console/sessions","GET",403,origin="http://example.org")
             check(api("/api/console/legacy")==[{"name":"process-old.log","bytes":len(original)}],"legacy inventory incorrect")
@@ -478,6 +922,11 @@ time.sleep(180)
                 print(f"20 finalized native generations: monitor handles before={before} after={after}")
                 check(after<=before,"monitor handles grew across finalized generations")
             finally:kernel.CloseHandle(monitor_handle)
+            ulr_runtime_feasibility(root,system,api,act,find,base,token)
+            ulr_managed_claims(root,api,act,find)
+            ulr_restart_policies(root,api,act,find)
+            ulr_native_observation(root,system,api)
+            ulr_child_profile(root,system,api)
             act("start","listener");listener=running("listener");wait(listener_ready)
             # An idle live HTTP stream must not retain its connection through
             # shutdown, even before native owned-process teardown completes.
@@ -499,7 +948,7 @@ time.sleep(180)
             for log in root.glob("*.log"):
                 print(log.name, log.read_text(encoding="utf-8",errors="replace")[-2000:])
 
-def protected_object(path,data=None,allow_sibling_creation=False):
+def protected_object(path,data=None,allow_sibling_creation=False,allow_file_write=False):
     import msvcrt
     class SecurityAttributes(ctypes.Structure):
         _fields_=[("nLength",wintypes.DWORD),("lpSecurityDescriptor",ctypes.c_void_p),
@@ -523,6 +972,9 @@ def protected_object(path,data=None,allow_sibling_creation=False):
     if allow_sibling_creation:
         check(data is None,"creation ACE only applies to directories")
         sddl+="(A;;0x2;;;BU)"
+    if allow_file_write:
+        check(data is not None,"write ACE fixture only applies to files")
+        sddl+="(A;;0x2;;;BU)"
     if not convert(sddl,1,ctypes.byref(descriptor),None):raise ctypes.WinError(ctypes.get_last_error())
     try:
         attr=SecurityAttributes(ctypes.sizeof(SecurityAttributes),descriptor,False)
@@ -533,6 +985,55 @@ def protected_object(path,data=None,allow_sibling_creation=False):
             if handle==ctypes.c_void_p(-1).value:raise ctypes.WinError(ctypes.get_last_error())
             with os.fdopen(msvcrt.open_osfhandle(handle,os.O_BINARY|os.O_WRONLY),"wb") as file:file.write(data)
     finally:local_free(descriptor)
+
+
+def protected_python_fixture(staged):
+    import shutil
+    base=Path(sys.base_prefix)
+    source_venv=staged.parent/("pm-venv-source-"+uuid.uuid4().hex)
+    runtime=staged/"Python base"
+    env=staged/"Python environment"
+    protected_object(runtime)
+    protected_object(env)
+    protected_object(env/"Scripts")
+    protected_object(env/"Lib")
+    protected_object(env/"Lib"/"site-packages")
+    try:
+        # Stage genuine installed CPython runtime, not a mock executable.
+        # Avoid copying unrelated packages and tooling.
+        for path in base.iterdir():
+            if path.is_file() and (path.name.lower()=="python.exe" or path.suffix.lower() in (".dll",".zip")):
+                protected_object(runtime/path.name,path.read_bytes())
+        for name in ("Lib","DLLs"):
+            source=base/name
+            dest=runtime/name
+            protected_object(dest)
+            for path in source.rglob("*"):
+                rel=path.relative_to(source)
+                if any(part.lower() in ("site-packages","__pycache__","test","tests","idlelib","tkinter","turtledemo","ensurepip","venv") for part in rel.parts):
+                    continue
+                target=dest/rel
+                if path.is_dir():protected_object(target)
+                elif path.is_file() and path.suffix.lower() in (".py",".pyd",".dll",".zip",".txt",".pem",".dat"):
+                    protected_object(target,path.read_bytes())
+        subprocess.run([sys.executable,"-m","venv","--without-pip",str(source_venv)],check=True,timeout=30)
+        protected_object(env/"Scripts"/"python.exe",(source_venv/"Scripts"/"python.exe").read_bytes())
+    finally:
+        if source_venv.exists():shutil.rmtree(source_venv)
+    cfg=env/"pyvenv.cfg"
+    content=("home = "+str(runtime)+"\ninclude-system-site-packages = false\nversion = "+sys.version.split()[0]+"\n").encode("utf-8")
+    protected_object(cfg,content)
+    protected_object(env/"Lib"/"site-packages"/"ulr_fixture.py",b"VALUE = 'PROTECTED_VENV_SITE_PACKAGE'\n")
+    script=staged/"trusted.py"
+    protected_object(script,("""import sys,site,os,ulr_fixture,time
+assert sys.flags.isolated and sys.flags.ignore_environment and not site.ENABLE_USER_SITE
+assert os.path.normcase(sys.prefix)==os.path.normcase(sys.argv[1])
+assert os.path.normcase(sys.base_prefix)==os.path.normcase(sys.argv[2])
+assert os.path.normcase(os.path.dirname(__file__)) not in [os.path.normcase(p) for p in sys.path]
+print(ulr_fixture.VALUE,flush=True)
+time.sleep(180)
+""").encode("utf-8"))
+    return runtime,env,cfg,content,script
 
 
 def protected_service_smoke(exe):
@@ -557,11 +1058,13 @@ def protected_service_smoke(exe):
     source=staged/"config.toml"
     fixed_port=port()
     script=staged/"child.cmd"
+    removed_script=staged/"removed.cmd"
     child_name="pm-child-"+uuid.uuid4().hex+".exe"
     protected_object(staged)
     try:
         protected_object(staged/child_name,(system/"PING.EXE").read_bytes())
         protected_object(script,('@echo off\r\necho SERVICE_CONPTY_READY\r\nstart "" /b "'+str(staged/child_name)+'" -n 120 127.0.0.1\r\n').encode("ascii"))
+        protected_object(removed_script,b"@echo off\r\nexit /b 0\r\n")
         protected_object(image,exe.read_bytes())
         writable_parent=staged/"sibling-creation"
         protected_object(writable_parent,allow_sibling_creation=True)
@@ -569,7 +1072,9 @@ def protected_service_smoke(exe):
         protected_object(insecure_image,exe.read_bytes())
         rows=[f"port={fixed_port}",f'token="{secrets.token_hex(32)}"',"[[process]]",
               'id="child"','name="Owned child tree"',f'program={json.dumps(str(script))}',
-              f'cwd={json.dumps(str(staged))}',"args=[]","autostart=true","autorestart=false"]
+              f'cwd={json.dumps(str(staged))}',"args=[]","autostart=true","autorestart=false",
+              "[[process]]",'id="removed"','name="Unavailable workload"',f'program={json.dumps(str(removed_script))}',
+              f'cwd={json.dumps(str(staged))}',"args=[]","autostart=true","autorestart=true"]
         protected_object(source,("\n".join(rows)+"\n").encode("utf-8"))
     except BaseException:
         shutil.rmtree(staged)
@@ -662,9 +1167,16 @@ def protected_service_smoke(exe):
         def child():
             item=api("/api/processes")[0]
             return item if item.get("active_processes",0) and item.get("phase")=="running" else None
+        removed_script.unlink()
         command("sc.exe","start","ProcessMonitor")
         wait(lambda:service_state()==4)
         wait(child)
+        def removed_failed():
+            item=next(p for p in api("/api/processes") if p["id"]=="removed")
+            return item if item["phase"]=="failed" and item["editable"] else None
+        blocked=wait(removed_failed)
+        check(blocked["root_pid"] is None and blocked["active_processes"]==0 and blocked["retries"]==0
+              and blocked["error"],"missing service workload was not isolated as permanent failure")
         initial_child=wait(owned_child)
         with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{fixed_port}/api/processes/child/console",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
             terminal_data(response,b"SERVICE_CONPTY_READY")
@@ -703,9 +1215,194 @@ def protected_service_smoke(exe):
         command("sc.exe","start","ProcessMonitor");wait(lambda:service_state()==4)
         wait(child)
         before_remove=wait(owned_child)
-        check(api("/api/settings")["process"][0]["name"]=="Persisted child","service persistence failed")
-        command(str(image),"uninstall-service");installed=False
+        settings=api("/api/settings")
+        check(settings["process"][0]["name"]=="Persisted child","service persistence failed")
+        check(settings["process"][1]["id"]=="removed","unavailable entry was discarded during save")
+        blocked=wait(removed_failed)
+        check(blocked["retries"]==0,"unavailable workload unexpectedly retried after service restart")
+        # Replace the missing file with a readable but untrusted one. No
+        # workload may run merely because it was admitted at import time.
+        protected_object(removed_script,b"@echo off\r\nexit /b 31\r\n",allow_file_write=True)
+        api("/api/processes/removed/start","POST")
+        denied=wait(removed_failed)
+        check(denied["root_pid"] is None and denied["active_processes"]==0 and denied["retries"]==0
+              and "untrusted service path" in denied["error"],"unsafe retained workload was not denied")
+        repaired=staged/"repaired.cmd"
+        protected_object(repaired,b"@echo off\r\necho REPAIRED_WORKLOAD\r\nexit /b 0\r\n")
+        update={k:settings[k] for k in ("instance","revision","port","debug","process")}
+        update["process"][1].update(program=str(repaired),autostart=False,restart_policy="never")
+        api("/api/settings","PUT",update)
+        api("/api/processes/removed/start","POST")
+        def repaired_exited():
+            item=next(p for p in api("/api/processes") if p["id"]=="removed")
+            return item if item["phase"]=="exited" and item["editable"] else None
+        check(wait(repaired_exited)["last_exit"]==0,"repaired service workload did not complete successfully")
+        settings=api("/api/settings")
+        update={k:settings[k] for k in ("instance","revision","port","debug","process")}
+        update["process"]=[p for p in update["process"] if p["id"]!="removed"]
+        api("/api/settings","PUT",update)
+        check(len(api("/api/processes"))==1,"repaired entry could not be removed while sibling runs")
+        # A venv redirector is not a complete trust boundary. Exercise the
+        # actual protected runtime, then change its base and startup paths.
+        runtime,venv,venv_cfg,venv_content,python_script=protected_python_fixture(staged)
+        settings=api("/api/settings")
+        update={k:settings[k] for k in ("instance","revision","port","debug","process")}
+        entry=dict(id="protected-python",name="Protected Python",program=str(python_script),
+            runtime=str(venv/"Scripts"/"python.exe"),cwd=str(staged),args=[str(venv),str(runtime)],
+            autostart=False,autorestart=True)
+        update["process"].append(entry)
+        update["process"].append({**entry,"id":"protected-python-check","name":"Protected Python check"})
+        api("/api/settings","PUT",update)
+        def python_row():
+            return next(p for p in api("/api/processes") if p["id"]=="protected-python")
+        def stop_python():
+            api("/api/processes/protected-python/stop","POST")
+            wait(lambda:python_row()["editable"])
+        def start_python():
+            api("/api/processes/protected-python/start","POST")
+            with urllib.request.urlopen(urllib.request.Request(
+                    f"http://127.0.0.1:{fixed_port}/api/processes/protected-python/console",
+                    headers={"Authorization":"Bearer "+token}),timeout=10) as response:
+                terminal_data(response,b"PROTECTED_VENV_SITE_PACKAGE")
+            running=wait(lambda:python_row() if python_row()["active_processes"]>=2 else None)
+            check(running["phase"]=="running","protected Python tree not running")
+        def expect_denial(marker):
+            api("/api/processes/protected-python/start","POST")
+            denied=wait(lambda:python_row() if python_row()["phase"]=="failed" and python_row()["editable"] else None)
+            check(denied["root_pid"] is None and denied["active_processes"]==0 and denied["retries"]==0
+                and marker in denied["error"],"protected runtime did not fail closed: "+str(denied))
+            check(child() is not None,"blocked runtime interrupted healthy sibling")
+        start_python()
+        native=api("/api/processes/protected-python-check/refresh","POST")["identity"]
+        print("ULR native MI LocalService:",json.dumps(native),flush=True)
+        check(native["state"]=="running_managed" and python_row()["root_pid"] in native["pids"],
+              "native MI did not verify real protected venv root: "+str(native))
+        stop_python()
+        ended_evidence=api("/api/processes/protected-python-check/refresh","POST")["identity"]
+        check(ended_evidence["state"]=="clear","native MI retained ended protected process: "+str(ended_evidence))
+        # Explicitly make base home untrusted, independently of hosted-tool ACL.
+        untrusted=staged/"untrusted-python"
+        protected_object(untrusted,allow_sibling_creation=True)
+        venv_cfg.unlink()
+        protected_object(venv_cfg,("home = "+str(untrusted)+"\ninclude-system-site-packages = false\n").encode("utf-8"))
+        expect_denial("untrusted Python base installation")
+        venv_cfg.unlink();protected_object(venv_cfg,venv_content,allow_file_write=True)
+        expect_denial("untrusted service path")
+        venv_cfg.unlink();protected_object(venv_cfg,venv_content)
+        pth=venv/"Lib"/"site-packages"/"unsafe.pth"
+        protected_object(pth,(str(staged)+"\n").encode("utf-8"))
+        expect_denial(".pth paths must stay inside")
+        pth.unlink()
+        protected_object(pth,b"import ulr_fixture\n")
+        expect_denial("executable .pth startup hooks")
+        pth.unlink()
+        start_python();stop_python()
+        settings=api("/api/settings")
+        update={k:settings[k] for k in ("instance","revision","port","debug","process")}
+        update["process"]=[p for p in update["process"] if p["id"] not in ("protected-python","protected-python-check")]
+        api("/api/settings","PUT",update)
+        print("ULR protected Python: real venv/base tree, isolated startup, trusted site package, changed base/config/.pth denied, recovery passed",flush=True)
+        # Direct Windows PowerShell 5.1 and PowerShell 7 on the real
+        # LocalService identity. Native MI observation is covered above.
+        ps51_probe=staged/"ps51-native.ps1"
+        protected_object(ps51_probe,b"Write-Output 'ULR_PROTECTED_PS51_OK'\r\nexit 0\r\n")
+        ps7_probe=staged/"ps7-native.ps1"
+        protected_object(ps7_probe,("""$roots = @($env:PSModulePath -split ';' | Where-Object { $_ } | ForEach-Object {
+  [ordered]@{ exists=[IO.Directory]::Exists($_); inEngine=$_.StartsWith($PSHOME,[StringComparison]::OrdinalIgnoreCase);
+  inProgramFiles=$_.StartsWith($env:ProgramFiles,[StringComparison]::OrdinalIgnoreCase) }
+})
+Write-Output ('ULR_PS7_STARTUP ' + ($roots | ConvertTo-Json -Compress))
+Write-Output 'ULR_PROTECTED_PS7_OK'
+exit 0
+""").encode("ascii"))
+        settings=api("/api/settings")
+        update={k:settings[k] for k in ("instance","revision","port","debug","process")}
+        # Reproduce the original issue with the actual runner distribution;
+        # report keys, not configuration values. Do not edit the installed PS7.
+        ps7_runtime=Path(os.environ["ProgramFiles"])/"PowerShell"/"7"/"pwsh.exe"
+        ps7_configuration=ps7_runtime.parent/"powershell.config.json"
+        if ps7_configuration.exists():
+            print("ULR installed PowerShell 7 startup keys:",
+                  sorted(json.loads(ps7_configuration.read_text(encoding="utf-8-sig")).keys()),flush=True)
+        # Discriminating negative admission fixtures. No copied interpreter is
+        # ever executed: actual positive execution uses the installed engine.
+        rejected_runtime=staged/"rejected-pwsh"
+        protected_object(rejected_runtime)
+        protected_object(rejected_runtime/"Modules")
+        protected_object(rejected_runtime/"pwsh.exe",ps7_runtime.read_bytes())
+        rejected_config=rejected_runtime/"powershell.config.json"
+        for config_bytes,untrusted,marker in [
+                (json.dumps({"PSModulePath":str(staged/"untrusted-python")}).encode("utf-8"),False,"PSModulePath overrides"),
+                (b'{"Microsoft.PowerShell:ExecutionPolicy":"RemoteSigned"}',True,"untrusted service path")]:
+            protected_object(rejected_config,config_bytes,allow_file_write=untrusted)
+            settings=api("/api/settings")
+            update={k:settings[k] for k in ("instance","revision","port","debug","process")}
+            update["process"].append(dict(id="rejected-ps7",name="Rejected PS7 runtime",program=str(ps7_probe),
+                runtime=str(rejected_runtime/"pwsh.exe"),cwd=str(staged),args=[],autostart=False,autorestart=False))
+            try:
+                api("/api/settings","PUT",update)
+            except urllib.error.HTTPError as error:
+                detail=error.read(8192).decode("utf-8",errors="replace")
+                check(error.code==400 and marker in detail,f"unexpected PS7 startup rejection: {detail}")
+                print("ULR PowerShell startup denied as expected:",detail,flush=True)
+            else:
+                raise AssertionError("untrusted or unsupported PowerShell startup configuration accepted")
+            check(all(p["id"]!="rejected-ps7" for p in api("/api/settings")["process"]),
+                  "rejected runtime was persisted")
+            rejected_config.unlink()
+        script_admission_errors=[]
+        admitted=[]
+        for id,target,runtime,marker in [
+                ("service-ps51",ps51_probe,system/"WindowsPowerShell"/"v1.0"/"powershell.exe",b"ULR_PROTECTED_PS51_OK"),
+                ("service-ps7",ps7_probe,Path(os.environ["ProgramFiles"])/"PowerShell"/"7"/"pwsh.exe",b"ULR_PROTECTED_PS7_OK")]:
+            # Isolate each engine's admission result so the first rejection
+            # cannot obscure the other engine's contract. Never launch a
+            # rejected script or accept the rejection as a passing test.
+            settings=api("/api/settings")
+            update={k:settings[k] for k in ("instance","revision","port","debug","process")}
+            update["process"].append(dict(id=id,name=id,program=str(target),runtime=str(runtime),
+                cwd=str(staged),args=[],autostart=False,autorestart=False))
+            try:
+                api("/api/settings","PUT",update)
+            except urllib.error.HTTPError as error:
+                detail=error.read(8192).decode("utf-8",errors="replace")
+                message=f"{id}: HTTP {error.code}: {detail}"
+                print("ULR protected PowerShell admission rejection:",message,flush=True)
+                script_admission_errors.append(message)
+                continue
+            print("ULR protected PowerShell admission accepted:",id,str(runtime),flush=True)
+            admitted.append((id,marker))
+        for id,marker in admitted:
+            api("/api/processes/"+id+"/start","POST")
+            item=wait(lambda:next((p for p in api("/api/processes") if p["id"]==id
+                and p["phase"] in ("failed","exited") and p["editable"]),None))
+            with urllib.request.urlopen(urllib.request.Request(
+                    f"http://127.0.0.1:{fixed_port}/api/processes/{id}/console/download",
+                    headers={"Authorization":"Bearer "+token}),timeout=4) as response:
+                transcript=response.read()
+            print("ULR protected PowerShell experiment:",id,repr(transcript[:8192]),flush=True)
+            check(item["last_exit"]==0 and marker in transcript,"protected PowerShell fixture failed: "+str(item))
+        settings=api("/api/settings")
+        update={k:settings[k] for k in ("instance","revision","port","debug","process")}
+        update["process"]=[p for p in update["process"] if p["id"] not in ("service-ps51","service-ps7")]
+        api("/api/settings","PUT",update)
+        check(not script_admission_errors,"; ".join(script_admission_errors))
+        # The service integrity gate is independent of workload admission:
+        # grant an unauthorized principal access to the private config and
+        # require actual SCM startup to fail, not merely reject a workload.
+        command("sc.exe","stop","ProcessMonitor");wait(lambda:service_state()==1)
         ended(before_remove)
+        command("icacls",str(actual_config),"/grant","*S-1-5-32-545:(R)")
+        try:
+            raw("sc.exe","start","ProcessMonitor")
+            wait(lambda:service_state()==1)
+            try:
+                with socket.create_connection(("127.0.0.1",fixed_port),timeout=1):
+                    raise AssertionError("untrusted supervisor configuration exposed a listener")
+            except OSError:pass
+        finally:
+            command("icacls",str(actual_config),"/remove:g","*S-1-5-32-545")
+        command(str(image),"uninstall-service");installed=False
         check(actual_config.is_file(),"uninstall removed service data")
         check(raw("sc.exe","query","ProcessMonitor").returncode==1060,"own service not removed")
         print("Protected LocalService provisioning, image identity, SCM and ACL checks, workload denial, persistence and data retention passed")

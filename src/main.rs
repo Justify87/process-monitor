@@ -9,6 +9,12 @@ mod desktop_session;
 #[cfg(windows)]
 mod job;
 #[cfg(windows)]
+mod launch;
+#[cfg(windows)]
+mod identity;
+#[cfg(windows)]
+mod observation;
+#[cfg(windows)]
 mod terminal;
 #[cfg(windows)]
 mod history;

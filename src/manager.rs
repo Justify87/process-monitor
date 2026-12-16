@@ -1,12 +1,27 @@
-use crate::{config::ProcessConfig, job::Job};
+use crate::{config::{ProcessConfig, RestartPolicy}, job::Job};
 use serde::Serialize;
-use std::{path::PathBuf, time::{Duration, Instant},
+use std::{time::{Duration, Instant},
     sync::{Arc, Mutex, atomic::{AtomicBool, AtomicUsize, Ordering}},
     thread::{self, JoinHandle}};
 
 const MAX_RETRIES: u8 = 5;
 const RETRY_DELAY: Duration = Duration::from_secs(5);
 const STABLE: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy)]
+enum RetryCause { Exit(Option<u32>), TransientLaunch }
+
+impl RestartPolicy {
+    fn permits(self, cause: RetryCause) -> bool {
+        match (self, cause) {
+            (Self::Never, _) => false,
+            (Self::Always, _) => true,
+            (Self::OnFailure, RetryCause::Exit(Some(code))) => code != 0,
+            (Self::OnFailure, RetryCause::TransientLaunch) => true,
+            (Self::OnFailure, RetryCause::Exit(None)) => false,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Serialize, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
@@ -24,8 +39,97 @@ impl LifecyclePermit {
 impl Drop for LifecyclePermit {
     fn drop(&mut self) { LIFECYCLE_WORKERS.fetch_sub(1, Ordering::AcqRel); }
 }
+// Permanent admission failures require operator repair, not automatic retry.
+enum LaunchFailure {
+    Permanent(anyhow::Error),
+    Transient(anyhow::Error),
+    Blocked(crate::observation::Evidence),
+}
+// One reservation set per supervisor. A generation acquires its claim
+// after resolution on the native worker and holds it through Job destruction
+// and terminal cleanup. No filesystem calls or provider work under this lock.
+#[derive(Default)]
+pub(crate) struct Reservations(Mutex<Vec<Arc<ReservedClaim>>>);
+struct ReservedClaim {
+    owner: String,
+    // Only the optional child selector changes after acquisition.
+    claim: Mutex<crate::identity::Claim>,
+    job: Mutex<std::sync::Weak<crate::job::Membership>>,
+}
+struct Reservation {
+    registry: Arc<Reservations>,
+    claim: Arc<ReservedClaim>,
+}
+impl Reservations {
+    fn acquire(self: &Arc<Self>, launch: &crate::launch::ResolvedLaunch) -> anyhow::Result<Reservation> {
+        let claim = crate::identity::Claim::from_launch(launch)?;
+        let mut live = self.0.lock().map_err(|_| anyhow::anyhow!("application reservation unavailable"))?;
+        if !launch.allow_multiple_instances {
+            if let Some(other) = live.iter().find(|other| other.current().matches(&claim)) {
+                anyhow::bail!("Application already reserved by {}. Stop that application or explicitly allow multiple instances.", other.owner);
+            }
+        }
+        let claim = Arc::new(ReservedClaim { owner: launch.id.clone(), claim: Mutex::new(claim), job: Mutex::new(std::sync::Weak::new()) });
+        live.push(claim.clone());
+        Ok(Reservation { registry: self.clone(), claim })
+    }
+}
+impl ReservedClaim {
+    fn current(&self) -> crate::identity::Claim { self.claim.lock().unwrap_or_else(|e| e.into_inner()).clone() }
+}
+impl Reservation {
+    fn attach(&self, job: &Job) {
+        *self.claim.job.lock().unwrap_or_else(|e| e.into_inner()) = job.membership();
+    }
+    fn claim(&self) -> crate::identity::Claim { self.claim.current() }
+    // Atomic with every other acquisition: a protected profile edit cannot
+    // hide an overlap with any active or in-flight generation.
+    fn set_child(&self, child: Option<crate::identity::Selector>, protected: bool) -> anyhow::Result<Option<crate::identity::Selector>> {
+        let live = self.registry.0.lock().map_err(|_| anyhow::anyhow!("application reservation unavailable"))?;
+        let mut own = self.claim.claim.lock().unwrap_or_else(|e| e.into_inner());
+        let candidate = own.with_child(child);
+        if protected {
+            if let Some(other) = live.iter().find(|other| !Arc::ptr_eq(other, &self.claim) && other.current().matches(&candidate)) {
+                anyhow::bail!("Child process identity overlaps running application {}. Stop it or explicitly allow multiple instances.", other.owner);
+            }
+        }
+        let previous = own.child().cloned();
+        *own = candidate;
+        Ok(previous)
+    }
+}
+impl Reservations {
+    // OS membership, never PID/name heuristics. The registry lock is not
+    // held across native queries, and observers cannot control owned jobs.
+    pub(crate) fn owner_of(&self, process: &std::os::windows::io::OwnedHandle) -> Option<String> {
+        let claims = self.0.lock().ok()?.clone();
+        for claim in claims {
+            let handle = claim.job.lock().ok()?.upgrade();
+            if handle.as_ref().is_some_and(|job| job.contains(process).unwrap_or(false)) {
+                return Some(claim.owner.clone());
+            }
+        }
+        None
+    }
+}
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let mut live = self.registry.0.lock().unwrap_or_else(|e| e.into_inner());
+        live.retain(|claim| !Arc::ptr_eq(claim, &self.claim));
+    }
+}
+// Rust drops fields in declaration order. The job and terminal boundary are
+// destroyed before the reservation is released, even on cancellation/panic.
+struct Generation {
+    job: Job,
+    _reservation: Reservation,
+}
+impl std::ops::Deref for Generation {
+    type Target = Job;
+    fn deref(&self) -> &Job { &self.job }
+}
 enum Worker {
-    Launch { task: JoinHandle<anyhow::Result<Job>>, cancel: Arc<AtomicBool> },
+    Launch { task: JoinHandle<Result<(Generation, crate::observation::Evidence), LaunchFailure>>, cancel: Arc<AtomicBool> },
     Close(JoinHandle<()>),
 }
 impl Worker {
@@ -44,17 +148,21 @@ pub struct Snapshot {
     uptime_seconds: Option<u64>,
     last_exit: Option<u32>,
     error: Option<String>,
-    autorestart: bool,
+    restart_policy: RestartPolicy,
     retries: u8,
     editable: bool,
+    profile_editable: bool,
+    identity: Option<crate::observation::Evidence>,
+    allow_multiple_instances: bool,
 }
 
 pub struct Entry {
     config: ProcessConfig,
     history: Arc<crate::history::History>,
     output: crate::terminal::Output,
-    job: Option<Job>,
+    job: Option<Generation>,
     worker: Option<Worker>,
+    reservations: Arc<Reservations>,
     phase: Phase,
     started: Option<Instant>,
     pending: Option<Instant>,
@@ -67,22 +175,75 @@ pub struct Entry {
     active: Option<u32>,
     pid: Option<u32>,
     service: bool,
+    identity: Option<crate::observation::Evidence>,
+    inspection: u64,
 }
 
 impl Entry {
     pub fn new(config: ProcessConfig, history: Arc<crate::history::History>) -> Self {
         let desired = config.autostart;
-        let mut e = Self { config, history, output:crate::terminal::output(), job:None, worker:None, phase:Phase::Stopped, started:None, pending:None, desired, stopping:false, retries:0, exit:None, error:None, observation_error:None, active:Some(0), pid:None, service:false };
+        let mut e = Self { config, history, output:crate::terminal::output(), job:None, worker:None, reservations:Arc::new(Reservations::default()), phase:Phase::Stopped, started:None, pending:None, desired, stopping:false, retries:0, exit:None, error:None, observation_error:None, active:Some(0), pid:None, service:false, identity:None, inspection:0 };
         if desired { e.pending = Some(Instant::now()); e.phase = Phase::RestartWait; }
         e
     }
     pub fn for_service(mut self, service: bool) -> Self { self.service = service; self }
+    pub(crate) fn with_reservations(mut self, reservations: Arc<Reservations>) -> Self {
+        self.reservations = reservations;
+        self
+    }
     pub fn id(&self) -> &str { &self.config.id }
     pub fn terminal(&self) -> tokio::sync::watch::Receiver<crate::terminal::OutputState> {
         self.output.subscribe()
     }
     pub fn config(&self) -> &ProcessConfig { &self.config }
     pub fn editable(&self) -> bool { !self.has_job() && self.pending.is_none() }
+    pub fn generation(&self) -> u64 { self.output.borrow().generation }
+    pub(crate) fn begin_inspection(&mut self) -> Option<(ProcessConfig, u64)> {
+        if !self.editable() { return None; }
+        self.inspection = self.inspection.wrapping_add(1);
+        Some((self.config.clone(), self.inspection))
+    }
+    pub(crate) fn publish_inspection(&mut self, ticket: u64, evidence: crate::observation::Evidence) -> bool {
+        if !self.editable() || self.inspection != ticket { return false; }
+        self.identity = Some(evidence);
+        true
+    }
+    /// A stable running generation (no launch/teardown worker, no queued
+    /// start) may change only its optional child profile.
+    pub(crate) fn profile_editable(&self) -> bool {
+        self.editable() || (self.job.is_some() && self.worker.is_none() && !self.stopping && self.pending.is_none())
+    }
+    pub(crate) fn profile_only(old: &ProcessConfig, new: &ProcessConfig) -> bool {
+        old.child != new.child && ProcessConfig { child: old.child.clone(), ..new.clone() } == *old
+    }
+    /// Reserve the new child selector first, then persist; `revert_profile`
+    /// restores it if persistence fails. Never terminates any process.
+    pub(crate) fn update_profile(&mut self, config: ProcessConfig, child: Option<crate::identity::Selector>)
+        -> anyhow::Result<Option<crate::identity::Selector>> {
+        anyhow::ensure!(self.profile_editable() && Self::profile_only(&self.config, &config),
+            "Stop {} before changing it. While running, only its child process may change.", self.id());
+        let previous = match &self.job {
+            Some(generation) => generation._reservation.set_child(child, !config.allow_multiple_instances)?,
+            None => None,
+        };
+        self.config = config;
+        Ok(previous)
+    }
+    pub(crate) fn revert_profile(&mut self, config: ProcessConfig, child: Option<crate::identity::Selector>) {
+        // Another generation may have reserved an overlap meanwhile. Never
+        // restore an unchecked claim; keep the narrower one in that case.
+        if let Some(generation) = &self.job {
+            if let Err(error) = generation._reservation.set_child(child, !config.allow_multiple_instances) {
+                tracing::warn!(process = %self.config.id, %error, "previous child process claim not restored");
+            }
+        }
+        self.config = config;
+    }
+    /// Learning reads only the verified owned job of a stable generation.
+    pub(crate) fn learning_scope(&self) -> Option<(std::sync::Weak<crate::job::Membership>, u32, u64)> {
+        let generation = self.job.as_ref().filter(|_| self.profile_editable())?;
+        Some((generation.membership(), generation.pid, self.generation()))
+    }
     pub fn new_idle(config: ProcessConfig, history: Arc<crate::history::History>) -> Self {
         let mut entry = Self::new(config, history);
         entry.pending = None;
@@ -90,9 +251,9 @@ impl Entry {
         entry.phase = Phase::Stopped;
         entry
     }
-    fn retry(&mut self, now: Instant) {
+    fn retry(&mut self, now: Instant, cause: RetryCause) {
         self.pending = None;
-        if self.desired && self.config.autorestart && self.retries < MAX_RETRIES {
+        if self.desired && self.config.restart_policy.permits(cause) && self.retries < MAX_RETRIES {
             self.retries += 1;
             self.pending = Some(now + RETRY_DELAY);
             self.phase = Phase::RestartWait;
@@ -101,14 +262,25 @@ impl Entry {
             self.desired = false;
         }
     }
-    fn launch_failed(&mut self, e: anyhow::Error) {
+    fn launch_failed(&mut self, failure: LaunchFailure) {
         if self.stopping {
             self.complete_generation(Instant::now());
         } else {
+            let (e, retryable) = match failure {
+                LaunchFailure::Permanent(e) => (e, false),
+                LaunchFailure::Transient(e) => (e, true),
+                LaunchFailure::Blocked(evidence) => {
+                    let message = evidence.block_message().unwrap_or("Instance protection rejected this launch");
+                    let error = anyhow::anyhow!("{message}. Resolve the conflict and retry, or explicitly allow multiple instances.");
+                    self.identity = Some(evidence);
+                    (error, false)
+                }
+            };
             tracing::warn!(process = %self.config.id, error = %e, "launch failed");
             self.error = Some(format!("{e:#}"));
             self.phase = Phase::Failed;
-            self.retry(Instant::now());
+            if retryable { self.retry(Instant::now(), RetryCause::TransientLaunch); }
+            else { self.pending = None; self.desired = false; }
         }
     }
     fn launch(&mut self) {
@@ -120,6 +292,8 @@ impl Entry {
         };
         self.pending = None;
         self.stopping = false;
+        self.inspection = self.inspection.wrapping_add(1);
+        self.identity = None;
         self.error = None;
         self.observation_error = None;
         self.phase = Phase::Starting;
@@ -127,26 +301,44 @@ impl Entry {
         let history = self.history.clone();
         let updates = self.output.clone();
         let service = self.service;
+        let reservations = self.reservations.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancelled = cancel.clone();
         // Native process creation and failure cleanup may block. Do not do
         // either on the manager mutex or an HTTP executor thread.
         match thread::Builder::new().name("process-launch".into()).spawn(move || {
             let _permit = permit;
-            let _guards = if service { crate::service_security::workload(&config)? } else { Vec::new() };
-            anyhow::ensure!(!cancelled.load(Ordering::Acquire), "launch cancelled");
-            let job = Job::launch(&config, &history, updates)?;
+            let resolved = crate::launch::resolve(&config, service).map_err(LaunchFailure::Permanent)?;
+            let _guards = crate::launch::admit(&resolved, service).map_err(LaunchFailure::Permanent)?;
+            if cancelled.load(Ordering::Acquire) {
+                return Err(LaunchFailure::Permanent(anyhow::anyhow!("launch cancelled")));
+            }
+            let reservation = reservations.acquire(&resolved).map_err(LaunchFailure::Permanent)?;
+            if cancelled.load(Ordering::Acquire) {
+                return Err(LaunchFailure::Permanent(anyhow::anyhow!("launch cancelled")));
+            }
+            let evidence = crate::observation::inspect_resolved(
+                resolved.clone(), reservation.claim(), reservations.clone(), &cancelled);
+            if cancelled.load(Ordering::Acquire) {
+                return Err(LaunchFailure::Permanent(anyhow::anyhow!("launch cancelled")));
+            }
+            if evidence.block_message().is_some() {
+                return Err(LaunchFailure::Blocked(evidence));
+            }
+            let native = Job::launch(&resolved, &history, updates).map_err(LaunchFailure::Transient)?;
+            reservation.attach(&native);
+            let job = Generation { job: native, _reservation: reservation };
             if cancelled.load(Ordering::Acquire) {
                 let _ = job.stop();
                 // Job's kill-on-close and terminal drain complete before this
                 // worker resolves; no replacement can overlap this generation.
                 drop(job);
-                anyhow::bail!("launch cancelled");
+                return Err(LaunchFailure::Permanent(anyhow::anyhow!("launch cancelled")));
             }
-            Ok(job)
+            Ok((job, evidence))
         }) {
             Ok(task) => self.worker = Some(Worker::Launch { task, cancel }),
-            Err(e) => self.launch_failed(e.into()),
+            Err(e) => self.launch_failed(LaunchFailure::Transient(e.into())),
         }
     }
     fn complete_generation(&mut self, now: Instant) {
@@ -158,8 +350,12 @@ impl Entry {
             self.phase = Phase::Stopped;
             if self.desired { self.pending = Some(now); self.phase = Phase::RestartWait; }
         } else {
-            self.phase = if self.exit == Some(0) { Phase::Exited } else { Phase::Failed };
-            self.retry(now);
+            self.phase = match self.exit {
+                Some(0) => Phase::Exited,
+                Some(_) => Phase::Failed,
+                None => Phase::Unknown,
+            };
+            self.retry(now, RetryCause::Exit(self.exit));
         }
     }
     fn close_generation(&mut self) {
@@ -188,7 +384,8 @@ impl Entry {
         if let Some(worker) = self.worker.take() {
             match worker {
                 Worker::Launch { task, .. } => match task.join() {
-                    Ok(Ok(job)) => {
+                    Ok(Ok((job, evidence))) => {
+                        self.identity = Some(evidence);
                         self.pid = Some(job.pid);
                         self.active = None;
                         self.job = Some(job);
@@ -319,8 +516,9 @@ impl Entry {
             id:self.config.id.clone(), name:self.config.name.clone(), phase:self.phase,
             root_pid:self.pid, active_processes:self.active,
             uptime_seconds:self.started.map(|s| s.elapsed().as_secs()),
-            last_exit:self.exit, error:self.observation_error.clone().or_else(|| self.error.clone()), autorestart:self.config.autorestart,
-            retries:self.retries, editable:self.editable(),
+            last_exit:self.exit, error:self.observation_error.clone().or_else(|| self.error.clone()), restart_policy:self.config.restart_policy,
+            retries:self.retries, editable:self.editable(), profile_editable:self.profile_editable(), identity:self.identity.clone(),
+            allow_multiple_instances:self.config.allow_multiple_instances,
         }
     }
 }
@@ -328,13 +526,14 @@ impl Entry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     fn entry(autostart: bool) -> Entry {
         // Intentionally invalid executable; tests exercise intent and budget without spawning.
         let config = ProcessConfig {
             id: "state-test".into(), name: "State test".into(),
             program: PathBuf::from(r"C:\nonexistent-pm-test\missing.exe"),
-            cwd: PathBuf::from(r"C:\nonexistent-pm-test"),
-            args: vec![], autostart, autorestart: true, env:Default::default(),
+            runtime: None, cwd: PathBuf::from(r"C:\nonexistent-pm-test"),
+            args: vec![], autostart, restart_policy: crate::config::RestartPolicy::Always, allow_multiple_instances: false, env:Default::default(), child: None,
         };
         Entry::new(config, crate::history::History::open(std::env::temp_dir().join(format!("pm-intent-store-{}", crate::config::random_token().unwrap())), 256))
     }
@@ -359,7 +558,7 @@ mod tests {
     fn stop_cancels_due_retry_without_launching() {
         let mut e = entry(false);
         e.desired = true;
-        e.retry(Instant::now() - RETRY_DELAY);
+        e.retry(Instant::now() - RETRY_DELAY, RetryCause::Exit(Some(1)));
         assert_stop_cancels_pending(e, "retry");
     }
     #[test]
@@ -369,9 +568,9 @@ mod tests {
         let system = PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot")).join("System32");
         let mut e = Entry::new(ProcessConfig {
             id: "queued".into(), name: "Queued restart".into(),
-            program: system.join("PING.EXE"), cwd: system,
-            args: vec!["-n".into(), "60".into(), "127.0.0.1".into()],
-            autostart: false, autorestart: true, env:Default::default(),
+            program: system.join("PING.EXE"), runtime: None, cwd: system,
+            args: vec!["-n".into(), "62".into(), "127.0.0.1".into()],
+            autostart: false, restart_policy: crate::config::RestartPolicy::Always, allow_multiple_instances: false, env:Default::default(), child: None,
         }, crate::history::History::open(dir.join("terminal-history"), 256));
         e.action("start").unwrap();
         let launch_deadline = Instant::now() + Duration::from_secs(10);
@@ -425,13 +624,13 @@ mod tests {
         let history = crate::history::History::open(dir.join("terminal-history"), 256);
         let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
         let make = |id: &str, program: PathBuf, cwd: PathBuf, args: Vec<String>| {
-            Entry::new(ProcessConfig { id: id.into(), name: id.into(), program, cwd,
-                args, autostart: false, autorestart: false, env: Default::default() }, history.clone())
+            Entry::new(ProcessConfig { id: id.into(), name: id.into(), program, runtime: None, cwd,
+                args, autostart: false, restart_policy: crate::config::RestartPolicy::Never, allow_multiple_instances: false, env: Default::default(), child: None }, history.clone())
         };
         let mut stalled = make("stall", system.join("PING.EXE"), system.clone(),
             vec!["-n".into(), "60".into(), "127.0.0.1".into()]);
         let mut other = make("other", system.join("PING.EXE"), system,
-            vec!["-n".into(), "60".into(), "127.0.0.1".into()]);
+            vec!["-n".into(), "61".into(), "127.0.0.1".into()]);
         let (entered, release) = history.stall_recording_for_test("stall");
         stalled.action("start").unwrap();
         let blocked_since = entered.recv_timeout(Duration::from_secs(5))
@@ -527,19 +726,61 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
+    fn restart_policy_distinguishes_exit_unknown_transient_and_stop() {
+        for policy in [RestartPolicy::Never, RestartPolicy::OnFailure, RestartPolicy::Always] {
+            for exit in [Some(0), Some(1), None] {
+                let mut e = entry(false);
+                e.config.restart_policy = policy;
+                e.desired = true;
+                e.exit = exit;
+                e.complete_generation(Instant::now());
+                let expected = policy == RestartPolicy::Always
+                    || (policy == RestartPolicy::OnFailure && exit == Some(1));
+                assert_eq!(e.pending.is_some(), expected, "{policy:?}, {exit:?}");
+                assert_eq!(e.retries, u8::from(expected));
+                if !expected {
+                    assert_eq!(e.phase, match exit {
+                        Some(0) => Phase::Exited, Some(_) => Phase::Failed, None => Phase::Unknown,
+                    });
+                    assert!(!e.desired);
+                }
+            }
+            let mut transient = entry(false);
+            transient.config.restart_policy = policy;
+            transient.desired = true;
+            transient.launch_failed(LaunchFailure::Transient(anyhow::anyhow!("transient")));
+            assert_eq!(transient.pending.is_some(), policy != RestartPolicy::Never);
+            let mut permanent = entry(false);
+            permanent.config.restart_policy = policy;
+            permanent.desired = true;
+            permanent.launch_failed(LaunchFailure::Permanent(anyhow::anyhow!("permanent")));
+            assert!(permanent.pending.is_none() && !permanent.desired);
+            for restart in [false, true] {
+                let mut stopped = entry(false);
+                stopped.config.restart_policy = policy;
+                stopped.stopping = true;
+                stopped.desired = restart;
+                stopped.complete_generation(Instant::now());
+                assert_eq!(stopped.pending.is_some(), restart);
+                assert_eq!(stopped.retries, 0);
+            }
+        }
+    }
+
+    #[test]
     fn retry_budget_is_capped_and_resets_after_stable_run() {
         let mut e = entry(false);
         let now = Instant::now();
         e.desired = true;
         for attempt in 1..=MAX_RETRIES {
             e.pending = None;
-            e.retry(now);
+            e.retry(now, RetryCause::Exit(Some(1)));
             assert_eq!(e.retries, attempt);
             assert_eq!(e.pending, Some(now + RETRY_DELAY));
         }
         e.pending = None;
         e.phase = Phase::Failed;
-        e.retry(now);
+        e.retry(now, RetryCause::Exit(Some(1)));
         assert!(!e.desired && e.pending.is_none());
         e.started = Some(now);
         e.reset_retry_budget(now + STABLE - Duration::from_secs(1));

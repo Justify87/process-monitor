@@ -320,6 +320,55 @@ def main():
             workdir.mkdir()
             program=page.locator('[data-key="program"]')
             cwd=page.locator('[data-key="cwd"]')
+            runtime=page.locator('[data-key="runtime"]')
+            expect(runtime).to_be_hidden()
+            script=appdir/"Script ü 雪.ps1"
+            script.write_text("Write-Output 'UI_SCRIPT_OK'\nexit 0\n",encoding="ascii")
+            page.get_by_role("button",name="Browse application…").click()
+            choose_picker(owner_pid,"file",script)
+            expect(program).to_have_value(str(script))
+            expect(runtime).to_be_visible()
+            expect(runtime).to_be_empty()
+            page.get_by_role("button",name="Find installed interpreters").click()
+            choices=page.get_by_role("combobox",name="Available interpreters")
+            expect(choices).to_be_visible()
+            ps51=system/"WindowsPowerShell"/"v1.0"/"powershell.exe"
+            offered=choices.locator("option").evaluate_all("(options) => options.map(o => o.value)")
+            matching=[value for value in offered if os.path.samefile(ps51,value)]
+            assert len(matching)==1, f"expected one Windows PowerShell interpreter, got {offered!r}"
+            choices.select_option(matching[0])
+            page.get_by_role("button",name="Use selected interpreter").click()
+            # Preserve the exact string explicitly selected in the editor.
+            expect(runtime).to_have_value(matching[0])
+            ps7=Path(os.environ["ProgramFiles"])/"PowerShell"/"7"/"pwsh.exe"
+            page.get_by_role("button",name="Browse interpreter…").click()
+            choose_picker(owner_pid,"runtime",ps7)
+            expect(runtime).to_have_value(str(ps7))
+            page.get_by_role("button",name="Browse interpreter…").click()
+            choose_picker(owner_pid,"runtime")
+            expect(runtime).to_have_value(str(ps7))
+            page.locator('[data-key="name"]').fill("Direct script from UI")
+            page.get_by_role("button",name="Save application").click()
+            expect(page.get_by_role("heading",name="Direct script from UI")).to_be_visible()
+            configured=tomllib.loads(path.read_text(encoding="utf-8"))["process"]
+            assert len(configured)==1 and Path(configured[0]["program"])==script and Path(configured[0]["runtime"])==ps7
+            page.get_by_role("button",name="Check other instances",exact=True).click()
+            expect(page.get_by_text("No matching instance found",exact=False)).to_be_visible(timeout=8000)
+            page.get_by_role("button",name="Start",exact=True).click()
+            def script_done():
+                response=page.request.get(urllib.parse.urljoin(page.url,"/api/processes"),
+                    headers={"Authorization":"Bearer "+url.split("#")[1]},timeout=4000)
+                assert response.ok
+                item=response.json()[0]
+                assert item["phase"]!="failed",f"direct script UI launch failed: {item}"
+                return item if item["phase"]=="exited" and item["editable"] else None
+            assert wait(script_done)["last_exit"]==0
+            page.once("dialog",lambda dialog:dialog.accept())
+            page.get_by_role("button",name="Remove",exact=True).click()
+            expect(page.locator("#total")).to_have_text("0")
+            page.get_by_role("button",name="Add application").click()
+            page.locator('[data-key="name"]').fill("Ping from UI")
+            expect(runtime).to_be_hidden()
             page.get_by_role("button",name="Browse application…").click()
             choose_picker(owner_pid,"file",selected)
             expect(program).to_have_value(str(selected))
@@ -392,7 +441,24 @@ def main():
             second_row=page.locator("#processes article").filter(has_text="Parallel terminal")
             second_row.get_by_role("button",name="Start",exact=True).click()
             second_row.get_by_role("button",name="Console",exact=True).click()
-            expect(second_row.locator(".xterm-rows")).to_contain_text("127.0.0.2",timeout=10000)
+            try:
+                expect(second_row.locator(".xterm-rows")).to_contain_text("127.0.0.2",timeout=10000)
+            except AssertionError:
+                # Intermittent once (PR run 49835431311): record the viewer,
+                # process and session state needed to locate the cause.
+                status=second_row.locator("[data-console=status]").text_content()
+                connection=second_row.locator("[data-connection]").first.get_attribute("data-connection")
+                rows=page.request.get(urllib.parse.urljoin(page.url,"/api/processes"),headers=headers).json()
+                sessions=page.request.get(urllib.parse.urljoin(page.url,"/api/console/sessions"),headers=headers).json()
+                rendered=second_row.locator("[data-console=status]").get_attribute("data-rendered-bytes")
+                second_id=next(r["id"] for r in rows if r["name"]=="Parallel terminal")
+                captured=page.request.get(urllib.parse.urljoin(page.url,f"/api/processes/{second_id}/console/download"),headers=headers)
+                print("Parallel terminal diagnostics:",json.dumps({"status":status,"connection":connection,"rendered_bytes":rendered,
+                    "captured":captured.status,"captured_bytes":repr(captured.body()[:600]) if captured.ok else captured.text()[:200],
+                    "rows_text":second_row.locator(".xterm-rows").text_content()[:300],
+                    "processes":[{k:r.get(k) for k in ("id","name","phase","root_pid","error")} for r in rows],
+                    "sessions":[{k:x.get(k) for k in ("app_id","recording","bytes")} for x in sessions]}),flush=True)
+                raise
             expect(first_row.locator(".xterm-rows")).to_contain_text("127.0.0.1")
             assert first_terminal.evaluate("(node) => node.isConnected")
             assert first_button.evaluate("(node) => node.isConnected")
@@ -789,6 +855,8 @@ def main():
                     expect(service_page.locator("#editor-panel")).to_be_visible()
                     expect(service_page.get_by_role("button",name="Browse application…")).to_have_count(0)
                     expect(service_page.get_by_role("button",name="Browse folder…")).to_have_count(0)
+                    expect(service_page.get_by_role("button",name="Browse interpreter…")).to_have_count(0)
+                    expect(service_page.get_by_role("button",name="Find installed interpreters")).to_have_count(0)
                     service_page.get_by_role("button",name="Back to applications").click()
                     service_page.get_by_role("button",name="Settings",exact=True).click()
                     expect(service_page.locator("#startup-settings")).to_be_hidden()
@@ -820,13 +888,14 @@ def main():
                         page.get_by_role("button",name="Add argument").click()
                         page.locator("[data-arg]").last.fill(argument)
                     page.locator('[data-key="autostart"]').check()
-                    page.locator('[data-key="autorestart"]').check()
+                    page.locator('[data-key="restart_policy"]').select_option("on_failure")
                     page.get_by_role("button",name="Save application").click()
                     expect(page.get_by_role("heading",name="Parallel check")).to_be_visible()
                     expect(page.locator(".phase.stopped")).to_have_text("Stopped")
                     seeded=tomllib.loads(path.read_text(encoding="utf-8"))
                     assert seeded["port"]==8787 and len(seeded["process"])==1
-                    assert seeded["process"][0]["autostart"] and seeded["process"][0]["autorestart"]
+                    assert seeded["process"][0]["autostart"] and seeded["process"][0]["restart_policy"]=="on_failure"
+                    assert "autorestart" not in seeded["process"][0]
                     # Exit only the old desktop. Exercise clean activation while
                     # the service stays live and continues owning its port.
                     exit_monitor(page,proc)

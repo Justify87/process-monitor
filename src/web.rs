@@ -1,4 +1,4 @@
-use crate::{config::{Config, ProcessConfig}, manager::Entry};
+use crate::{config::{Config, ProcessConfig}, manager::{Entry, Reservations}};
 use serde::{Deserialize, Serialize};
 use anyhow::{Context, Result};
 use axum::{
@@ -9,7 +9,7 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
-use std::{future::Future, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::Duration};
+use std::{collections::HashMap, future::Future, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::Duration};
 
 struct App {
     token: String,
@@ -21,6 +21,7 @@ struct App {
     config_path: PathBuf,
     history: Arc<crate::history::History>,
     viewers: Arc<tokio::sync::Semaphore>,
+    settings_admission: Arc<tokio::sync::Semaphore>,
     exports: Arc<tokio::sync::Semaphore>,
     grants: Mutex<std::collections::HashMap<String, DownloadGrant>>,
     shutdown: tokio::sync::watch::Sender<bool>,
@@ -33,6 +34,7 @@ struct SettingsState {
     revision: u64,
     instance: String,
     entries: Vec<Entry>,
+    reservations: Arc<Reservations>,
 }
 #[derive(Serialize)]
 struct Settings {
@@ -50,6 +52,9 @@ struct Settings {
     can_quit: bool,
     desktop: bool,
     separate_desktop: bool,
+    // Save responses only: configured entries with overlapping identities.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -146,10 +151,95 @@ async fn action(State(app): State<Shared>, RoutePath((id, action)): RoutePath<(S
     Json(e.snapshot()).into_response()
 }
 
+// Explicit read-only identity check. Ordinary status polling never starts
+// native discovery. Fence publication by settings revision and entry ticket;
+// a start/edit/remove racing this call cannot publish stale evidence.
+async fn refresh_identity(State(app): State<Shared>, RoutePath(id): RoutePath<String>) -> Response {
+    let (revision, config, ticket, reservations) = {
+        let Ok(mut guard) = app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
+        let Some(state) = guard.as_mut() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
+        if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
+        let Some(entry) = state.entries.iter_mut().find(|e| e.id() == id) else { return StatusCode::NOT_FOUND.into_response(); };
+        entry.observe();
+        let Some((config, ticket)) = entry.begin_inspection() else {
+            return (StatusCode::CONFLICT, "Stop this application before checking other instances.").into_response();
+        };
+        (state.revision, config, ticket, state.reservations.clone())
+    };
+    let service = app.mode == Mode::Service;
+    let Ok(evidence) = tokio::task::spawn_blocking(move || crate::observation::inspect(config, service, reservations)).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let Ok(mut guard) = app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
+    let Some(state) = guard.as_mut() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
+    if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
+    let stale = || (StatusCode::CONFLICT, "Application changed while checking instances. Check again.").into_response();
+    if state.revision != revision { return stale(); }
+    let Some(entry) = state.entries.iter_mut().find(|e| e.id() == id) else { return stale(); };
+    entry.observe();
+    if !entry.publish_inspection(ticket, evidence) { return stale(); }
+    Json(entry.snapshot()).into_response()
+}
+
+// Explicit learning request for a stable running generation. Only processes
+// verified in this application's own job are offered; nothing is persisted.
+async fn child_candidates(State(app): State<Shared>, RoutePath(id): RoutePath<String>) -> Response {
+    let scope = {
+        let Ok(mut guard) = app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
+        let Some(state) = guard.as_mut() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
+        if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
+        let Some(entry) = state.entries.iter_mut().find(|e| e.id() == id) else { return StatusCode::NOT_FOUND.into_response(); };
+        entry.observe();
+        entry.learning_scope()
+    };
+    let Some((membership, root, generation)) = scope else {
+        return (StatusCode::CONFLICT, "Start this application and wait until it is running to detect its processes.").into_response();
+    };
+    let candidates = match tokio::task::spawn_blocking(move || crate::observation::owned_candidates(membership, root)).await {
+        Ok(Ok(candidates)) => candidates,
+        Ok(Err(e)) => return (StatusCode::SERVICE_UNAVAILABLE, format!("Process detection unavailable: {e}")).into_response(),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    let Ok(mut guard) = app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
+    let Some(state) = guard.as_mut() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
+    let Some(entry) = state.entries.iter_mut().find(|e| e.id() == id) else { return StatusCode::NOT_FOUND.into_response(); };
+    entry.observe();
+    if entry.learning_scope().is_none_or(|(_, _, current)| current != generation) {
+        return (StatusCode::CONFLICT, "Application restarted or stopped while detecting processes. Try again.").into_response();
+    }
+    Json(candidates).into_response()
+}
+
+// Advisory only: name configured pairs whose identities overlap so the user
+// is not surprised by a later blocked start. Read-only file identity checks.
+fn overlap_warnings(candidate: &Config, changed: &[String], service: bool) -> Vec<String> {
+    let claims: Vec<_> = candidate.process.iter().map(|p| crate::launch::resolve(p, service).ok()
+        .filter(|l| !service || local_paths(l))
+        .and_then(|l| crate::identity::Claim::from_launch(&l).ok())).collect();
+    let mut warnings = Vec::new();
+    for (i, a) in candidate.process.iter().enumerate() {
+        for (j, b) in candidate.process.iter().enumerate().skip(i + 1) {
+            if !(changed.contains(&a.id) || changed.contains(&b.id)) { continue; }
+            if a.allow_multiple_instances && b.allow_multiple_instances { continue; }
+            if claims[i].as_ref().zip(claims[j].as_ref()).is_some_and(|(x, y)| x.matches(y)) {
+                warnings.push(format!("{} and {} identify the same application. Only one of them can run unless multiple instances are allowed for both.", a.name, b.name));
+            }
+        }
+    }
+    warnings.truncate(8);
+    warnings
+}
+// Protected mode never opens remote paths for advisory checks.
+fn local_paths(launch: &crate::launch::ResolvedLaunch) -> bool {
+    let local = |p: &Path| matches!(p.components().next(), Some(std::path::Component::Prefix(prefix))
+        if matches!(prefix.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)));
+    local(&launch.target)
+}
+
 fn settings_view(app: &App, state: &SettingsState) -> Settings {
     Settings { instance: state.instance.clone(), revision: state.revision, port: state.config.port, config_path: app.config_path.clone(),
         log_path: app.config_path.with_file_name("monitor.log"), active_port: app.active_port, debug: state.config.debug, open_dashboard_on_launch: state.config.open_dashboard_on_launch, stop_managed_on_exit: !app.mode.desktop() || state.config.stop_managed_on_exit, terminal_retention_mib: state.config.terminal_retention_mib, process: state.config.process.clone(),
-        can_quit: app.mode.can_quit(), desktop: app.mode.desktop(), separate_desktop: app.mode.separate() }
+        can_quit: app.mode.can_quit(), desktop: app.mode.desktop(), separate_desktop: app.mode.separate(), warnings: Vec::new() }
 }
 
 async fn get_settings(State(app): State<Shared>) -> Response {
@@ -158,33 +248,60 @@ async fn get_settings(State(app): State<Shared>) -> Response {
     Json(settings_view(&app, state)).into_response()
 }
 
-fn apply_settings(state: &mut SettingsState, update: SettingsUpdate, path: &Path, history: &Arc<crate::history::History>, mode: Mode) -> Result<()> {
+fn settings_candidate(state: &SettingsState, update: SettingsUpdate, mode: Mode) -> Config {
     let service = mode == Mode::Service;
-    let candidate = Config { port: update.port, token: state.config.token.clone(), debug: update.debug, open_dashboard_on_launch: if service { state.config.open_dashboard_on_launch } else { update.open_dashboard_on_launch.unwrap_or(state.config.open_dashboard_on_launch) }, stop_managed_on_exit: if mode.desktop() { update.stop_managed_on_exit.unwrap_or(state.config.stop_managed_on_exit) } else { state.config.stop_managed_on_exit }, terminal_retention_mib: update.terminal_retention_mib.unwrap_or(state.config.terminal_retention_mib), process: update.process };
-    candidate.validate()?;
+    Config { port: update.port, token: state.config.token.clone(), debug: update.debug, open_dashboard_on_launch: if service { state.config.open_dashboard_on_launch } else { update.open_dashboard_on_launch.unwrap_or(state.config.open_dashboard_on_launch) }, stop_managed_on_exit: if mode.desktop() { update.stop_managed_on_exit.unwrap_or(state.config.stop_managed_on_exit) } else { state.config.stop_managed_on_exit }, terminal_retention_mib: update.terminal_retention_mib.unwrap_or(state.config.terminal_retention_mib), process: update.process }
+}
+
+// Only execution-relevant changes require re-admission of a retained service
+// entry. An unavailable old entry must not prevent unrelated settings repairs.
+fn same_workload(a: &ProcessConfig, b: &ProcessConfig) -> bool {
+    a.id == b.id && a.program == b.program && a.runtime == b.runtime && a.cwd == b.cwd && a.args == b.args && a.env == b.env && a.child == b.child
+}
+
+fn apply_settings(state: &mut SettingsState, candidate: Config, path: &Path, history: &Arc<crate::history::History>, mode: Mode,
+    mut selectors: HashMap<String, Option<crate::identity::Selector>>) -> Result<()> {
+    let service = mode == Mode::Service;
     for p in &candidate.process {
         if !state.config.process.iter().any(|old| old.id == p.id) {
             anyhow::ensure!(!history.contains_app(&p.id), "A removed application identity cannot be reused while terminal history exists; create a new application.");
         }
-        if service { crate::service_security::workload(p)?; }
-        if !state.config.process.iter().any(|old| old == p) {
-            anyhow::ensure!(p.program.is_file(), "{}: application file not found.", p.name);
-            anyhow::ensure!(p.cwd.is_dir(), "{}: working directory not found.", p.name);
+    }
+    // A stable running generation may change only its child profile.
+    let mut profiles = Vec::new();
+    for (index, entry) in state.entries.iter().enumerate() {
+        if candidate.process.iter().any(|p| p == entry.config()) { continue; }
+        match candidate.process.iter().find(|p| p.id == entry.id()) {
+            Some(p) if !entry.editable() && Entry::profile_only(entry.config(), p) && entry.profile_editable() => {
+                let selector = selectors.remove(&p.id).context("child process identity was not verified")?;
+                profiles.push((index, p.clone(), selector));
+            }
+            Some(_) => anyhow::ensure!(entry.editable(), "Stop {} before changing it. While running, only its child process can change.", entry.id()),
+            None => anyhow::ensure!(entry.editable(), "Stop {} before removing it.", entry.id()),
         }
     }
-    for entry in &mut state.entries {
-        entry.observe();
-        if !candidate.process.iter().any(|p| p == entry.config()) {
-            anyhow::ensure!(entry.editable(), "Stop {} before changing or removing it.", entry.id());
+    // Reserve updated child claims atomically before persisting; restore
+    // them if any later step fails. A conflict leaves everything unchanged.
+    let mut applied = Vec::new();
+    let mut result = Ok(());
+    for (index, config, selector) in profiles {
+        let old = state.entries[index].config().clone();
+        match state.entries[index].update_profile(config, selector) {
+            Ok(previous) => applied.push((index, old, previous)),
+            Err(e) => { result = Err(e); break; }
         }
     }
     // Persist first. A failed write does not modify the active configuration.
-    candidate.save(path)?;
+    if let Err(e) = result.and_then(|_| candidate.save(path)) {
+        for (index, old, previous) in applied.into_iter().rev() { state.entries[index].revert_profile(old, previous); }
+        return Err(e);
+    }
     let mut previous = std::mem::take(&mut state.entries);
+    let reservations = state.reservations.clone();
     state.entries = candidate.process.iter().map(|p| {
         if let Some(i) = previous.iter().position(|e| e.config() == p) {
             previous.swap_remove(i)
-        } else { Entry::new_idle(p.clone(), history.clone()).for_service(service) }
+        } else { Entry::new_idle(p.clone(), history.clone()).for_service(service).with_reservations(reservations.clone()) }
     }).collect();
     state.config = candidate;
     state.revision += 1;
@@ -193,23 +310,79 @@ fn apply_settings(state: &mut SettingsState, update: SettingsUpdate, path: &Path
 }
 
 async fn save_settings(State(app): State<Shared>, Json(update): Json<SettingsUpdate>) -> Response {
+    let Ok(permit) = app.settings_admission.clone().try_acquire_owned() else {
+        return (StatusCode::CONFLICT, "Another settings save is in progress. Try again.").into_response();
+    };
+    let (instance, revision) = (update.instance.clone(), update.revision);
+    let stale = || (StatusCode::CONFLICT, "Settings changed in another tab or monitor instance. Reload explicitly before saving.").into_response();
+    let service = app.mode == Mode::Service;
+    let (candidate, changed, generations, check_port, profiles, edited) = {
+        let Ok(guard) = app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
+        let Some(state) = guard.as_ref() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
+        if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
+        if instance != state.instance || revision != state.revision { return stale(); }
+        if service && update.port == 0 {
+            return (StatusCode::BAD_REQUEST, "Windows service requires a fixed nonzero dashboard port.").into_response();
+        }
+        let check_port = update.port != 0 && update.port != state.config.port && update.port != app.active_port;
+        let candidate = settings_candidate(state, update, app.mode);
+        if let Err(e) = candidate.validate() { return (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(); }
+        let changed: Vec<_> = candidate.process.iter().filter(|p| !state.config.process.iter().any(|old|
+            if service { same_workload(old, p) } else { old == *p })).cloned().collect();
+        let generations: Vec<_> = state.entries.iter().filter(|e| !candidate.process.iter().any(|p| p == e.config()))
+            .map(|e| (e.id().to_owned(), e.generation())).collect();
+        // Child profiles are verified off the state lock like workloads.
+        let profiles: Vec<_> = candidate.process.iter().filter(|p| !state.config.process.iter()
+            .any(|old| old.id == p.id && old.child == p.child)).map(|p| (p.id.clone(), p.child.clone())).collect();
+        let edited: Vec<_> = candidate.process.iter().filter(|p| !state.config.process.contains(p)).map(|p| p.id.clone()).collect();
+        (candidate, changed, generations, check_port, profiles, edited)
+    };
+    let port = candidate.port;
+    // Keep the sole admission permit even if the request disconnects. Native
+    // path checks run outside the shared state lock and HTTP executor.
+    let advisory = candidate.clone();
+    let admission = tokio::task::spawn_blocking(move || -> Result<_> {
+        if check_port {
+            anyhow::ensure!(std::net::TcpListener::bind(("127.0.0.1", port)).is_ok(),
+                "The selected port is already in use. Choose another.");
+        }
+        let mut guards = Vec::new();
+        for p in &changed {
+            let resolved = crate::launch::resolve(p, service)
+                .with_context(|| format!("application {}: invalid launch configuration", p.id))?;
+            guards.extend(crate::launch::admit(&resolved, service)
+                .with_context(|| format!("application {}: launch admission rejected", p.id))?);
+        }
+        let mut selectors = HashMap::new();
+        for (id, child) in profiles {
+            let selector = child.as_ref().map(crate::identity::Selector::open).transpose()
+                .with_context(|| format!("application {id}: child process file not found or inaccessible"))?;
+            selectors.insert(id, selector);
+        }
+        let warnings = overlap_warnings(&advisory, &edited, service);
+        Ok((permit, guards, selectors, warnings))
+    }).await;
+    let (_permit, _guards, selectors, warnings) = match admission {
+        Ok(Ok(value)) => value,
+        Ok(Err(e)) => return (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(),
+        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "Settings validation failed.").into_response(),
+    };
     let Ok(mut guard) = app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
     let Some(state) = guard.as_mut() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
     if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
-    if update.instance != state.instance || update.revision != state.revision {
-        return (StatusCode::CONFLICT, "Settings changed in another tab or monitor instance. Reload explicitly before saving.").into_response();
+    if instance != state.instance || revision != state.revision { return stale(); }
+    for entry in &mut state.entries { entry.observe(); }
+    for (id, generation) in generations {
+        if !state.entries.iter().any(|e| e.id() == id && e.generation() == generation) {
+            return (StatusCode::CONFLICT, "An application restarted during validation. Try saving again.").into_response();
+        }
     }
-    if !app.mode.can_quit() && update.port == 0 {
-        return (StatusCode::BAD_REQUEST, "Windows service requires a fixed nonzero dashboard port.").into_response();
-    }
-    if update.port != 0 && update.port != state.config.port && update.port != app.active_port
-        && std::net::TcpListener::bind(("127.0.0.1", update.port)).is_err() {
-        return (StatusCode::BAD_REQUEST, "The selected port is already in use. Choose another.").into_response();
-    }
-    if let Err(e) = apply_settings(state, update, &app.config_path, &app.history, app.mode) {
+    if let Err(e) = apply_settings(state, candidate, &app.config_path, &app.history, app.mode, selectors) {
         return (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response();
     }
-    Json(settings_view(&app, state)).into_response()
+    let mut view = settings_view(&app, state);
+    view.warnings = warnings;
+    Json(view).into_response()
 }
 
 fn tail_log(path: &Path) -> Response {
@@ -541,6 +714,7 @@ async fn choose_path(State(app): State<Shared>, RoutePath(kind): RoutePath<Strin
     if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
     let kind = match kind.as_str() {
         "file" => crate::picker::Kind::File,
+        "runtime" => crate::picker::Kind::Runtime,
         "folder" => crate::picker::Kind::Folder,
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
@@ -559,6 +733,54 @@ async fn choose_path(State(app): State<Shared>, RoutePath(kind): RoutePath<Strin
         Err(crate::picker::Error::Unavailable) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         Err(crate::picker::Error::HostLost(code)) => (StatusCode::BAD_GATEWAY, format!("Native picker host exited unexpectedly ({code}).")).into_response(),
         Err(crate::picker::Error::Native(e)) => (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuntimeQuery { target: PathBuf }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreviewQuery {
+    program: PathBuf,
+    #[serde(default)]
+    runtime: Option<PathBuf>,
+}
+#[derive(Serialize)]
+struct LaunchPreview {
+    executable: PathBuf,
+    command_line: String,
+}
+// The resolver's own command construction, without configured arguments
+// (they may carry secrets) and without any filesystem or process access.
+async fn launch_preview(State(app): State<Shared>, Json(query): Json<PreviewQuery>) -> Response {
+    let service = app.mode == Mode::Service;
+    let cwd = query.program.parent().map(Path::to_path_buf).unwrap_or_default();
+    let config = ProcessConfig { id: "preview".into(), name: "preview".into(), program: query.program, runtime: query.runtime,
+        cwd, args: Vec::new(), autostart: false, restart_policy: Default::default(), allow_multiple_instances: false,
+        env: Default::default(), child: None };
+    match crate::launch::resolve(&config, service) {
+        Ok(launch) => Json(LaunchPreview { executable: launch.executable, command_line: launch.command_line }).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(),
+    }
+}
+
+async fn runtime_candidates(State(app): State<Shared>, Json(query): Json<RuntimeQuery>) -> Response {
+    if app.mode == Mode::Service { return StatusCode::NOT_FOUND.into_response(); }
+    if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
+    let Ok(permit) = app.settings_admission.clone().try_acquire_owned() else {
+        return (StatusCode::CONFLICT, "Another validation is in progress. Try again.").into_response();
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        crate::launch::runtime_candidates(&query.target)
+    }).await;
+    if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
+    match result {
+        Ok(Ok(paths)) => Json(paths).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 
@@ -681,7 +903,6 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
     let history = crate::history::History::open(logs.join("terminal-history"), config.terminal_retention_mib);
     if !interactive {
         config.validate_service_port()?;
-        for entry in &config.process { crate::service_security::workload(entry)?; }
     }
     let requested_port = if mode.separate() { 0 } else { config.port };
     let listener = match tokio::net::TcpListener::bind(("127.0.0.1", requested_port)).await {
@@ -704,9 +925,11 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
     let session_token = crate::config::random_token()?;
     let url = format!("http://{host}/#{session_token}");
     let desktop_exit = if mode.desktop() { Some(crate::desktop_session::ExitEvent::create(&session_token)?) } else { None };
+    let reservations = Arc::new(Reservations::default());
     let entries = config.process.iter().cloned().map(|p| {
-        if mode.separate() { Entry::new_idle(p, history.clone()) }
-        else { Entry::new(p, history.clone()).for_service(mode == Mode::Service) }
+        let entry = if mode.separate() { Entry::new_idle(p, history.clone()) }
+            else { Entry::new(p, history.clone()).for_service(mode == Mode::Service) };
+        entry.with_reservations(reservations.clone())
     }).collect();
     if mode.separate() { tracing::info!("Separate desktop session: automatic workload startup suppressed"); }
     let open_dashboard_on_launch = config.open_dashboard_on_launch;
@@ -716,10 +939,11 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         active_port,
         host,
         localhost: format!("localhost:{active_port}"),
-        state: Mutex::new(Some(SettingsState { config, revision: 0, instance: crate::config::random_token()?, entries })),
+        state: Mutex::new(Some(SettingsState { config, revision: 0, instance: crate::config::random_token()?, entries, reservations })),
         config_path: config_path.to_owned(),
         history,
         viewers: Arc::new(tokio::sync::Semaphore::new(CONSOLE_VIEWER_LIMIT)),
+        settings_admission: Arc::new(tokio::sync::Semaphore::new(1)),
         exports: Arc::new(tokio::sync::Semaphore::new(CONSOLE_EXPORT_LIMIT)),
         grants: Mutex::new(std::collections::HashMap::new()),
         shutdown: stop.clone(),
@@ -751,6 +975,8 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         .route("/api/console/legacy", get(legacy_inventory))
         .route("/api/console/legacy/{name}/grant", post(legacy_grant))
         .route("/api/picker/{kind}", post(choose_path))
+        .route("/api/runtime-candidates", post(runtime_candidates))
+        .route("/api/launch-preview", post(launch_preview))
         .route("/api/service", get(service_view))
         .route("/api/service/{action}", post(service_action))
         .route("/api/startup", get(get_startup).put(set_startup))
@@ -758,6 +984,8 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         .route("/api/desktop/attach", post(attach_desktop))
         .route("/api/desktop/browser-failure", post(report_browser_failure))
         .route("/api/quit", post(quit))
+        .route("/api/processes/{id}/refresh", post(refresh_identity))
+        .route("/api/processes/{id}/child-candidates", post(child_candidates))
         .route("/api/processes/{id}/{action}", post(action))
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app.clone());
