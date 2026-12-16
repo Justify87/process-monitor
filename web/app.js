@@ -425,8 +425,27 @@ function addEditor(p,running=false){
     choices.hidden=true;choose.hidden=true;
     hint.textContent=base.can_quit?'Select the exact interpreter executable. Original launch scripts are never changed.':(program.value.trim().toLowerCase().endsWith('.py')?'Protected service Python uses isolated mode and trusted paths. User site, script-directory imports and executable .pth hooks are not supported.':'Protected PowerShell requires trusted interpreter/module paths. Standard startup configuration is supported; custom module search overrides and unsupported startup settings are rejected. Execution policy remains in effect.');
   };
+  // The supervisor's resolver builds the preview; configured arguments are
+  // only counted, never echoed, because they may contain secrets.
+  const preview=el('p','','muted path');preview.setAttribute('aria-live','polite');
+  cwd.parentElement.after(preview);
+  let previewTimer,previewEpoch=0;
+  const updatePreview=()=>{
+    clearTimeout(previewTimer);
+    previewTimer=setTimeout(async()=>{
+      const epoch=++previewEpoch,target=unquote(program.value.trim());
+      if(!target){preview.textContent='';return;}
+      const script=/\.(ps1|py)$/i.test(target),count=item.querySelectorAll('[data-arg]').length;
+      try{
+        const result=await request('/api/launch-preview','POST',{program:target,runtime:script?unquote(runtime.value.trim())||null:null});
+        if(epoch===previewEpoch)preview.textContent='Runs: '+result.command_line+(count?' + '+count+(count===1?' argument':' arguments'):'');
+      }catch(e){if(epoch===previewEpoch)preview.textContent='Launch preview: '+e.message;}
+    },300);
+  };
+  for(const input of [program,runtime])input.addEventListener('input',updatePreview);
+  args.addEventListener('click',updatePreview);
   program.addEventListener('input',()=>{updateBatch();updateRuntime();});
-  updateBatch();updateRuntime();
+  updateBatch();updateRuntime();updatePreview();
   $('edit-processes').replaceChildren(item);return name;
 }
 function renderEditor(s,id,running=false){

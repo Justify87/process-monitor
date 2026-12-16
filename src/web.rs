@@ -740,6 +740,32 @@ async fn choose_path(State(app): State<Shared>, RoutePath(kind): RoutePath<Strin
 #[serde(deny_unknown_fields)]
 struct RuntimeQuery { target: PathBuf }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreviewQuery {
+    program: PathBuf,
+    #[serde(default)]
+    runtime: Option<PathBuf>,
+}
+#[derive(Serialize)]
+struct LaunchPreview {
+    executable: PathBuf,
+    command_line: String,
+}
+// The resolver's own command construction, without configured arguments
+// (they may carry secrets) and without any filesystem or process access.
+async fn launch_preview(State(app): State<Shared>, Json(query): Json<PreviewQuery>) -> Response {
+    let service = app.mode == Mode::Service;
+    let cwd = query.program.parent().map(Path::to_path_buf).unwrap_or_default();
+    let config = ProcessConfig { id: "preview".into(), name: "preview".into(), program: query.program, runtime: query.runtime,
+        cwd, args: Vec::new(), autostart: false, restart_policy: Default::default(), allow_multiple_instances: false,
+        env: Default::default(), child: None };
+    match crate::launch::resolve(&config, service) {
+        Ok(launch) => Json(LaunchPreview { executable: launch.executable, command_line: launch.command_line }).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(),
+    }
+}
+
 async fn runtime_candidates(State(app): State<Shared>, Json(query): Json<RuntimeQuery>) -> Response {
     if app.mode == Mode::Service { return StatusCode::NOT_FOUND.into_response(); }
     if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
@@ -950,6 +976,7 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         .route("/api/console/legacy/{name}/grant", post(legacy_grant))
         .route("/api/picker/{kind}", post(choose_path))
         .route("/api/runtime-candidates", post(runtime_candidates))
+        .route("/api/launch-preview", post(launch_preview))
         .route("/api/service", get(service_view))
         .route("/api/service/{action}", post(service_action))
         .route("/api/startup", get(get_startup).put(set_startup))
