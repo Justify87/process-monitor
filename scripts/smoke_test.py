@@ -9,6 +9,7 @@ import re
 import secrets
 import socket
 import subprocess
+import tomllib
 import sys
 import tempfile
 import time
@@ -1063,7 +1064,6 @@ def protected_service_smoke(exe):
     Only the external operator staging directory is prepared by this test."""
     import hashlib
     import shutil
-    import tomllib
     check(os.environ.get("GITHUB_ACTIONS")=="true" and os.environ.get("RUNNER_ENVIRONMENT")=="github-hosted",
           "protected service test requires a disposable hosted runner")
     program_files=Path(os.environ["ProgramFiles"])
@@ -1487,7 +1487,6 @@ def measure_idle(proc, exe, supervisor_pid):
 def desktop_startup_smoke(exe):
     """Native registry state and stored command execution, not a real logon."""
     import shutil
-    import tomllib
     import winreg
     key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
     name = "ProcessMonitor"
