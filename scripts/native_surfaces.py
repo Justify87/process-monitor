@@ -17,7 +17,7 @@ import urllib.parse
 import urllib.request
 import tomllib
 
-from smoke_test import desktop_root, fixture_supervisor, cleanup_desktop_supervisor, tray_attached
+from smoke_test import desktop_root, fixture_supervisor, cleanup_desktop_supervisor, tray_attached, selected_sections
 from native_desktop import (U, K, EVIDENCE, bind, require, window_identity,
                                find_window, visible, cli, browser_executable,
                                close_handle, session_id)
@@ -1127,12 +1127,15 @@ def main():
     sys.stderr.reconfigure(encoding="utf-8", errors="backslashreplace")
     EVIDENCE.mkdir(exist_ok=True)
     exe=Path(sys.argv[1]).resolve()
-    verify_startup_observer()
-    saved_config = shell_case(exe)
-    shell_case(exe, saved_config, manual_open=True)
-    shell_case(exe, saved_config, manual_open=True, mode="--login")
-    shell_case(exe, saved_config, manual_open=False, mode="--login-dashboard")
-    recovery_case(exe)
+    sections=selected_sections(("shell","recovery"))
+    if "shell" in sections:
+        # The shell cases build on the first cold launch's saved configuration.
+        verify_startup_observer()
+        saved_config = shell_case(exe)
+        shell_case(exe, saved_config, manual_open=True)
+        shell_case(exe, saved_config, manual_open=True, mode="--login")
+        shell_case(exe, saved_config, manual_open=False, mode="--login-dashboard")
+    if "recovery" in sections: recovery_case(exe)
 
 
 if __name__ == "__main__":
