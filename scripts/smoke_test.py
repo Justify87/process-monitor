@@ -234,6 +234,23 @@ sys.exit(23)
     subprocess.run([sys.executable,"-m","venv","--without-pip",str(venv)],check=True,timeout=30)
     ps_candidates=[("ps51",system/"WindowsPowerShell"/"v1.0"/"powershell.exe"),
                    ("ps7",Path(os.environ["ProgramFiles"])/"PowerShell"/"7"/"pwsh.exe")]
+    # The first Windows PowerShell start on a fresh runner pays one-time .NET
+    # Framework and module-cache initialisation (measured 3-9 s, once >15 s);
+    # later starts take under 1 s. That cost belongs to the runner image, not
+    # to the resolver: pay it once here, untimed, so the 15 s probe bound stays
+    # a hang detector for the monitored launch path.
+    for label,program in ps_candidates:
+        check(program.is_file(),f"ULR native probe interpreter unavailable: {program}")
+        warm=root/("warm-"+label+".json")
+        started=time.monotonic()
+        try:
+            primed=subprocess.run([str(program),"-NoProfile","-NonInteractive","-File",str(ps_script)],
+                env={**os.environ,"PM_ULR_RESULT":str(warm)},capture_output=True,timeout=120)
+        except subprocess.TimeoutExpired as hung:
+            raise AssertionError(f"{label} warm-up hung: {hung.stdout!r} {hung.stderr!r}") from None
+        print(f"ULR interpreter warm-up: {label} {time.monotonic()-started:.2f} s, exit {primed.returncode}",flush=True)
+        check(primed.returncode==23 and warm.is_file(),
+              f"{label} warm-up failed: {primed.stdout[-2000:]!r} {primed.stderr[-2000:]!r}")
     basic=["plain","two words","雪"]
     edge=["","a\"b","trailing\\","-Literal"]
     probes=[]
@@ -288,13 +305,21 @@ sys.exit(23)
             def completed():
                 item=find(id)
                 return item if item.get("phase") in ("exited","failed") and item.get("editable") else None
-            end=wait(completed,timeout=15)
+            def console():
+                with urllib.request.urlopen(urllib.request.Request(base+f"/api/processes/{id}/console/download"),timeout=4) as response:
+                    print("ULR fixture console:",id,repr(response.read(4096)),flush=True)
+            started=time.monotonic()
+            try: end=wait(completed,timeout=15)
+            except AssertionError:
+                try:
+                    print("ULR fixture still active:",id,json.dumps(find(id),ensure_ascii=True),flush=True)
+                    console()
+                except Exception as diagnostic: print("ULR fixture diagnostics failed:",repr(diagnostic),flush=True)
+                raise
             data=json.loads(result.read_text(encoding="utf-8-sig")) if result.is_file() else None
             print("ULR feasibility:",json.dumps({"id":id,"requested":expected,"actual":data,
-                  "root_exit":end["last_exit"],"native":native},ensure_ascii=True),flush=True)
-            if data is None or end["last_exit"]!=23:
-                with urllib.request.urlopen(urllib.request.Request(base+f"/api/processes/{id}/console/download"),timeout=4) as response:
-                    print("ULR fixture console:",repr(response.read(4096)),flush=True)
+                  "root_exit":end["last_exit"],"seconds":round(time.monotonic()-started,2),"native":native},ensure_ascii=True),flush=True)
+            if data is None or end["last_exit"]!=23: console()
             if kind in ("ps-basic","ps-edge") and (data is None or end["last_exit"]!=23 or
                     data["Named"]!="value" or not data["Flag"] or data["Arguments"]!=expected):
                 failures.append(id+": baseline -File invocation did not round-trip")
