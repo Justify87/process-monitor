@@ -12,6 +12,7 @@
   - Read files by line range (`sed -n` / sliced read), never dump large files whole.
   - Suppress noisy tool output: pass `--quiet` / narrow test filters; return only failing lines, diffs, and a <120-word summary to the parent.
   - Stop immediately on missing evidence or contract conflict; report the exact blocker without speculation.
+- **Architectural Decisions:** Read relevant lines in `.project/DECISIONS.md` before proposing architectural changes or revisiting settled trade-offs. Record new settled trade-offs as one line (`[D-XX] Chose A; rejected B because C`).
 
 ## 2. Contract Routing Table (Read ONLY matching slices)
 - **UI / CSS / Icons / Layout / A11y:** Read `DESIGN.md` (only affected `§1`–`§8`; read `§2` *only* when touching `assets/process-monitor.svg` or `.ico`).
