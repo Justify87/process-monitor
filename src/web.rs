@@ -292,6 +292,16 @@ fn same_workload(a: &ProcessConfig, b: &ProcessConfig) -> bool {
     a.id == b.id && a.program == b.program && a.runtime == b.runtime && a.cwd == b.cwd && a.args == b.args && a.env == b.env && a.child == b.child
 }
 
+// Actions are configured only in desktop/foreground mode. The service keeps
+// each existing application's action list exactly as loaded and refuses edits.
+fn service_actions_unchanged(old: &[ProcessConfig], candidate: &[ProcessConfig]) -> Result<()> {
+    for p in candidate {
+        let before = old.iter().find(|o| o.id == p.id).map_or(&[][..], |o| &o.action[..]);
+        anyhow::ensure!(p.action == before, "Application actions can be changed only in the desktop or foreground monitor, not in the Windows service ({}).", p.id);
+    }
+    Ok(())
+}
+
 fn apply_settings(state: &mut SettingsState, candidate: Config, path: &Path, history: &Arc<crate::history::History>, mode: Mode,
     mut selectors: HashMap<String, Option<crate::identity::Selector>>) -> Result<()> {
     let service = mode == Mode::Service;
@@ -363,6 +373,7 @@ async fn save_settings(State(app): State<Shared>, Json(update): Json<SettingsUpd
         let check_port = candidate.port != 0 && candidate.port != app.active_port
             && (candidate.port != state.config.port || candidate.network_access != state.config.network_access);
         if let Err(e) = candidate.validate() { return (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(); }
+        if service { if let Err(e) = service_actions_unchanged(&state.config.process, &candidate.process) { return (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(); } }
         let changed: Vec<_> = candidate.process.iter().filter(|p| !state.config.process.iter().any(|old|
             if service { same_workload(old, p) } else { old == *p })).cloned().collect();
         let generations: Vec<_> = state.entries.iter().filter(|e| !candidate.process.iter().any(|p| p == e.config()))
@@ -1214,6 +1225,26 @@ mod tests {
         // A link from another site may open the page, never use the API.
         assert!(allowed(&headers(&[("host", "127.0.0.1:8787"), ("sec-fetch-site", "cross-site")]), 8787, false));
         assert!(!allowed(&headers(&[("host", "rebound.invalid:8787")]), 8787, false));
+    }
+    #[test]
+    fn service_rejects_action_changes_and_preserves_existing_actions() {
+        let app = |id: &str, actions: &str| -> ProcessConfig { toml::from_str(&format!(r#"id = "{id}"
+name = "Test"
+program = 'C:\Apps\test.exe'
+cwd = 'C:\Apps'
+{actions}"#)).unwrap() };
+        let one = "[[action]]\nid = \"update\"\nname = \"Update\"\nicon = \"update\"\nprogram = 'C:\\Apps\\up.exe'\ncwd = 'C:\\Apps'\n";
+        let old = vec![app("a", one), app("b", "")];
+        // Other edits that keep the configured actions unchanged are accepted.
+        let mut renamed = app("a", one); renamed.name = "Renamed".into();
+        assert!(service_actions_unchanged(&old, &[renamed, app("b", "")]).is_ok());
+        assert!(service_actions_unchanged(&old, &[app("b", "")]).is_ok());
+        // Removing, adding or editing actions is refused, also for new applications.
+        assert!(service_actions_unchanged(&old, &[app("a", ""), app("b", "")]).is_err());
+        assert!(service_actions_unchanged(&old, &[app("a", one), app("b", one)]).is_err());
+        assert!(service_actions_unchanged(&old, &[app("a", one), app("c", one)]).is_err());
+        let mut edited = app("a", one); edited.action[0].name = "Upgrade".into();
+        assert!(service_actions_unchanged(&old, &[edited]).is_err());
     }
 }
 

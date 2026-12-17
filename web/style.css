@@ -164,6 +164,7 @@ details{margin-top:12px}summary{cursor:pointer;font-weight:600;min-height:24px}
 .action-menu-list [role=menuitem]:focus-visible{outline-offset:-2px}
 .action-duplicate,.action-menu-narrow-only{display:none}
 .action-run{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;margin-top:4px;min-width:0}
+.action-run.idle{margin-top:0}
 .action-run .action-status{flex:1 1 220px;margin:0;min-width:0}
 .action-status[data-result=succeeded]{color:var(--success)}
 .action-status[data-result=failed]{color:var(--danger)}

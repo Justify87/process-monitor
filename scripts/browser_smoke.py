@@ -304,7 +304,7 @@ def action_scenario(page,root,path):
     expect(menu).to_be_hidden()
     expect(menu_button).to_be_focused()
     # Narrow: every action is in the menu, without horizontal scrolling.
-    page.set_viewport_size({"width":360,"height":800})
+    page.set_viewport_size({"width":320,"height":800})
     expect(inline.nth(0)).to_be_hidden()
     expect(inline.nth(1)).to_be_hidden()
     menu_button.focus()
@@ -314,11 +314,11 @@ def action_scenario(page,root,path):
     expect(menu.get_by_role("menuitem",name="Succeed task")).to_be_focused()
     page.keyboard.press("End")
     expect(menu.get_by_role("menuitem",name="Gated cleanup")).to_be_focused()
-    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "action menu overflows at 360px"
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "action menu overflows at 320px"
     page.keyboard.press("Escape")
     expect(menu).to_be_hidden()
     expect(menu_button).to_be_focused()
-    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "action controls overflow at 360px"
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "action controls overflow at 320px"
     page.set_viewport_size({"width":1100,"height":800})
     status=host.locator(".action-status")
     phase=host.locator(".phase")

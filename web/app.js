@@ -197,10 +197,11 @@ function createApplicationRow(id){
   menuButton.setAttribute('aria-haspopup','menu');menuButton.setAttribute('aria-expanded','false');menuButton.setAttribute('aria-controls',menu.id);
   menuWrap.append(menuButton,menu);
   controls.append(actionBox);
-  const runBox=el('div',undefined,'action-run');runBox.hidden=true;
+  // The live region stays in the card (empty when idle) so its first text is announced.
+  const runBox=el('div',undefined,'action-run');
   const runStatus=el('p',undefined,'action-status');runStatus.setAttribute('aria-live','polite');
-  const stopRun=withIcon(el('button','Stop action'),'stop');stopRun.type='button';
-  const viewRun=withIcon(el('button','View action output'),'logs');viewRun.type='button';
+  const stopRun=withIcon(el('button','Stop action'),'stop');stopRun.type='button';stopRun.hidden=true;
+  const viewRun=withIcon(el('button','View action output'),'logs');viewRun.type='button';viewRun.hidden=true;
   runBox.append(runStatus,stopRun,viewRun);info.append(runBox);
   let actionKey=null,actionList=[],lastRun=null,appName='';
   const items=()=>[...menu.querySelectorAll('[role=menuitem]')].filter(n=>n.getClientRects().length);
@@ -279,8 +280,8 @@ function createApplicationRow(id){
       else node.disabled=active;
       node.title=a?a.name+(why?' — '+why:''):'';
     }
-    runBox.hidden=!run;
-    if(!run){setText(runStatus,'');return;}
+    runBox.classList.toggle('idle',!run);
+    if(!run){setText(runStatus,'');delete runStatus.dataset.result;stopRun.hidden=viewRun.hidden=true;return;}
     const code=run.exit_code==null?'':' · exit code '+run.exit_code;
     const text={starting:'starting…',running:'running',stopping:'stopping…',succeeded:'succeeded'+code,
       failed:'failed'+code+(run.error?' · '+run.error:''),stopped:'stopped'+code}[run.state]??run.state;
@@ -662,7 +663,8 @@ function addEditor(p,running=false){
   };
   child.append(detect,detected,useDetected,detectHint);
   item.append(child);
-  item.append(actionsEditor(p));
+  // The service neither runs nor configures actions (PRODUCT.md §1/§2).
+  if(actionsAllowed)item.append(actionsEditor(p));
   if(running==='action'){
     item.prepend(el('p','An action of this application is running. Wait for it to finish or stop it before editing.','note'));
     for(const control of item.querySelectorAll('input,select,button'))control.disabled=true;
@@ -725,7 +727,8 @@ function readEditor(){
   value.env=Object.fromEntries(variables);
   if(!/\.(ps1|py)$/i.test(value.program))delete value.runtime;
   if(/\.(bat|cmd)$/i.test(value.program)&&value.args.length)throw new Error('Batch files require an empty argument list.');
-  const actions=readActions(item);
+  // Outside desktop/foreground mode existing actions are kept unchanged.
+  const actions=actionsAllowed?readActions(item):base.process.find(p=>p.id===value.id)?.action??[];
   if(actions.length)value.action=actions;
   return value;
 }
