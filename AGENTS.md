@@ -1,20 +1,29 @@
-# Development rules
+# AGENTS.md — Execution & Context Kernel
 
-## Authority and delegation
-Read these rules, the [product contract](.project/PRODUCT.md), the affected sections of the [design contract](DESIGN.md) for user-visible changes (§2 only for brand/icon assets), and the single active plan if present; reconcile with actual main, PR, branch, code and evidence. Current explicit owner instructions supersede conflicting historical requirements within their scope. An authorized implementation goal delegates planning, technical decisions, synchronization, implementation, review, corrections and testing without repeated approval. Respect planning-only and other explicit scope limits. Ask only for a material change to the authorized goal or a current preservation contract, or an evidenced blocker requiring owner action. Main integration requires explicit owner authorization of the specific candidate; no implicit release, publication, administration or changes to the owner's machine.
+## 1. Context & Delegation Rules (Mandatory)
+- **Zero-History Subagents:** Always spawn subagents with `fork_turns="none"` (use `fork_turns=1` only if the immediate previous turn's output is strictly required).
+- **Minimal Context Packet:** Never instruct a subagent to "read all docs." The orchestrator must pass a bounded **Work Order** containing only:
+  1. `GOAL`: Single verifiable outcome.
+  2. `FILES`: Exact file paths and line ranges to read/edit.
+  3. `CONTRACT_SLICES`: Only the specific `§` sections of `PRODUCT.md` or `DESIGN.md` relevant to the task (omit if pure refactoring/bugfix).
+  4. `VERIFY`: Exact narrow command (e.g., `cargo test <test_name>` or `python scripts/generate_icon.py --check`).
+- **Context Discipline:**
+  - Read files by line range (`sed -n` / sliced read), never dump large files whole.
+  - Suppress noisy tool output: pass `--quiet` / narrow test filters; return only failing lines, diffs, and a <120-word summary to the parent.
+  - Stop immediately on missing evidence or contract conflict; report the exact blocker without speculation.
 
-## Architecture and implementation
-Choose the smallest sufficient supported solution for the full goal (KISS, YAGNI, native-first). Prefer public Windows/host interfaces and maintained tools over duplicated responsibilities; one authority per contract, no speculative layers, redundant state, polling or infrastructure without demonstrated need. Investigate uncertain material assumptions using current authoritative documentation, pinned upstream implementations, comparable projects and the smallest discriminating practical proof as appropriate. Distinguish feasibility from product acceptance. Remove obsolete mechanisms without archives or compatibility shims for retired internals; preserve current product behavior, supported data/compatibility, security, licensing and integrity, not historical test counts, phase criteria or implementation choices. Check relevant consumers before removal. Work in coherent commits and PRs; verify expected base/head before writes, preserve concurrent changes and never rewrite shared history. Keep unrelated work separate. Maintain user documentation for delivered behavior, not aspirational features.
+## 2. Contract Routing Table (Read ONLY matching slices)
+- **UI / CSS / Icons / Layout / A11y:** Read `DESIGN.md` (only affected `§1`–`§8`; read `§2` *only* when touching `assets/process-monitor.svg` or `.ico`).
+- **Lifecycle / Tray / Picker / Startup:** Read `.project/PRODUCT.md §1`.
+- **ConPTY / Jobs / Instance Guard / Config:** Read `.project/PRODUCT.md §2`.
+- **Windows Service (SCM) / Network / Security:** Read `.project/PRODUCT.md §3`.
+- **Logs / Terminal Viewer / Retention / Packaging:** Read `.project/PRODUCT.md §4`.
+- **CI Dispatch / PR Readiness / Releases:** Read `.project/WORKFLOWS.md` (and `docs/RELEASING.md` only for releases).
+- **Active Multi-Step Work:** Read `.project/PLAN.md` if present.
 
-## Review and technical difficulties
-Match research, planning, tests and review depth to scope, risk and uncertainty. Review the actual candidate critically rather than defending its rationale; for material changes use one separate reviewer context per candidate where available, given the diff and the affected contract sections rather than the whole document set; otherwise disclose a fresh methodological pass. Review diagnoses first; fix confirmed findings causally, then recheck affected contracts and regressions autonomously. Reproduce and isolate failures, distinguish faulty tests from product defects, revisit architecture when fixes accumulate, and stop speculation without new discriminating evidence. Do not weaken assertions, extend timeouts, alter pins or invent fallbacks to conceal failure. A real blocker identifies the failed contract, evidence, considered alternatives and necessary action; do not claim completion with material unresolved findings.
-
-## CI, evidence and integration
-[`windows.yml`](.github/workflows/windows.yml) defines when validation runs; required jobs: `release-logic`, `windows`. Open development PRs as drafts. For material Windows/browser uncertainty, dispatch it on the branch, narrowed via its `scope`/`test_filter` inputs where sufficient; such runs are development evidence, never acceptance. A full run continues past a failed step and reports every failing step; failures after the first share the runner and are confirmed individually. Then reproduce each with the narrowest dispatch: `scope` selects one step, `test_filter` a Rust test (`unit`) or named sections (`smoke`, `native`). Repeat only that while fixing; once all pass, run the full suite once (Ready for a PR candidate). Never iterate on a fix with full runs. Release validation reuses the workflow; publication is separate.
-
-Draft is active work; Ready requests technical acceptance, not merge permission. When implementation and review are complete, remove a completed plan, freeze the candidate and mark Ready to trigger full validation. Any failed acceptance or head/base change: back to Draft, correct or synchronize, review, Ready again. Never push while Ready; only the newest Ready attempt on the current candidate counts, never a rerun of a stale one.
-
-Integration evidence is that run succeeding in both required jobs, none skipped, pending, cancelled or stale, with each job's `Candidate` notice (HEAD, parents, tree; `windows` also scope `all`) matching the synthetic merge of current base and head. Check via the jobs/steps and check-run annotations APIs and needed artifacts; read only a failed step's log. Use real Windows/OS and browser evidence per contract at the lowest sufficient layer, no duplicate suites; keep dependencies locked and tested package identity exact; reuse evidence only within its coverage. Never infer native desktop, real account, consent, logon or real-app/GPU acceptance from an unrelated green check; report missing evidence and distinguish technical from product/release acceptance ([release guide](docs/RELEASING.md)). Right before an expressly authorized merge recheck Ready state, refs and evidence; afterward confirm main's validation. No repository protection changes without authorization.
-
-## Plans and handoff
-For complex work use one temporary active plan (`.project/PLAN.md`) when present, with goal, necessary decisions, preservation boundaries, tasks/dependencies and acceptance criteria. Small changes need only a concise PR scope. Separate planning PRs when owner wants planning integration before implementation; do not invent mandatory phase gates. Update/refactor the active plan as understanding changes within scope, remove superseded or completed plans before final candidate verification, without archival copies or permanent ledgers. Keep only material decisions, revision/run links, actual coverage, open findings and limits in the PR; Git history and CI artifacts suffice. No parallel plans or routine handoffs. Continue authorized work across ordinary boundaries; present concise results and the next necessary owner action at actual acceptance or a real blocker.
+## 3. Core Engineering Invariants
+- **Authority:** Explicit current owner instructions > active `.project/PLAN.md` > contracts (`PRODUCT.md`, `DESIGN.md`) > codebase.
+- **Design:** KISS, YAGNI, native Windows/host APIs first. One authority per contract. Remove obsolete code cleanly (no shims, archives, or dead fallbacks). Never weaken assertions, extend timeouts, or alter pins to hide failures.
+- **Boundaries:** No implicit `main` merge, release, repo-setting change, or host-machine modification. Keep unrelated changes separate. Never leak real user paths, tokens, or secrets into commits, logs, or PRs.
+- **Reviewer Isolation:** For material changes, spawn one separate reviewer subagent (`fork_turns="none"`) given *only* `git diff` and the relevant contract `§` slice—never the full document set or implementation rationale.
+- **Completion:** Keep PRs in Draft during work; remove completed `.project/PLAN.md` before marking Ready. Only the latest Ready CI run on the exact candidate head/base counts as integration evidence.
