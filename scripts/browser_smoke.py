@@ -639,11 +639,19 @@ def main():
             second_row=page.locator("#processes article").filter(has_text="Parallel terminal")
             second_row.get_by_role("button",name="Start",exact=True).click()
             second_row.get_by_role("button",name="Console",exact=True).click()
+            # xterm.js pauses DOM rendering while a terminal does not intersect
+            # the viewport (IntersectionObserver) and repaints once it does. The
+            # second inline console opens below the first one, near the bottom
+            # edge of the 1100x800 viewport, so look at it as a user would
+            # (runs 49835431311 and 50091794446 had parsed bytes but blank rows).
+            second_terminal=second_row.locator("[data-console=terminal]")
+            box_before=second_terminal.bounding_box()
+            second_terminal.scroll_into_view_if_needed()
             try:
                 expect(second_row.locator(".xterm-rows")).to_contain_text("127.0.0.2",timeout=10000)
             except AssertionError:
-                # Intermittent once (PR run 49835431311): record the viewer,
-                # process and session state needed to locate the cause.
+                # Record the viewer, process and session state needed to
+                # locate any remaining cause.
                 status=second_row.locator("[data-console=status]").text_content()
                 connection=second_row.locator("[data-connection]").first.get_attribute("data-connection")
                 rows=page.request.get(urllib.parse.urljoin(page.url,"/api/processes"),headers=headers).json()
@@ -652,11 +660,14 @@ def main():
                 second_id=next(r["id"] for r in rows if r["name"]=="Parallel terminal")
                 captured=page.request.get(urllib.parse.urljoin(page.url,f"/api/processes/{second_id}/console/download"),headers=headers)
                 print("Parallel terminal diagnostics:",json.dumps({"status":status,"connection":connection,"rendered_bytes":rendered,
+                    "box_before_scroll":box_before,"box":second_terminal.bounding_box(),"viewport":page.viewport_size,
                     "captured":captured.status,"captured_bytes":repr(captured.body()[:600]) if captured.ok else captured.text()[:200],
                     "rows_text":second_row.locator(".xterm-rows").text_content()[:300],
                     "processes":[{k:r.get(k) for k in ("id","name","phase","root_pid","error")} for r in rows],
                     "sessions":[{k:x.get(k) for k in ("app_id","recording","bytes")} for x in sessions]}),flush=True)
                 raise
+            print("Parallel terminal position before scroll:",json.dumps({"box":box_before,"viewport":page.viewport_size}),flush=True)
+            first_row.locator("[data-console=terminal]").scroll_into_view_if_needed()
             expect(first_row.locator(".xterm-rows")).to_contain_text("127.0.0.1")
             assert first_terminal.evaluate("(node) => node.isConnected")
             assert first_button.evaluate("(node) => node.isConnected")
