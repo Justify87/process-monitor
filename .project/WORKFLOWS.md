@@ -3,9 +3,9 @@
 ## 1. PR & Branch Lifecycle
 - Open all development PRs as **Draft**.
 - **Draft -> Ready sequence:**
-  1. Implement all `WO-*` commits on the feature branch and open a **Draft** PR.
+  1. Implement all `WO-*` commits (from `.project/PLAN.md` or the OpenSpec change's `tasks.md`) on the feature branch and open a **Draft** PR.
   2. Run narrow CI (`scope=unit`, `scope=browser`, etc.) and fix any failures while still in **Draft**.
-  3. Delete completed `.project/PLAN.md` and freeze the candidate commit.
+  3. Delete completed `.project/PLAN.md` (or run `openspec archive <name>` for an OpenSpec change) and freeze the candidate commit.
   4. Run **one** isolated zero-history `reviewer` pass on the frozen candidate (`git diff main..HEAD`).
   5. Mark **Ready** to trigger full `scope=all` validation.
 - **Never push while Ready.** On any failure or base/head drift: switch back to **Draft**, fix/sync, re-run `reviewer` once if code changed, then mark **Ready** again. Only the newest Ready run on the exact candidate counts.

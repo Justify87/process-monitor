@@ -3,6 +3,7 @@
 ## 1. Work-Order & Session Rules (Mandatory)
 - **One work order = one unit:** Each order has one deliverable and one cohesive acceptance-criteria section, which may contain multiple checks for that deliverable. Split independent deliverables into sequential orders; if an order needs two independent Done-when outcomes, split it. Each implementation step gets its own commit referencing the order ID (`wo-<ID>: <summary>`).
 - **Existing plan authority:** When `.project/PLAN.md` already defines numbered `WO-*` units, treat it as the active plan; do not re-read full source files just to rewrite the plan.
+- **OpenSpec for new work:** Plan new features and behavior changes as OpenSpec changes in `openspec/changes/<name>/` (project-local Codex skills in `.agents/skills/openspec*`, rules in `openspec/config.yaml`, usage in `docs/OPENSPEC.md`). An active change's `tasks.md` is its plan and holds the `WO-*` work orders; finish work already planned in `.project/PLAN.md` there. Never keep the same work in both.
 - **Separate sessions:** Plan, implement, and verify in separate sessions. A verification session receives only the acceptance criteria, relevant contract slices, and the diff; omit implementation-chat history and rationale.
 - **Decision record:** Keep settled architectural decisions in `.project/DECISIONS.md`, beside the product specification. Record each as one short line: `chose A; rejected B because C`. Read the relevant entries before proposing architectural changes.
 
@@ -28,11 +29,11 @@
 - **Windows Service (SCM) / Network / Security:** Read `.project/PRODUCT.md §3`.
 - **Logs / Terminal Viewer / Retention / Packaging:** Read `.project/PRODUCT.md §4`.
 - **CI Dispatch / PR Readiness / Releases:** Read `.project/WORKFLOWS.md` (and `docs/RELEASING.md` only for releases).
-- **Active Multi-Step Work:** Read `.project/PLAN.md` if present.
+- **Active Multi-Step Work:** Read `.project/PLAN.md` if present, or the active change's `openspec/changes/<name>/tasks.md` (plus only the proposal, design, or spec deltas its work order names).
 
 ## 4. Core Engineering Invariants
-- **Authority:** Explicit current owner instructions > active `.project/PLAN.md` > contracts (`PRODUCT.md`, `DESIGN.md`) > codebase.
+- **Authority:** Explicit current owner instructions > active `.project/PLAN.md` or active OpenSpec change > contracts (`PRODUCT.md`, `DESIGN.md`) > `openspec/specs/` > codebase.
 - **Design:** KISS, YAGNI, native Windows/host APIs first. One authority per contract. Remove obsolete code cleanly (no shims, archives, or dead fallbacks). Never weaken assertions, extend timeouts, or alter pins to hide failures.
 - **Boundaries:** No implicit `main` merge, release, repo-setting change, or host-machine modification. Keep unrelated changes separate. Never leak real user paths, tokens, or secrets into commits, logs, or PRs.
-- **Single Frozen Review:** Every material change requires **one** separate zero-history `reviewer` subagent run **once** on the frozen candidate (`git diff main..HEAD`) *after* narrow CI is green and completed `.project/PLAN.md` is removed—given *only* `git diff`, acceptance criteria, and the affected contract `§`-slices (never implementation rationale or full docs). Re-review only if code changes after that review.
-- **Completion:** Keep PRs in Draft during work; remove completed `.project/PLAN.md` before marking Ready. Only the latest Ready CI run on the exact candidate head/base counts as integration evidence.
+- **Single Frozen Review:** Every material change requires **one** separate zero-history `reviewer` subagent run **once** on the frozen candidate (`git diff main..HEAD`) *after* narrow CI is green and completed `.project/PLAN.md` is removed (or the OpenSpec change is archived)—given *only* `git diff`, acceptance criteria, and the affected contract `§`-slices (never implementation rationale or full docs). Re-review only if code changes after that review.
+- **Completion:** Keep PRs in Draft during work; remove completed `.project/PLAN.md` or archive the completed OpenSpec change (`openspec archive <name>`) before marking Ready. Only the latest Ready CI run on the exact candidate head/base counts as integration evidence.
