@@ -429,6 +429,46 @@ def action_scenario(page,root,path):
     dup_action_ids=[a["id"] for a in dup["action"]]
     assert len(set(dup_action_ids))==len(dup_action_ids)
     assert set(dup_action_ids).isdisjoint(a["id"] for a in orig["action"])
+    host_card=page.locator("#processes article").filter(has=page.get_by_role("heading",name="Action host",exact=True))
+    host_card.get_by_role("button",name="Start",exact=True).click()
+    expect(host_card.locator(".phase")).to_have_text("Running",timeout=10000)
+    procs=page.request.get(urllib.parse.urljoin(page.url,"/api/processes")).json()
+    orig_pid=next(p["root_pid"] for p in procs if p["id"]==orig["id"])
+    assert orig_pid is not None
+    expect(host_card.get_by_role("button",name="Move Action host up",exact=True)).to_be_disabled()
+    expect(host_card.get_by_role("button",name="Move Action host down",exact=True)).to_be_enabled()
+    expect(copy_card.get_by_role("button",name="Move Action host (Copy) up",exact=True)).to_be_enabled()
+    expect(copy_card.get_by_role("button",name="Move Action host (Copy) down",exact=True)).to_be_disabled()
+    copy_card.get_by_role("button",name="Move Action host (Copy) up",exact=True).focus()
+    page.keyboard.press("Enter")
+    expect(page.locator("#processes article h3")).to_have_text(["Action host (Copy)","Action host"],timeout=10000)
+    expect(copy_card.get_by_role("button",name="Move Action host (Copy) up",exact=True)).to_be_disabled()
+    expect(copy_card.get_by_role("button",name="Move Action host (Copy) down",exact=True)).to_be_focused()
+    expect(host_card.get_by_role("button",name="Move Action host up",exact=True)).to_be_enabled()
+    expect(host_card.get_by_role("button",name="Move Action host down",exact=True)).to_be_disabled()
+    expect(host_card.locator(".phase")).to_have_text("Running")
+    reordered_toml=tomllib.loads(path.read_text(encoding="utf-8"))["process"]
+    assert [p["id"] for p in reordered_toml]==[dup["id"],orig["id"]],reordered_toml
+    procs=page.request.get(urllib.parse.urljoin(page.url,"/api/processes")).json()
+    assert [p["id"] for p in procs]==[dup["id"],orig["id"]],procs
+    orig_snap=next(p for p in procs if p["id"]==orig["id"])
+    assert orig_snap["phase"]=="running" and orig_snap["root_pid"]==orig_pid,orig_snap
+    settings=page.request.get(urllib.parse.urljoin(page.url,"/api/settings")).json()
+    candidate={k:settings[k] for k in ("instance","revision","port","network_access","debug","terminal_retention_mib","open_dashboard_on_launch","stop_managed_on_exit","process")}
+    bumped=page.request.put(urllib.parse.urljoin(page.url,"/api/settings"),data=candidate)
+    assert bumped.ok, bumped.text()
+    with page.expect_response(lambda r:r.request.method=="PUT" and r.url.endswith("/api/settings")) as conflict:
+        copy_card.get_by_role("button",name="Move Action host (Copy) down",exact=True).click()
+    assert conflict.value.status==409
+    expect(page.locator("#message")).to_contain_text("Settings changed")
+    page.reload()
+    expect(page.locator("#processes article h3")).to_have_text(["Action host (Copy)","Action host"],timeout=10000)
+    copy_card.get_by_role("button",name="Move Action host (Copy) down",exact=True).click()
+    expect(page.locator("#processes article h3")).to_have_text(["Action host","Action host (Copy)"],timeout=10000)
+    expect(host_card.locator(".phase")).to_have_text("Running")
+    page.once("dialog",lambda dialog:dialog.accept())
+    host_card.get_by_role("button",name="Stop",exact=True).click()
+    expect(host_card.get_by_role("button",name="Edit",exact=True)).to_be_enabled(timeout=10000)
     page.once("dialog",lambda dialog:dialog.accept())
     copy_card.get_by_role("button",name="Remove",exact=True).click()
     expect(page.locator("#total")).to_have_text("1",timeout=10000)

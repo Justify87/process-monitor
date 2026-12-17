@@ -41,7 +41,9 @@ const glyphs={
   terminal:'<rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M12 15h5"/>',
   tool:'<path d="M15 4a5 5 0 0 0-4.6 7L4 17.4 6.6 20l6.4-6.4A5 5 0 0 0 20 9l-3 3-3-1-1-3z"/>',
   clean:'<path d="m15 3-4 9M5 12h12l-1.5 9h-9zM9 16v5m3-5v5"/>',
-  open:'<path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>'
+  open:'<path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>',
+  up:'<path d="m6 15 6-6 6 6"/>',
+  down:'<path d="m6 9 6 6 6-6"/>'
 };
 // Mirrors src/config.rs ACTION_ICONS: configured actions name built-in entries only.
 const actionIcons={start:'Start',restart:'Restart',update:'Update',download:'Download',terminal:'Terminal',tool:'Tool',clean:'Clean',folder:'Folder',settings:'Settings',logs:'Logs'};
@@ -64,7 +66,7 @@ for(const button of document.querySelectorAll('[data-service]')){
 }
 function connection(text,state){$('connection').textContent=text;$('connection').dataset.state=state;}
 const phases = {starting:'Starting',running:'Running', stopped:'Stopped', stopping:'Stopping', restart_wait:'Restart scheduled', exited:'Exited', failed:'Failed', unknown:'Unknown'};
-let live=false, panel='process', base=null, editorId=null, selectedHistory=null, actionsAllowed=false, desktopMode=false;
+let live=false, panel='process', base=null, lastSettings=null, editorId=null, selectedHistory=null, actionsAllowed=false, desktopMode=false;
 const applicationRows=new Map();
 let generalDirty=false, editorDirty=false, startupDirty=false, startupAvailable=false;
 let busy=false, generation=0, timer, refreshing=false, pickerPending=false, closing=false;
@@ -77,7 +79,9 @@ class HttpError extends Error{constructor(status,text){super(text||'HTTP '+statu
 async function request(path,method='GET',body,signal=AbortSignal.timeout(8000)){
   const res=await fetch(path,{method,headers:body===undefined?{}:{'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body),cache:'no-store',credentials:'omit',signal});
   if(!res.ok)throw new HttpError(res.status,await res.text());
-  return res.json();
+  const data=await res.json();
+  if(path==='/api/settings')lastSettings=data;
+  return data;
 }
 function connected(){
   connection('Connected','connected');$('dashboard').hidden=false;resumeConsoles();
@@ -219,6 +223,8 @@ function createApplicationRow(id){
   }),'',true);
   const edit=actionButton('edit','Edit',()=>openEditor(id),'',true);
   const duplicate=actionButton('copy','Duplicate',()=>duplicateApplication(id),'',true);
+  const moveUp=actionButton('up','Move up',()=>moveApplication(id,-1,moveUp),'',true);
+  const moveDown=actionButton('down','Move down',()=>moveApplication(id,1,moveDown),'',true);
   const remove=actionButton('remove','Remove',()=>removeApplication(id),'danger',true);
   // Configured actions: the first two inline, all of them in the Actions
   // menu (inline duplicates are hidden there on wide screens, and inline
@@ -326,7 +332,7 @@ function createApplicationRow(id){
   top.append(info,controls);row.append(top,root);
   let phase=null;
   function setText(node,value){if(node.textContent!==value)node.textContent=value;}
-  function update(p){
+  function update(p,index=0,total=1){
     setText(name,p.name);
     if(phase!==p.phase){
       phase=p.phase;status.className='phase '+phase;
@@ -354,6 +360,10 @@ function createApplicationRow(id){
     edit.disabled=!p.editable&&!p.profile_editable;remove.disabled=!p.editable;
     edit.title=p.editable?'Edit':p.profile_editable?'Edit child process (running)':'Wait until the application is running or stopped';
     remove.title=p.editable?'Remove':'Stop this application and cancel queued restarts first';
+    moveUp.disabled=index===0;
+    moveDown.disabled=index>=total-1;
+    moveUp.setAttribute('aria-label','Move '+p.name+' up');moveUp.title='Move '+p.name+' up';
+    moveDown.setAttribute('aria-label','Move '+p.name+' down');moveDown.title='Move '+p.name+' down';
     const href=p.phase==='running'&&p.web_url?resolveWebUrl(p.web_url):null;
     if(href){webLink.href=href;webLink.hidden=false;webLink.title='Open Web UI ('+href+')';}
     else{webLink.hidden=true;webLink.removeAttribute('href');webLink.removeAttribute('title');}
@@ -362,7 +372,7 @@ function createApplicationRow(id){
     terminalLabel=p.name+' — read-only application terminal';
     if(viewer)root.querySelector('[data-console=terminal]').setAttribute('aria-label',terminalLabel);
   }
-  return {row,root,toggle,open,close,update};
+  return {row,root,toggle,open,close,update,moveUp,moveDown};
 }
 function render(items){
   $('running').textContent=items.filter(p=>p.phase==='running').length;
@@ -372,10 +382,10 @@ function render(items){
   for(const [id,record] of applicationRows){
     if(!ids.has(id)){record.close();record.row.remove();applicationRows.delete(id);}
   }
-  const rows=items.map(p=>{
+  const rows=items.map((p,i)=>{
     let record=applicationRows.get(p.id);
     if(!record){record=createApplicationRow(p.id);applicationRows.set(p.id,record);}
-    record.update(p);return record.row;
+    record.update(p,i,items.length);return record.row;
   });
   if(!rows.length){
     const empty=el('div',undefined,'empty'),art=el('div',undefined,'empty-art');
@@ -833,6 +843,29 @@ async function removeApplication(id){
     await request('/api/settings','PUT',payload(s,s.process.filter(p=>p.id!==id)));
     notice('Application removed.','success');
   });
+}
+async function moveApplication(id,delta,button){
+  if(busy)return;
+  let targetFocus=button;
+  await exclusive('Reordering applications…',async()=>{
+    const s=lastSettings??await request('/api/settings');
+    const process=s.process.slice(),at=process.findIndex(p=>p.id===id),to=at+delta;
+    if(at<0)throw new Error('Application no longer exists.');
+    if(to<0||to>=process.length)return;
+    const [moved]=process.splice(at,1);
+    process.splice(to,0,moved);
+    const saved=await request('/api/settings','PUT',payload(s,process));
+    if(base&&!dirty()&&base.instance===saved.instance)base=saved;
+    render(await request('/api/processes'));
+    const record=applicationRows.get(id);
+    if(record){
+      const primary=delta<0?record.moveUp:record.moveDown;
+      const fallback=delta<0?record.moveDown:record.moveUp;
+      targetFocus=primary.disabled?fallback:primary;
+    }
+    notice(moved.name+' moved to position '+(to+1)+' of '+process.length+'.','success');
+  });
+  if(targetFocus?.isConnected&&!targetFocus.disabled)targetFocus.focus({preventScroll:true});
 }
 async function act(id,action){
   if(busy)return;

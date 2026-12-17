@@ -1307,6 +1307,64 @@ cwd = 'C:\Apps'"#).unwrap();
         drop(history);
         std::fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn reordering_applications_preserves_running_entries_and_updates_snapshot_order() {
+        let root = std::env::temp_dir().join(format!("pm-web-reorder-{}", crate::config::random_token().unwrap()));
+        std::fs::create_dir_all(&root).unwrap();
+        let config_path = root.join("config.toml");
+        let history = crate::history::History::open_limits(root.clone(), 32, 2);
+        let app1: ProcessConfig = toml::from_str(r#"id = "app-1"
+name = "First"
+program = 'C:\Apps\first.exe'
+cwd = 'C:\Apps'
+autostart = true"#).unwrap();
+        let app2: ProcessConfig = toml::from_str(r#"id = "app-2"
+name = "Second"
+program = 'C:\Apps\second.exe'
+cwd = 'C:\Apps'
+autostart = false"#).unwrap();
+        let entry1 = Entry::new(app1.clone(), history.clone());
+        assert!(!entry1.editable());
+        let rx1 = entry1.terminal();
+        let entry2 = Entry::new(app2.clone(), history.clone());
+        assert!(entry2.editable());
+        let config = Config {
+            port: 8787,
+            network_access: false,
+            _legacy_token: None,
+            debug: false,
+            open_dashboard_on_launch: false,
+            stop_managed_on_exit: false,
+            terminal_retention_mib: 256,
+            process: vec![app1.clone(), app2.clone()],
+        };
+        let mut state = SettingsState {
+            config: config.clone(),
+            revision: 1,
+            instance: "inst-1".into(),
+            entries: vec![entry1, entry2],
+            reservations: Arc::new(Reservations::default()),
+        };
+
+        let candidate = Config { process: vec![app2.clone(), app1.clone()], ..config };
+        apply_settings(&mut state, candidate, &config_path, &history, Mode::Desktop { separate: false }, HashMap::new()).unwrap();
+
+        assert_eq!(state.revision, 2);
+        assert_eq!(state.config.process, vec![app2.clone(), app1.clone()]);
+        assert_eq!(state.entries.iter().map(Entry::id).collect::<Vec<_>>(), vec!["app-2", "app-1"]);
+        assert!(!state.entries[1].editable());
+        assert!(rx1.same_channel(&state.entries[1].terminal()));
+        let snapshots: Vec<_> = state.entries.iter().map(|e| serde_json::to_value(e.snapshot()).unwrap()).collect();
+        assert_eq!(snapshots.iter().map(|s| s["id"].as_str().unwrap()).collect::<Vec<_>>(), vec!["app-2", "app-1"]);
+        assert_eq!(snapshots[1]["phase"], "restart_wait");
+        let on_disk = Config::load(&config_path).unwrap();
+        assert_eq!(on_disk.process, vec![app2, app1]);
+
+        drop(rx1);
+        drop(state);
+        drop(history);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[cfg(test)]
