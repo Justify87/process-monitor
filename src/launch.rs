@@ -32,23 +32,39 @@ impl TargetKind {
 
 pub(crate) const MAX_CHILD_ARGS: usize = 32;
 
-pub(crate) fn validate(p: &ProcessConfig) -> Result<TargetKind> {
-    ensure!(p.program.is_absolute() && p.cwd.is_absolute(), "{}: absolute program and cwd required", p.id);
-    ensure!(!p.program.to_string_lossy().contains('\0') && !p.cwd.to_string_lossy().contains('\0') && p.args.iter().all(|a| !a.contains('\0')), "{}: NUL in command", p.id);
-    crate::environment::validate(&p.env).with_context(|| format!("{}: invalid environment overrides", p.id))?;
-    let kind = TargetKind::classify(&p.program)
-        .with_context(|| format!("{}: use EXE, BAT, CMD, PS1 or PY", p.id))?;
+/// Borrowed command shared by managed applications and their actions, so
+/// both pass the same path, target-kind and runtime rules.
+#[derive(Clone, Copy)]
+pub(crate) struct CommandSpec<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) program: &'a Path,
+    pub(crate) runtime: Option<&'a Path>,
+    pub(crate) cwd: &'a Path,
+    pub(crate) args: &'a [String],
+}
+
+pub(crate) fn validate_command(c: &CommandSpec) -> Result<TargetKind> {
+    ensure!(c.program.is_absolute() && c.cwd.is_absolute(), "{}: absolute program and cwd required", c.id);
+    ensure!(!c.program.to_string_lossy().contains('\0') && !c.cwd.to_string_lossy().contains('\0') && c.args.iter().all(|a| !a.contains('\0')), "{}: NUL in command", c.id);
+    let kind = TargetKind::classify(c.program)
+        .with_context(|| format!("{}: use EXE, BAT, CMD, PS1 or PY", c.id))?;
     if kind == TargetKind::Batch {
-        ensure!(p.args.is_empty(), "{}: batch arguments not supported; use a wrapper script", p.id);
-        ensure!(!p.program.to_string_lossy().chars().any(|c| "%!&|<>^\"\r\n".contains(c)), "{}: unsafe batch path", p.id);
+        ensure!(c.args.is_empty(), "{}: batch arguments not supported; use a wrapper script", c.id);
+        ensure!(!c.program.to_string_lossy().chars().any(|c| "%!&|<>^\"\r\n".contains(c)), "{}: unsafe batch path", c.id);
     }
     match kind {
         TargetKind::PowerShell | TargetKind::Python => {
-            let runtime = p.runtime.as_ref().context("Select a concrete interpreter executable for this script")?;
+            let runtime = c.runtime.context("Select a concrete interpreter executable for this script")?;
             ensure!(kind.accepts_runtime(runtime), "Select an absolute interpreter path (powershell.exe/pwsh.exe or python.exe/python3.exe); aliases and launchers are not supported");
         }
-        _ => ensure!(p.runtime.is_none(), "Interpreter selection is only valid for PS1 and PY scripts"),
+        _ => ensure!(c.runtime.is_none(), "Interpreter selection is only valid for PS1 and PY scripts"),
     }
+    Ok(kind)
+}
+
+pub(crate) fn validate(p: &ProcessConfig) -> Result<TargetKind> {
+    let kind = validate_command(&p.command())?;
+    crate::environment::validate(&p.env).with_context(|| format!("{}: invalid environment overrides", p.id))?;
     if let Some(child) = &p.child {
         // Identity evidence only: a local absolute EXE, never executed and
         // never resolved through PATH. Remote files are not opened.
@@ -124,16 +140,15 @@ pub(crate) fn system_directory() -> Result<PathBuf> {
     Ok(PathBuf::from(String::from_utf16(&buf[..len])?))
 }
 
-pub(crate) fn resolve(p: &ProcessConfig, service: bool) -> Result<ResolvedLaunch> {
-    let kind = validate(p)?;
-    ensure!(!service || p.env.is_empty(), "environment overrides are supported only in desktop/foreground mode");
-    let protected_script = service && matches!(kind, TargetKind::PowerShell | TargetKind::Python);
-    let path = p.program.to_str().context("non-Unicode program path")?;
-    let (executable, command_line) = match kind {
+/// Native executable and command line for a validated command. `protected`
+/// selects isolated interpreter startup for service-mode scripts.
+pub(crate) fn command_line(c: &CommandSpec, kind: TargetKind, protected: bool) -> Result<(PathBuf, String)> {
+    let path = c.program.to_str().context("non-Unicode program path")?;
+    Ok(match kind {
         TargetKind::Exe => {
             let mut cmd = quote(path);
-            for arg in &p.args { cmd.push(' '); cmd.push_str(&quote(arg)); }
-            (p.program.clone(), cmd)
+            for arg in c.args { cmd.push(' '); cmd.push_str(&quote(arg)); }
+            (c.program.to_path_buf(), cmd)
         }
         TargetKind::Batch => {
             // Never resolve cmd.exe through PATH or a user-controlled COMSPEC.
@@ -142,11 +157,11 @@ pub(crate) fn resolve(p: &ProcessConfig, service: bool) -> Result<ResolvedLaunch
             (exe, cmd)
         }
         TargetKind::PowerShell | TargetKind::Python => {
-            let exe = p.runtime.as_ref().context("Select a concrete script runtime")?.clone();
+            let exe = c.runtime.context("Select a concrete script runtime")?.to_path_buf();
             let mut cmd = quote(exe.to_str().context("non-Unicode interpreter path")?);
             if kind == TargetKind::PowerShell {
                 cmd.push_str(" -NoProfile -NonInteractive -File ");
-            } else if protected_script {
+            } else if protected {
                 // CPython isolated mode excludes user site, PYTHON* and
                 // registry search paths, and does not prepend the script dir.
                 cmd.push_str(" -I ");
@@ -154,10 +169,17 @@ pub(crate) fn resolve(p: &ProcessConfig, service: bool) -> Result<ResolvedLaunch
                 cmd.push(' ');
             }
             cmd.push_str(&quote(path));
-            for arg in &p.args { cmd.push(' '); cmd.push_str(&quote(arg)); }
+            for arg in c.args { cmd.push(' '); cmd.push_str(&quote(arg)); }
             (exe, cmd)
         }
-    };
+    })
+}
+
+pub(crate) fn resolve(p: &ProcessConfig, service: bool) -> Result<ResolvedLaunch> {
+    let kind = validate(p)?;
+    ensure!(!service || p.env.is_empty(), "environment overrides are supported only in desktop/foreground mode");
+    let protected_script = service && matches!(kind, TargetKind::PowerShell | TargetKind::Python);
+    let (executable, command_line) = command_line(&p.command(), kind, protected_script)?;
     let env = if protected_script {
         // The default SCM PATH can contain third-party writable directories.
         // Do not feed them into interpreter DLL or module startup discovery.
@@ -258,7 +280,7 @@ mod tests {
     use super::*;
     fn entry(program: &str, args: Vec<String>) -> ProcessConfig {
         ProcessConfig { id: "resolver".into(), name: "Resolver".into(), program: program.into(),
-            runtime: None, cwd: r"C:\Program Files".into(), args, autostart: false, restart_policy: crate::config::RestartPolicy::Never, allow_multiple_instances: false, env: Default::default(), child: None }
+            runtime: None, cwd: r"C:\Program Files".into(), args, autostart: false, restart_policy: crate::config::RestartPolicy::Never, allow_multiple_instances: false, env: Default::default(), child: None, action: Vec::new() }
     }
 
     #[test]
@@ -298,5 +320,23 @@ mod tests {
         assert!(resolve(&entry(r"C:\a&b.cmd", vec![]), false).is_err());
         assert!(resolve(&entry(r"C:\a.bat", vec!["arg".into()]), false).is_err());
         assert!(resolve(&entry(r"C:\a.txt", vec![]), false).is_err());
+    }
+
+    #[test]
+    fn action_commands_share_process_rules_and_construction() {
+        fn spec<'a>(program: &'a str, runtime: Option<&'a str>, args: &'a [String]) -> CommandSpec<'a> {
+            CommandSpec { id: "action", program: Path::new(program), runtime: runtime.map(Path::new), cwd: Path::new(r"C:\Program Files"), args }
+        }
+        let args = vec!["a b".to_string(), "".into()];
+        let exe = spec(r"C:\Program Files\Example.exe", None, &args);
+        let kind = validate_command(&exe).unwrap();
+        let r = resolve(&entry(r"C:\Program Files\Example.exe", args.clone()), false).unwrap();
+        assert_eq!(command_line(&exe, kind, false).unwrap(), (r.executable, r.command_line));
+        assert_eq!(validate_command(&spec(r"C:\a.bat", None, &args)).unwrap_err().to_string(), "action: batch arguments not supported; use a wrapper script");
+        assert_eq!(validate_command(&spec(r"C:\a.bat", None, &[])).unwrap(), TargetKind::Batch);
+        assert!(validate_command(&spec(r"C:\a.ps1", None, &[])).is_err());
+        assert_eq!(validate_command(&spec(r"C:\a.ps1", Some(r"C:\Program Files\PowerShell\7\pwsh.exe"), &[])).unwrap(), TargetKind::PowerShell);
+        assert!(validate_command(&spec(r"C:\a.exe", Some(r"C:\Python312\python.exe"), &[])).is_err());
+        assert!(validate_command(&spec("a.exe", None, &[])).is_err());
     }
 }

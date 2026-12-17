@@ -533,7 +533,7 @@ mod tests {
             id: "state-test".into(), name: "State test".into(),
             program: PathBuf::from(r"C:\nonexistent-pm-test\missing.exe"),
             runtime: None, cwd: PathBuf::from(r"C:\nonexistent-pm-test"),
-            args: vec![], autostart, restart_policy: crate::config::RestartPolicy::Always, allow_multiple_instances: false, env:Default::default(), child: None,
+            args: vec![], autostart, restart_policy: crate::config::RestartPolicy::Always, allow_multiple_instances: false, env:Default::default(), child: None, action: Vec::new(),
         };
         Entry::new(config, crate::history::History::open(std::env::temp_dir().join(format!("pm-intent-store-{}", crate::config::random_token().unwrap())), 256))
     }
@@ -570,7 +570,7 @@ mod tests {
             id: "queued".into(), name: "Queued restart".into(),
             program: system.join("PING.EXE"), runtime: None, cwd: system,
             args: vec!["-n".into(), "62".into(), "127.0.0.1".into()],
-            autostart: false, restart_policy: crate::config::RestartPolicy::Always, allow_multiple_instances: false, env:Default::default(), child: None,
+            autostart: false, restart_policy: crate::config::RestartPolicy::Always, allow_multiple_instances: false, env:Default::default(), child: None, action: Vec::new(),
         }, crate::history::History::open(dir.join("terminal-history"), 256));
         e.action("start").unwrap();
         let launch_deadline = Instant::now() + Duration::from_secs(10);
@@ -625,7 +625,7 @@ mod tests {
         let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
         let make = |id: &str, program: PathBuf, cwd: PathBuf, args: Vec<String>| {
             Entry::new(ProcessConfig { id: id.into(), name: id.into(), program, runtime: None, cwd,
-                args, autostart: false, restart_policy: crate::config::RestartPolicy::Never, allow_multiple_instances: false, env: Default::default(), child: None }, history.clone())
+                args, autostart: false, restart_policy: crate::config::RestartPolicy::Never, allow_multiple_instances: false, env: Default::default(), child: None, action: Vec::new() }, history.clone())
         };
         let mut stalled = make("stall", system.join("PING.EXE"), system.clone(),
             vec!["-n".into(), "60".into(), "127.0.0.1".into()]);

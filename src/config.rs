@@ -54,6 +54,50 @@ pub struct ProcessConfig {
     /// automatic application identity.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub child: Option<ChildIdentity>,
+    /// Configured application actions, persisted as `[[process.action]]`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub action: Vec<ActionConfig>,
+}
+
+/// Single authority for action icon keys; each names a built-in sprite entry.
+pub const ACTION_ICONS: &[&str] = &["start", "restart", "update", "download", "terminal", "tool", "clean", "folder", "settings", "logs"];
+pub const MAX_ACTIONS: usize = 16;
+const MAX_ACTION_NAME: usize = 64;
+
+/// A user-defined command attached to one application. Validated and
+/// resolved through the same command rules as the managed application.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ActionConfig {
+    pub id: String,
+    pub name: String,
+    pub icon: String,
+    pub program: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<PathBuf>,
+    pub cwd: PathBuf,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub requires_app_stopped: bool,
+    #[serde(default)]
+    pub confirm_before_run: bool,
+}
+
+impl ProcessConfig {
+    pub(crate) fn command(&self) -> crate::launch::CommandSpec<'_> {
+        crate::launch::CommandSpec { id: &self.id, program: &self.program, runtime: self.runtime.as_deref(), cwd: &self.cwd, args: &self.args }
+    }
+}
+
+impl ActionConfig {
+    pub(crate) fn command(&self) -> crate::launch::CommandSpec<'_> {
+        crate::launch::CommandSpec { id: &self.id, program: &self.program, runtime: self.runtime.as_deref(), cwd: &self.cwd, args: &self.args }
+    }
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 48 && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 /// Absolute EXE plus argument tokens that must all occur, in this order,
@@ -91,6 +135,8 @@ struct ProcessConfigInput {
     env: BTreeMap<String, String>,
     #[serde(default)]
     child: Option<ChildIdentity>,
+    #[serde(default)]
+    action: Vec<ActionConfig>,
 }
 impl TryFrom<ProcessConfigInput> for ProcessConfig {
     type Error = &'static str;
@@ -104,7 +150,7 @@ impl TryFrom<ProcessConfigInput> for ProcessConfig {
         };
         Ok(Self { id: input.id, name: input.name, program: input.program, runtime: input.runtime,
             cwd: input.cwd, args: input.args, autostart: input.autostart, restart_policy,
-            allow_multiple_instances: input.allow_multiple_instances, env: input.env, child: input.child })
+            allow_multiple_instances: input.allow_multiple_instances, env: input.env, child: input.child, action: input.action })
     }
 }
 
@@ -192,11 +238,20 @@ impl Config {
         ensure!(!self.network_access || self.port != 0, "Network access requires a fixed nonzero dashboard port");
         let mut ids = HashSet::new();
         for p in &self.process {
-            ensure!(!p.id.is_empty() && p.id.len() <= 48 && p.id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'), "invalid process ID");
+            ensure!(valid_id(&p.id), "invalid process ID");
             // Prefix log names to avoid reserved Windows device names.
             ensure!(ids.insert(&p.id), "duplicate process ID: {}", p.id);
             ensure!(!p.name.trim().is_empty(), "empty process name");
             crate::launch::validate(p)?;
+            ensure!(p.action.len() <= MAX_ACTIONS, "{}: at most {MAX_ACTIONS} actions per application", p.id);
+            let mut action_ids = HashSet::new();
+            for a in &p.action {
+                ensure!(valid_id(&a.id), "{}: invalid action ID", p.id);
+                ensure!(action_ids.insert(&a.id), "{}: duplicate action ID: {}", p.id, a.id);
+                ensure!(!a.name.trim().is_empty() && a.name.chars().count() <= MAX_ACTION_NAME, "{}: action name must be 1-{MAX_ACTION_NAME} characters", p.id);
+                ensure!(ACTION_ICONS.contains(&a.icon.as_str()), "{}: unknown action icon", p.id);
+                crate::launch::validate_command(&a.command()).with_context(|| format!("{}: invalid action {}", p.id, a.id))?;
+            }
         }
         Ok(())
     }
@@ -444,6 +499,117 @@ cwd='C:\Apps'
         assert!(c.validate().is_ok());
         c.process.push(c.process[0].clone());
         assert!(c.validate().is_err());
+    }
+    const ACTIONS: &str = r#"
+[[process.action]]
+id = "update"
+name = "Update"
+icon = "update"
+program = 'C:\Apps\updater.exe'
+cwd = 'C:\Apps'
+args = ["--channel", "stable"]
+requires_app_stopped = true
+confirm_before_run = true
+
+[[process.action]]
+id = "clean-cache"
+name = "Clean cache"
+icon = "clean"
+program = 'C:\Apps\clean.cmd'
+cwd = 'C:\Apps'
+
+[[process.action]]
+id = "logs"
+name = "Collect logs"
+icon = "logs"
+program = 'C:\Apps\logs.ps1'
+runtime = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
+cwd = 'C:\Apps'
+args = ["-Verbose"]
+
+[[process.action]]
+id = "1-tool"
+name = "Tool"
+icon = "tool"
+program = 'C:\Apps\tool.py'
+runtime = 'C:\Python312\python.exe'
+cwd = 'C:\Apps\work'
+"#;
+    const BASE: &str = r#"port = 8787
+[[process]]
+id = "test"
+name = "Test"
+program = 'C:\Apps\test.exe'
+cwd = 'C:\Apps'
+"#;
+    #[test]
+    fn configuration_without_actions_loads_and_writes_none() {
+        let c = Config::parse(BASE).unwrap();
+        assert!(c.process[0].action.is_empty());
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(!text.contains("action"));
+        assert!(Config::parse(&text).unwrap().process[0].action.is_empty());
+        assert!(config().process[0].action.is_empty());
+    }
+    #[test]
+    fn valid_actions_roundtrip_in_order() {
+        let c = Config::parse(&format!("{BASE}{ACTIONS}")).unwrap();
+        let actions = &c.process[0].action;
+        assert_eq!(actions.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["update", "clean-cache", "logs", "1-tool"]);
+        assert_eq!(actions[0].args, ["--channel", "stable"]);
+        assert!(actions[0].requires_app_stopped && actions[0].confirm_before_run);
+        assert!(!actions[1].requires_app_stopped && !actions[1].confirm_before_run && actions[1].args.is_empty() && actions[1].runtime.is_none());
+        assert_eq!(actions[3].runtime.as_deref(), Some(Path::new(r"C:\Python312\python.exe")));
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(text.contains("[[process.action]]"));
+        let again = Config::parse(&text).unwrap();
+        assert!(again.process[0] == c.process[0]);
+        assert_eq!(toml::to_string_pretty(&again).unwrap(), text);
+        // Action IDs are scoped to their application.
+        let mut c = c;
+        let mut other = c.process[0].clone();
+        other.id = "other".into();
+        c.process.push(other);
+        assert!(c.validate().is_ok());
+    }
+    #[test]
+    fn rejects_invalid_actions() {
+        let valid = Config::parse(&format!("{BASE}{ACTIONS}")).unwrap();
+        let reject = |edit: &dyn Fn(&mut ActionConfig)| {
+            let mut c = valid.clone();
+            edit(&mut c.process[0].action[0]);
+            c.validate().is_err()
+        };
+        assert!(reject(&|a| a.id = "clean-cache".into()));
+        assert!(reject(&|a| a.id = "Update".into()));
+        assert!(reject(&|a| a.id = "up date".into()));
+        assert!(reject(&|a| a.id = String::new()));
+        assert!(reject(&|a| a.id = "a".repeat(49)));
+        assert!(reject(&|a| a.name = "  ".into()));
+        assert!(reject(&|a| a.name = "n".repeat(65)));
+        assert!(!reject(&|a| a.name = "n".repeat(64)));
+        assert!(reject(&|a| a.icon = "rocket".into()));
+        assert!(reject(&|a| a.icon = "<svg/>".into()));
+        assert!(reject(&|a| a.program = "updater.exe".into()));
+        assert!(reject(&|a| a.cwd = "Apps".into()));
+        assert!(reject(&|a| a.program = r"C:\Apps\run.txt".into()));
+        assert!(reject(&|a| a.args.push("a\0b".into())));
+        assert!(reject(&|a| a.runtime = Some(r"C:\Python312\python.exe".into())));
+        assert!(reject(&|a| { a.program = r"C:\Apps\run.bat".into(); }));
+        assert!(!reject(&|a| { a.program = r"C:\Apps\run.bat".into(); a.args.clear(); }));
+        assert!(reject(&|a| { a.program = r"C:\Apps\%TEMP%.bat".into(); a.args.clear(); }));
+        assert!(reject(&|a| a.program = r"C:\Apps\run.ps1".into()));
+        assert!(reject(&|a| { a.program = r"C:\Apps\run.ps1".into(); a.runtime = Some(r"C:\Python312\python.exe".into()); }));
+        let mut c = valid.clone();
+        let template = c.process[0].action[0].clone();
+        c.process[0].action = (0..16).map(|i| ActionConfig { id: format!("a{i}"), ..template.clone() }).collect();
+        assert!(c.validate().is_ok());
+        c.process[0].action.push(ActionConfig { id: "a16".into(), ..template });
+        assert!(c.validate().is_err());
+        for field in ["env = { A = \"b\" }", "icon_path = 'C:\\x.png'", "autostart = true"] {
+            assert!(Config::parse(&format!("{BASE}{ACTIONS}{field}\n")).is_err(), "{field}");
+        }
+        assert!(Config::parse(&format!("{BASE}{ACTIONS}")).is_ok());
     }
     #[test]
     fn rejects_relative_and_shell_expanding_paths() {
