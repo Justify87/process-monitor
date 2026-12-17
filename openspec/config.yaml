@@ -1,0 +1,45 @@
+schema: spec-driven
+skillsScope: project
+
+# Project context: constraints for every OpenSpec artifact and workflow.
+# Repository rules live in AGENTS.md and .project/WORKFLOWS.md; this file only
+# maps them onto OpenSpec. Do not restate the contracts here.
+context: |
+  Write all artifacts in English, like the rest of the repository.
+  AGENTS.md is binding for every OpenSpec workflow. Authority order: explicit
+  current owner instructions > the active plan (an active OpenSpec change, or
+  .project/PLAN.md for work started before OpenSpec) > contracts
+  (.project/PRODUCT.md, DESIGN.md) > codebase. openspec/specs/ never overrides
+  PRODUCT.md or DESIGN.md; on a conflict, stop and report it.
+  Read only the contract slices that the AGENTS.md §3 routing table names for
+  the change, and the matching lines of .project/DECISIONS.md.
+  Target is Windows 10/11 x64 only; builds and tests need Windows (MSVC), so
+  Windows CI (.github/workflows/windows.yml) is the real evidence.
+  Never plan new runtime/build dependencies, shims, dead fallbacks, weakened
+  assertions or longer timeouts without explicit owner approval.
+
+rules:
+  proposal:
+    - Name the affected contract sections (e.g. PRODUCT.md §2, DESIGN.md §4) and state what is out of scope.
+    - Say whether PRODUCT.md, DESIGN.md or DECISIONS.md must change; a behavior change updates the contract in the same PR.
+  specs:
+    - Use one capability per product area (e.g. tray, supervisor, web-dashboard, service, network, logs, packaging).
+    - Requirements refine the contracts; each requirement names the PRODUCT.md/DESIGN.md section it refines and never contradicts it.
+  design:
+    - Record each settled trade-off as a one-line DECISIONS.md entry `[D-XX] Chose A; rejected B because C` and list it here.
+    - Give exact `path:start-end` pointers instead of pasting code.
+  tasks:
+    - Write tasks as numbered work orders `WO-<ID>-NN`, one deliverable and one cohesive acceptance section each, following .agents/skills/work-order/SKILL.md.
+    - Each work order lists target files with line ranges, the contract slices, and one narrow verify command (cargo test filter or a windows.yml dispatch with scope/test_filter).
+    - End with the .project/WORKFLOWS.md §1 sequence (narrow CI, archive the change, one zero-history reviewer, mark Ready) as tasks, not as part of a work order.
+
+operations:
+  apply:
+    guidance:
+      - Implement one work order per session and commit it as `wo-<ID>: <summary>`; never batch work orders.
+      - Keep the PR in Draft. Iterate with narrow windows.yml dispatches only (.project/WORKFLOWS.md §2); never mark Ready, merge or release.
+      - Verification runs in a separate zero-history session (openspec-verify-change or the AGENTS.md reviewer) with only acceptance criteria, contract slices and the diff.
+  archive:
+    guidance:
+      - Archive the change before marking the PR Ready, the same step that removes a completed .project/PLAN.md.
+      - Before archiving, make sure PRODUCT.md, DESIGN.md and DECISIONS.md already carry the change's contract and decision updates.
