@@ -288,13 +288,18 @@ sys.exit(23)
             def completed():
                 item=find(id)
                 return item if item.get("phase") in ("exited","failed") and item.get("editable") else None
-            end=wait(completed,timeout=15)
+            def console():
+                with urllib.request.urlopen(urllib.request.Request(base+f"/api/processes/{id}/console/download"),timeout=4) as response:
+                    print("ULR fixture console:",id,repr(response.read(4096)),flush=True)
+            started=time.monotonic()
+            try: end=wait(completed,timeout=15)
+            except AssertionError:
+                print("ULR fixture still active:",id,json.dumps(find(id),ensure_ascii=True),flush=True)
+                console(); raise
             data=json.loads(result.read_text(encoding="utf-8-sig")) if result.is_file() else None
             print("ULR feasibility:",json.dumps({"id":id,"requested":expected,"actual":data,
-                  "root_exit":end["last_exit"],"native":native},ensure_ascii=True),flush=True)
-            if data is None or end["last_exit"]!=23:
-                with urllib.request.urlopen(urllib.request.Request(base+f"/api/processes/{id}/console/download"),timeout=4) as response:
-                    print("ULR fixture console:",repr(response.read(4096)),flush=True)
+                  "root_exit":end["last_exit"],"seconds":round(time.monotonic()-started,2),"native":native},ensure_ascii=True),flush=True)
+            if data is None or end["last_exit"]!=23: console()
             if kind in ("ps-basic","ps-edge") and (data is None or end["last_exit"]!=23 or
                     data["Named"]!="value" or not data["Flag"] or data["Arguments"]!=expected):
                 failures.append(id+": baseline -File invocation did not round-trip")
