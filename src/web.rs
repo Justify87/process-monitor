@@ -154,6 +154,31 @@ async fn action(State(app): State<Shared>, RoutePath((id, action)): RoutePath<(S
     Json(e.snapshot()).into_response()
 }
 
+// Configured actions run by application/action ID only; the request carries
+// no command. Desktop/foreground only: the service never runs actions.
+async fn action_request(app: Shared, id: String, action_id: String, run: bool) -> Response {
+    if app.mode == Mode::Service {
+        return (StatusCode::FORBIDDEN, "Application actions are available only in desktop or foreground mode.").into_response();
+    }
+    let Ok(mut guard) = app.state.lock() else { return (StatusCode::INTERNAL_SERVER_ERROR, "manager unavailable").into_response(); };
+    if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
+    let Some(state) = guard.as_mut() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
+    let Some(e) = state.entries.iter_mut().find(|e| e.id() == id) else { return StatusCode::NOT_FOUND.into_response(); };
+    use crate::manager::ActionError;
+    match if run { e.run_action(&action_id) } else { e.stop_action(&action_id) } {
+        Ok(()) => Json(e.snapshot()).into_response(),
+        Err(ActionError::NotFound) => StatusCode::NOT_FOUND.into_response(),
+        Err(ActionError::Unavailable(message)) => (StatusCode::FORBIDDEN, message).into_response(),
+        Err(ActionError::Conflict(message)) => (StatusCode::CONFLICT, message).into_response(),
+    }
+}
+async fn run_action(State(app): State<Shared>, RoutePath((id, action_id)): RoutePath<(String, String)>) -> Response {
+    action_request(app, id, action_id, true).await
+}
+async fn stop_action(State(app): State<Shared>, RoutePath((id, action_id)): RoutePath<(String, String)>) -> Response {
+    action_request(app, id, action_id, false).await
+}
+
 // Explicit read-only identity check. Ordinary status polling never starts
 // native discovery. Fence publication by settings revision and entry ticket;
 // a start/edit/remove racing this call cannot publish stale evidence.
@@ -267,6 +292,16 @@ fn same_workload(a: &ProcessConfig, b: &ProcessConfig) -> bool {
     a.id == b.id && a.program == b.program && a.runtime == b.runtime && a.cwd == b.cwd && a.args == b.args && a.env == b.env && a.child == b.child
 }
 
+// Actions are configured only in desktop/foreground mode. The service keeps
+// each existing application's action list exactly as loaded and refuses edits.
+fn service_actions_unchanged(old: &[ProcessConfig], candidate: &[ProcessConfig]) -> Result<()> {
+    for p in candidate {
+        let before = old.iter().find(|o| o.id == p.id).map_or(&[][..], |o| &o.action[..]);
+        anyhow::ensure!(p.action == before, "Application actions can be changed only in the desktop or foreground monitor, not in the Windows service ({}).", p.id);
+    }
+    Ok(())
+}
+
 fn apply_settings(state: &mut SettingsState, candidate: Config, path: &Path, history: &Arc<crate::history::History>, mode: Mode,
     mut selectors: HashMap<String, Option<crate::identity::Selector>>) -> Result<()> {
     let service = mode == Mode::Service;
@@ -279,6 +314,8 @@ fn apply_settings(state: &mut SettingsState, candidate: Config, path: &Path, his
     let mut profiles = Vec::new();
     for (index, entry) in state.entries.iter().enumerate() {
         if candidate.process.iter().any(|p| p == entry.config()) { continue; }
+        // Action definitions (and the application) stay fixed while a run is in flight.
+        anyhow::ensure!(!entry.action_active(), "Wait for the running action of {} to finish, or stop it, before changing or removing the application.", entry.id());
         match candidate.process.iter().find(|p| p.id == entry.id()) {
             Some(p) if !entry.editable() && Entry::profile_only(entry.config(), p) && entry.profile_editable() => {
                 let selector = selectors.remove(&p.id).context("child process identity was not verified")?;
@@ -336,6 +373,7 @@ async fn save_settings(State(app): State<Shared>, Json(update): Json<SettingsUpd
         let check_port = candidate.port != 0 && candidate.port != app.active_port
             && (candidate.port != state.config.port || candidate.network_access != state.config.network_access);
         if let Err(e) = candidate.validate() { return (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(); }
+        if service { if let Err(e) = service_actions_unchanged(&state.config.process, &candidate.process) { return (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(); } }
         let changed: Vec<_> = candidate.process.iter().filter(|p| !state.config.process.iter().any(|old|
             if service { same_workload(old, p) } else { old == *p })).cloned().collect();
         let generations: Vec<_> = state.entries.iter().filter(|e| !candidate.process.iter().any(|p| p == e.config()))
@@ -563,7 +601,7 @@ async fn console_stream(State(app): State<Shared>, RoutePath(id): RoutePath<Stri
     let has_current = latest.borrow().session_id.is_some();
     let initial = if !has_current {
         let history = history.clone();
-        tokio::task::spawn_blocking(move || history.sessions().into_iter().find(|s| s.app_id == id)).await.ok().flatten()
+        tokio::task::spawn_blocking(move || history.sessions().into_iter().find(|s| s.app_id == id && s.action_id.is_none())).await.ok().flatten()
     } else { None };
     feed_response(ConsoleFeed { history, latest: Some(latest), initial, shutdown: app.shutdown.subscribe(),
         _viewer: viewer, session: None, offset: 0, opened: None, status: String::new(), ended: false })
@@ -593,9 +631,10 @@ fn live_committed(app: &App, id: &str) -> Option<u64> {
     let guard = app.state.lock().ok()?;
     let state = guard.as_ref()?;
     state.entries.iter().find_map(|e| {
-        let receiver = e.terminal();
-        let s = receiver.borrow();
-        (s.session_id.as_deref() == Some(id)).then_some(s.committed)
+        e.terminal_outputs().into_iter().find_map(|receiver| {
+            let s = receiver.borrow();
+            (s.session_id.as_deref() == Some(id)).then_some(s.committed)
+        })
     })
 }
 struct DownloadFile {
@@ -763,7 +802,7 @@ async fn launch_preview(State(app): State<Shared>, Json(query): Json<PreviewQuer
     let cwd = query.program.parent().map(Path::to_path_buf).unwrap_or_default();
     let config = ProcessConfig { id: "preview".into(), name: "preview".into(), program: query.program, runtime: query.runtime,
         cwd, args: Vec::new(), autostart: false, restart_policy: Default::default(), allow_multiple_instances: false,
-        env: Default::default(), child: None };
+        env: Default::default(), child: None, action: Vec::new() };
     match crate::launch::resolve(&config, service) {
         Ok(launch) => Json(LaunchPreview { executable: launch.executable, command_line: launch.command_line }).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(),
@@ -879,7 +918,7 @@ async fn quit(State(app): State<Shared>, axum::extract::Query(expected): axum::e
     if *app.shutdown.borrow() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
     use crate::supervisor::{exit_decision, ExitDecision};
     match exit_decision(app.mode.desktop(), state.config.stop_managed_on_exit,
-        expected.stop_managed_on_exit, state.entries.iter().any(|entry| !entry.editable())) {
+        expected.stop_managed_on_exit, state.entries.iter().any(|entry| !entry.idle())) {
         ExitDecision::RejectStale => return (StatusCode::CONFLICT, "The saved exit preference changed. Reopen the exit confirmation.").into_response(),
         ExitDecision::Detach => {
             // Keep the original supervisor and every owned handle.
@@ -993,6 +1032,8 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         .route("/api/quit", post(quit))
         .route("/api/processes/{id}/refresh", post(refresh_identity))
         .route("/api/processes/{id}/child-candidates", post(child_candidates))
+        .route("/api/processes/{id}/actions/{action_id}/run", post(run_action))
+        .route("/api/processes/{id}/actions/{action_id}/stop", post(stop_action))
         .route("/api/processes/{id}/{action}", post(action))
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app.clone());
@@ -1050,7 +1091,7 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
                         match event.signaled() {
                             Ok(signaled) => {
                                 detach_observation_failed = false;
-                                if signaled && state.entries.iter().all(Entry::editable) { stop.send_replace(true); }
+                                if signaled && state.entries.iter().all(Entry::idle) { stop.send_replace(true); }
                             }
                             Err(error) if !detach_observation_failed => {
                                 tracing::error!(%error, "desktop detach observation failed; keeping supervisor available");
@@ -1143,18 +1184,18 @@ async fn confirm_ready(app: &App) -> Result<()> {
 async fn shutdown_entries(entries: &mut [Entry]) -> Result<()> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     // Issue stop to all entries first, never wait on one before signaling the others.
-    for e in entries.iter_mut() { let _ = e.action("stop"); }
+    for e in entries.iter_mut() { e.stop_all(); }
     loop {
         for e in entries.iter_mut() {
-            if e.has_job() {
+            if e.has_workload() {
                 e.observe();
                 // If termination failed, retry; observing never starts a process.
-                if e.has_job() { let _ = e.action("stop"); }
+                if e.has_workload() { e.stop_all(); }
             }
         }
-        if entries.iter().all(|e| !e.has_job()) { return Ok(()); }
+        if entries.iter().all(|e| !e.has_workload()) { return Ok(()); }
         if tokio::time::Instant::now() >= deadline {
-            let ids = entries.iter().filter(|e| e.has_job()).map(Entry::id).collect::<Vec<_>>().join(", ");
+            let ids = entries.iter().filter(|e| e.has_workload()).map(Entry::id).collect::<Vec<_>>().join(", ");
             anyhow::bail!("shutdown timed out waiting for: {ids}");
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1184,6 +1225,26 @@ mod tests {
         // A link from another site may open the page, never use the API.
         assert!(allowed(&headers(&[("host", "127.0.0.1:8787"), ("sec-fetch-site", "cross-site")]), 8787, false));
         assert!(!allowed(&headers(&[("host", "rebound.invalid:8787")]), 8787, false));
+    }
+    #[test]
+    fn service_rejects_action_changes_and_preserves_existing_actions() {
+        let app = |id: &str, actions: &str| -> ProcessConfig { toml::from_str(&format!(r#"id = "{id}"
+name = "Test"
+program = 'C:\Apps\test.exe'
+cwd = 'C:\Apps'
+{actions}"#)).unwrap() };
+        let one = "[[action]]\nid = \"update\"\nname = \"Update\"\nicon = \"update\"\nprogram = 'C:\\Apps\\up.exe'\ncwd = 'C:\\Apps'\n";
+        let old = vec![app("a", one), app("b", "")];
+        // Other edits that keep the configured actions unchanged are accepted.
+        let mut renamed = app("a", one); renamed.name = "Renamed".into();
+        assert!(service_actions_unchanged(&old, &[renamed, app("b", "")]).is_ok());
+        assert!(service_actions_unchanged(&old, &[app("b", "")]).is_ok());
+        // Removing, adding or editing actions is refused, also for new applications.
+        assert!(service_actions_unchanged(&old, &[app("a", ""), app("b", "")]).is_err());
+        assert!(service_actions_unchanged(&old, &[app("a", one), app("b", one)]).is_err());
+        assert!(service_actions_unchanged(&old, &[app("a", one), app("c", one)]).is_err());
+        let mut edited = app("a", one); edited.action[0].name = "Upgrade".into();
+        assert!(service_actions_unchanged(&old, &[edited]).is_err());
     }
 }
 

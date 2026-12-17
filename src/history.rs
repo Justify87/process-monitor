@@ -25,13 +25,30 @@ pub struct Session {
     pub started_ms: u64,
     pub committed: u64,
     pub recording: Recording,
+    /// Present only for a configured action run; `app_id`/`app_name` then
+    /// name its parent application. Version-1 records without them load as
+    /// application console sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_name: Option<String>,
 }
 impl Session {
     pub fn new(id: String, app_id: &str, app_name: &str) -> Self {
         Self { version: 1, id, app_id: app_id.to_owned(),
             app_name: app_name.chars().take(512).collect(),
             started_ms: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
-            committed: 0, recording: Recording::Recording }
+            committed: 0, recording: Recording::Recording, action_id: None, action_name: None }
+    }
+    pub fn for_action(mut self, action_id: &str, action_name: &str) -> Self {
+        self.action_id = Some(action_id.to_owned());
+        self.action_name = Some(action_name.chars().take(512).collect());
+        self
+    }
+    fn valid(&self) -> bool {
+        valid_session(&self.id) && valid_app(&self.app_id)
+            && self.action_id.as_deref().is_none_or(valid_app)
+            && self.action_id.is_some() == self.action_name.is_some()
     }
 }
 
@@ -119,7 +136,7 @@ fn read_meta(dir: &Path) -> Result<Record> {
     open_original(&path, false)?.take(MAX_META + 1).read_to_string(&mut text)?;
     ensure!(text.len() as u64 <= MAX_META, "terminal metadata too large");
     let mut meta: Session = toml::from_str(&text)?;
-    ensure!(meta.version == 1 && valid_session(&meta.id) && valid_app(&meta.app_id)
+    ensure!(meta.version == 1 && meta.valid()
         && dir.file_name().and_then(|n| n.to_str()) == Some(format!("session-{}", meta.id).as_str()),
         "invalid terminal metadata identity");
     let data = dir.join("output.vt");
@@ -262,7 +279,7 @@ impl History {
         }
     }
     pub fn begin(&self, meta: Session) -> Result<(File, u64)> {
-        ensure!(valid_session(&meta.id) && valid_app(&meta.app_id), "invalid terminal identity");
+        ensure!(meta.valid(), "invalid terminal identity");
         let reserve = (16 * MIB).min(self.limit);
         let _admission = self.admission.lock().unwrap();
         {
@@ -463,6 +480,36 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].committed, 6);
         assert_eq!(records[0].recording, Recording::Incomplete);
+        drop(reopened);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn version_one_metadata_without_action_fields_loads_and_action_metadata_roundtrips() {
+        let root = std::env::temp_dir().join(format!("pm-meta-{}", crate::config::random_token().unwrap()));
+        let old = "c".repeat(64);
+        let dir = root.join(format!("session-{old}"));
+        fs::create_dir_all(&dir).unwrap();
+        // Exact pre-action version-1 record layout.
+        fs::write(dir.join("meta.toml"), format!("version = 1\nid = \"{old}\"\napp_id = \"app\"\napp_name = \"Old\"\nstarted_ms = 1\ncommitted = 2\nrecording = \"complete\"\n")).unwrap();
+        fs::write(dir.join("output.vt"), b"ok").unwrap();
+        let history = History::open_limits(root.clone(), 64 * MIB, 8);
+        let records = history.sessions();
+        assert_eq!(records.len(), 1);
+        assert_eq!((records[0].id.as_str(), records[0].app_id.as_str(), records[0].committed), (old.as_str(), "app", 2));
+        assert_eq!(records[0].recording, Recording::Complete);
+        assert!(records[0].action_id.is_none() && records[0].action_name.is_none());
+        let action = Session::new("d".repeat(64), "app", "Parent").for_action("clean-cache", "Clean cache");
+        let (mut file, _) = history.begin(action.clone()).unwrap();
+        file.write_all(b"done").unwrap(); file.sync_all().unwrap(); drop(file);
+        history.finish(&action.id, 4, Some(4), Recording::Complete).unwrap();
+        history.deactivate(&action.id);
+        assert!(history.begin(Session::new("e".repeat(64), "app", "Parent").for_action("Bad ID", "x")).is_err());
+        drop(history);
+        let reopened = History::open_limits(root.clone(), 64 * MIB, 8);
+        let action = reopened.sessions().into_iter().find(|s| s.id == "d".repeat(64)).unwrap();
+        assert_eq!((action.app_id.as_str(), action.app_name.as_str()), ("app", "Parent"));
+        assert_eq!((action.action_id.as_deref(), action.action_name.as_deref()), (Some("clean-cache"), Some("Clean cache")));
+        assert_eq!(reopened.sessions().len(), 2);
         drop(reopened);
         fs::remove_dir_all(root).unwrap();
     }

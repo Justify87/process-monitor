@@ -23,6 +23,8 @@ mod environment;
 #[cfg(windows)]
 mod manager;
 #[cfg(windows)]
+mod action;
+#[cfg(windows)]
 mod web;
 #[cfg(windows)]
 mod network;

@@ -202,6 +202,206 @@ def exit_monitor(page, proc):
     assert proc.wait(timeout=15)==0
 
 
+def action_scenario(page,root,path):
+    """Configured actions end to end through the UI with persisted IDs only:
+    editor, keyboard reorder, desktop/narrow controls, separate status,
+    stopped-app gate, confirmation, stop and retained action history."""
+    system=Path(os.environ["SystemRoot"])/"System32"
+    folder=(root/"Actions ü").resolve()
+    folder.mkdir()
+    scripts={"ok":"@echo off\necho ACTION_OK_MARKER\nexit /b 0\n",
+        "fail":"@echo off\necho ACTION_FAIL_MARKER\nexit /b 7\n",
+        "gated":"@echo off\necho ACTION_GATED_MARKER\nexit /b 0\n",
+        "wait":'@echo off\necho ACTION_WAIT_MARKER\n"'+str(system/"PING.EXE")+'" -n 60 127.0.0.1 >nul\n'}
+    for name,text in scripts.items():(folder/(name+".bat")).write_text(text,encoding="utf-8")
+    page.get_by_role("button",name="Applications",exact=True).click()
+    expect(page.locator("#total")).to_have_text("0")
+    page.get_by_role("button",name="Add application").click()
+    page.locator('[data-key="name"]').fill("Action host")
+    page.locator('[data-key="program"]').fill(str(system/"PING.EXE"))
+    page.locator('[data-key="cwd"]').fill(str(system))
+    for argument in ["-n","120","127.0.0.1"]:
+        page.get_by_role("button",name="Add argument").click()
+        page.locator("[data-arg]").last.fill(argument)
+    items=page.locator(".action-item")
+    add=page.get_by_role("button",name="Add action",exact=True)
+    def configure(index,name,icon,script,gated=False):
+        add.click()
+        row=items.nth(index)
+        expect(row.get_by_label("Action name")).to_be_focused()
+        page.keyboard.type(name)
+        row.get_by_label("Icon").select_option(icon)
+        if script:
+            row.get_by_label("Program (EXE, BAT, CMD, PS1, PY)").fill(str(folder/script))
+            # The working directory follows the selected program.
+            expect(row.get_by_label("Working directory")).to_have_value(str(folder))
+            expect(row.get_by_text("Batch files cannot receive arguments directly.")).to_be_visible()
+        if gated:
+            row.get_by_label("Require managed app stopped").check()
+            row.get_by_label("Ask before running").check()
+        return row
+    first=configure(0,"Gated cleanup","clean",None,True)
+    # Client-side validation keeps the draft and names the incomplete action.
+    page.get_by_role("button",name="Save application").click()
+    expect(page.locator("#message")).to_contain_text("Action 1 (Gated cleanup): enter the program.")
+    expect(page.locator("#editor-draft")).to_contain_text("Unsaved")
+    first.get_by_label("Program (EXE, BAT, CMD, PS1, PY)").fill(str(folder/"gated.bat"))
+    configure(1,"Succeed step","update","ok.bat")
+    configure(2,"Fail step","download","fail.bat")
+    configure(3,"Wait step","terminal","wait.bat")
+    expect(page.locator(".action-item .action-title")).to_have_text(["Gated cleanup","Succeed step","Fail step","Wait step"])
+    # Keyboard reorder: focus stays on the moved action's control.
+    expect(page.get_by_role("button",name="Move Gated cleanup up")).to_be_disabled()
+    page.get_by_role("button",name="Move Gated cleanup down").focus()
+    page.keyboard.press("Enter")
+    expect(page.get_by_role("button",name="Move Gated cleanup down")).to_be_focused()
+    page.keyboard.press("Enter")
+    page.keyboard.press("Space")
+    expect(page.locator(".action-announce")).to_have_text("Gated cleanup moved to position 4 of 4.")
+    expect(page.get_by_role("button",name="Move Gated cleanup up")).to_be_focused()
+    expect(page.locator(".action-item .action-title")).to_have_text(["Succeed step","Fail step","Wait step","Gated cleanup"])
+    page.get_by_role("button",name="Save application").click()
+    host=page.locator("#processes article").filter(has_text="Action host")
+    expect(host.get_by_role("heading",name="Action host")).to_be_visible(timeout=10000)
+    configured=tomllib.loads(path.read_text(encoding="utf-8"))["process"]
+    assert len(configured)==1
+    actions=configured[0]["action"]
+    assert [a["id"] for a in actions]==["succeed-step","fail-step","wait-step","gated-cleanup"],actions
+    assert [a["icon"] for a in actions]==["update","download","terminal","clean"]
+    assert actions[3]["requires_app_stopped"] and actions[3]["confirm_before_run"]
+    assert not any(a["requires_app_stopped"] or a["confirm_before_run"] for a in actions[:3])
+    assert all(a["args"]==[] and Path(a["cwd"])==folder for a in actions)
+    # Persisted order is reloaded; a rename keeps the stable persisted ID.
+    host.get_by_role("button",name="Edit",exact=True).click()
+    expect(page.locator(".action-item .action-title")).to_have_text(["Succeed step","Fail step","Wait step","Gated cleanup"])
+    expect(page.locator(".action-item details[open]")).to_have_count(0)
+    page.locator(".action-item").first.locator("summary").click()
+    page.locator(".action-item").first.get_by_label("Action name").fill("Succeed task")
+    expect(page.locator("#editor-draft")).to_contain_text("Unsaved")
+    page.get_by_role("button",name="Save application").click()
+    expect(host.get_by_role("heading",name="Action host")).to_be_visible(timeout=10000)
+    actions=tomllib.loads(path.read_text(encoding="utf-8"))["process"][0]["action"]
+    assert [(a["id"],a["name"]) for a in actions][:1]==[("succeed-step","Succeed task")],actions
+    # Desktop: exactly two inline actions, the rest in the Actions menu.
+    inline=host.locator(".action-inline")
+    expect(inline).to_have_count(2)
+    expect(inline.nth(0)).to_be_visible()
+    expect(inline.nth(1)).to_be_visible()
+    expect(inline).to_have_text(["Succeed task","Fail step"])
+    menu_button=host.get_by_role("button",name="Actions",exact=True)
+    expect(menu_button).to_have_attribute("aria-haspopup","menu")
+    menu=host.get_by_role("menu")
+    menu_button.focus()
+    page.keyboard.press("ArrowDown")
+    expect(menu).to_be_visible()
+    expect(menu_button).to_have_attribute("aria-expanded","true")
+    visible=menu.get_by_role("menuitem")
+    assert visible.evaluate_all("(n) => n.filter(x => x.getClientRects().length).map(x => x.textContent)")==["Wait step","Gated cleanup"]
+    expect(menu.get_by_role("menuitem",name="Wait step")).to_be_focused()
+    page.keyboard.press("ArrowDown")
+    expect(menu.get_by_role("menuitem",name="Gated cleanup")).to_be_focused()
+    page.keyboard.press("Escape")
+    expect(menu).to_be_hidden()
+    expect(menu_button).to_be_focused()
+    # Narrow: every action is in the menu, without horizontal scrolling.
+    page.set_viewport_size({"width":320,"height":800})
+    expect(inline.nth(0)).to_be_hidden()
+    expect(inline.nth(1)).to_be_hidden()
+    menu_button.focus()
+    page.keyboard.press("Enter")
+    expect(menu).to_be_visible()
+    assert visible.evaluate_all("(n) => n.filter(x => x.getClientRects().length).map(x => x.textContent)")==["Succeed task","Fail step","Wait step","Gated cleanup"]
+    expect(menu.get_by_role("menuitem",name="Succeed task")).to_be_focused()
+    page.keyboard.press("End")
+    expect(menu.get_by_role("menuitem",name="Gated cleanup")).to_be_focused()
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "action menu overflows at 320px"
+    page.keyboard.press("Escape")
+    expect(menu).to_be_hidden()
+    expect(menu_button).to_be_focused()
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "action controls overflow at 320px"
+    page.set_viewport_size({"width":1100,"height":800})
+    status=host.locator(".action-status")
+    phase=host.locator(".phase")
+    expect(phase).to_have_text("Stopped")
+    # Action results are separate from the application status and last exit.
+    host.get_by_role("button",name="Succeed task (action)").click()
+    expect(status).to_have_text("Action Succeed task: succeeded · exit code 0",timeout=15000)
+    expect(status).to_have_attribute("aria-live","polite")
+    host.get_by_role("button",name="Fail step (action)").click()
+    expect(status).to_have_text("Action Fail step: failed · exit code 7",timeout=15000)
+    expect(phase).to_have_text("Stopped")
+    expect(host.locator(".info > p.muted").first).to_contain_text("Last exit: —")
+    # A running action disables the application's actions and editing; it
+    # can be stopped on its own.
+    menu_button.click()
+    menu.get_by_role("menuitem",name="Wait step").click()
+    expect(status).to_have_text("Action Wait step: running",timeout=15000)
+    expect(host.get_by_role("button",name="Succeed task (action)")).to_be_disabled()
+    expect(host.get_by_role("button",name="Edit",exact=True)).to_be_disabled()
+    page.once("dialog",lambda dialog:dialog.accept())
+    host.get_by_role("button",name="Stop action").click()
+    expect(status).to_contain_text("Action Wait step: stopped",timeout=15000)
+    expect(host.get_by_role("button",name="Stop action")).to_be_hidden()
+    expect(host.get_by_role("button",name="Succeed task (action)")).to_be_enabled()
+    # Stopped-app gate: confirmed, then rejected while the application runs.
+    host.get_by_role("button",name="Start",exact=True).click()
+    expect(phase).to_have_text("Running",timeout=10000)
+    prompts=[]
+    def accept(dialog):
+        prompts.append(dialog.message);dialog.accept()
+    page.once("dialog",accept)
+    with page.expect_response(lambda r:r.request.method=="POST" and r.url.endswith("/actions/gated-cleanup/run")) as rejected:
+        menu_button.click()
+        menu.get_by_role("menuitem",name="Gated cleanup").click()
+    assert rejected.value.status==409
+    assert len(prompts)==1 and "Gated cleanup" in prompts[0] and "Action host" in prompts[0],prompts
+    expect(page.locator("#message")).to_contain_text("requires Action host to be stopped")
+    expect(status).to_contain_text("Action Wait step: stopped")
+    expect(phase).to_have_text("Running")
+    page.once("dialog",lambda dialog:dialog.accept())
+    host.get_by_role("button",name="Stop",exact=True).click()
+    expect(host.get_by_role("button",name="Edit",exact=True)).to_be_enabled(timeout=10000)
+    # Declining the confirmation sends nothing.
+    runs=[]
+    def collect_run(req):
+        if req.method=="POST" and "/actions/" in req.url: runs.append(req.url)
+    page.on("request",collect_run)
+    page.once("dialog",lambda dialog:dialog.dismiss())
+    menu_button.click()
+    menu.get_by_role("menuitem",name="Gated cleanup").click()
+    expect(menu_button).to_be_focused()
+    page.wait_for_timeout(500)
+    assert not runs,runs
+    page.remove_listener("request",collect_run)
+    page.once("dialog",lambda dialog:dialog.accept())
+    menu_button.click()
+    menu.get_by_role("menuitem",name="Gated cleanup").click()
+    expect(status).to_have_text("Action Gated cleanup: succeeded · exit code 0",timeout=15000)
+    # Each run is its own retained session, labelled with action and parent
+    # application, never the application's console.
+    host_id=configured[0]["id"]
+    sessions=[r for r in page.request.get(urllib.parse.urljoin(page.url,"/api/console/sessions")).json() if r["app_id"]==host_id]
+    by_action=sorted(r.get("action_id") or "" for r in sessions)
+    assert by_action==["","fail-step","gated-cleanup","succeed-step","wait-step"],by_action
+    snapshot=next(p for p in page.request.get(urllib.parse.urljoin(page.url,"/api/processes")).json() if p["id"]==host_id)
+    assert snapshot["action"]["id"]=="gated-cleanup" and snapshot["action"]["session"]
+    host.get_by_role("button",name="View action output").click()
+    expect(page.locator("#diagnostics-panel")).to_be_visible()
+    expect(page.locator("#terminal-history")).to_have_value(snapshot["action"]["session"])
+    expect(page.locator("#terminal-history option:checked")).to_contain_text("Action Gated cleanup · Action host")
+    expect(page.locator("#console-terminal .xterm-rows")).to_contain_text("ACTION_GATED_MARKER",timeout=20000)
+    page.get_by_role("button",name="Applications",exact=True).click()
+    host.get_by_role("button",name="Console",exact=True).click()
+    expect(host.locator("[data-console=terminal] .xterm-rows")).to_contain_text("127.0.0.1",timeout=10000)
+    for marker in ("ACTION_OK_MARKER","ACTION_FAIL_MARKER","ACTION_GATED_MARKER","ACTION_WAIT_MARKER"):
+        expect(host.locator("[data-console=terminal] .xterm-rows")).not_to_contain_text(marker)
+    host.get_by_role("button",name="Console",exact=True).click()
+    page.once("dialog",lambda dialog:dialog.accept())
+    host.get_by_role("button",name="Remove",exact=True).click()
+    expect(page.locator("#total")).to_have_text("0",timeout=10000)
+    print("Configured actions: editor, keyboard reorder, desktop/narrow controls, separate status, gate, confirmation, stop and history verified",flush=True)
+
+
 def main():
     sys.stdout.reconfigure(encoding="utf-8",errors="backslashreplace")
     sys.stderr.reconfigure(encoding="utf-8",errors="backslashreplace")
@@ -724,6 +924,7 @@ def main():
             candidate["process"]=[{**fixture,"name":"Unrelated application"}]
             response=page.request.put(urllib.parse.urljoin(page.url,"/api/settings"),headers=headers,data=candidate)
             assert response.status==400 and "identity" in response.text()
+            action_scenario(page,root,path)
             assert not errors, errors
             # A narrow, dark dashboard/editor must stay within the viewport.
             page.get_by_role("button",name="Windows Service",exact=True).click()

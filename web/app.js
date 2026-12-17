@@ -35,8 +35,17 @@ const glyphs={
   wait:'<circle cx="12" cy="12" r="9"/><path d="M12 6v6l4 2"/>',
   alert:'<circle cx="12" cy="12" r="9"/><path d="M12 7v6M12 16h.1"/>',
   unknown:'<circle cx="12" cy="12" r="9"/><path d="M9 9a3 3 0 1 1 4 3l-1 1v1m0 3h.1"/>',
-  exited:'<path d="M5 12h14"/>'
+  exited:'<path d="M5 12h14"/>',
+  update:'<path d="M12 15V4M8 8l4-4 4 4M4 14v5a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-5"/>',
+  download:'<path d="M12 4v11m-4-4 4 4 4-4M4 14v5a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-5"/>',
+  terminal:'<rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M12 15h5"/>',
+  tool:'<path d="M15 4a5 5 0 0 0-4.6 7L4 17.4 6.6 20l6.4-6.4A5 5 0 0 0 20 9l-3 3-3-1-1-3z"/>',
+  clean:'<path d="m15 3-4 9M5 12h12l-1.5 9h-9zM9 16v5m3-5v5"/>'
 };
+// Mirrors src/config.rs ACTION_ICONS: configured actions name built-in entries only.
+const actionIcons={start:'Start',restart:'Restart',update:'Update',download:'Download',terminal:'Terminal',tool:'Tool',clean:'Clean',folder:'Folder',settings:'Settings',logs:'Logs'};
+const actionIcon=name=>Object.hasOwn(actionIcons,name)?name:'tool';
+const actionActive=a=>!!a&&['starting','running','stopping'].includes(a.state);
 function icon(name){
   const node=document.createElementNS('http://www.w3.org/2000/svg','svg');
   node.setAttribute('viewBox','0 0 24 24');node.setAttribute('class','icon');
@@ -54,7 +63,7 @@ for(const button of document.querySelectorAll('[data-service]')){
 }
 function connection(text,state){$('connection').textContent=text;$('connection').dataset.state=state;}
 const phases = {starting:'Starting',running:'Running', stopped:'Stopped', stopping:'Stopping', restart_wait:'Restart scheduled', exited:'Exited', failed:'Failed', unknown:'Unknown'};
-let live=false, panel='process', base=null, editorId=null, selectedHistory=null;
+let live=false, panel='process', base=null, editorId=null, selectedHistory=null, actionsAllowed=false;
 const applicationRows=new Map();
 let generalDirty=false, editorDirty=false, startupDirty=false, startupAvailable=false;
 let busy=false, generation=0, timer, refreshing=false, pickerPending=false, closing=false;
@@ -103,7 +112,8 @@ function showPanel(name){
     if(p===name||(name==='editor'&&p==='process'))$(id).setAttribute('aria-current','page');else $(id).removeAttribute('aria-current');
   }
 }
-function canQuit(s){$('quit').hidden=!s.can_quit;}
+// Configured actions exist only in desktop/foreground mode (never the service).
+function canQuit(s){$('quit').hidden=!s.can_quit;actionsAllowed=!!s.can_quit;}
 // One user operation owns the view and all mutable controls at a time.
 // Polling is read-only and generation-fenced; old replies cannot restore stale UI.
 // Failed navigation or a failed save never clears the existing draft.
@@ -177,6 +187,109 @@ function createApplicationRow(id){
   }),'',true);
   const edit=actionButton('edit','Edit',()=>openEditor(id),'',true);
   const remove=actionButton('remove','Remove',()=>removeApplication(id),'danger',true);
+  // Configured actions: the first two inline, all of them in the Actions
+  // menu (inline duplicates are hidden there on wide screens, and inline
+  // buttons on narrow ones). Status stays separate from the process phase.
+  const actionBox=el('div',undefined,'action-controls');actionBox.hidden=true;
+  const menuWrap=el('div',undefined,'action-menu');
+  const menuButton=withIcon(el('button','Actions','action-menu-button'),'chevron');menuButton.type='button';
+  const menu=el('div',undefined,'action-menu-list');menu.id='application-actions-'+id;menu.setAttribute('role','menu');menu.hidden=true;
+  menuButton.setAttribute('aria-haspopup','menu');menuButton.setAttribute('aria-expanded','false');menuButton.setAttribute('aria-controls',menu.id);
+  menuWrap.append(menuButton,menu);
+  controls.append(actionBox);
+  // The live region stays in the card (empty when idle) so its first text is announced.
+  const runBox=el('div',undefined,'action-run');
+  const runStatus=el('p',undefined,'action-status');runStatus.setAttribute('aria-live','polite');
+  const stopRun=withIcon(el('button','Stop action'),'stop');stopRun.type='button';stopRun.hidden=true;
+  const viewRun=withIcon(el('button','View action output'),'logs');viewRun.type='button';viewRun.hidden=true;
+  runBox.append(runStatus,stopRun,viewRun);info.append(runBox);
+  let actionKey=null,actionList=[],lastRun=null,appName='';
+  const items=()=>[...menu.querySelectorAll('[role=menuitem]')].filter(n=>n.getClientRects().length);
+  function closeMenu(restore){
+    if(menu.hidden)return;
+    menu.hidden=true;menuButton.setAttribute('aria-expanded','false');
+    if(restore)menuButton.focus();
+  }
+  function openMenu(last=false){
+    menu.hidden=false;menuButton.setAttribute('aria-expanded','true');
+    const list=items();(last?list.at(-1):list[0])?.focus();
+  }
+  menuButton.onclick=()=>{if(menu.hidden)openMenu();else closeMenu(true);};
+  menuButton.onkeydown=e=>{
+    if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();openMenu(e.key==='ArrowUp');}
+  };
+  menu.onkeydown=e=>{
+    const list=items(),at=list.indexOf(document.activeElement);
+    let next=null;
+    if(e.key==='ArrowDown')next=list[(at+1)%list.length];
+    else if(e.key==='ArrowUp')next=list[(at-1+list.length)%list.length];
+    else if(e.key==='Home')next=list[0];
+    else if(e.key==='End')next=list.at(-1);
+    else if(e.key==='Escape'){e.preventDefault();closeMenu(true);return;}
+    else if(e.key==='Tab'){closeMenu(false);return;}
+    if(next){e.preventDefault();next.focus();}
+  };
+  menuWrap.addEventListener('focusout',e=>{if(!menuWrap.contains(e.relatedTarget))closeMenu(false);});
+  function runConfigured(a,fromMenu){
+    if(fromMenu)closeMenu(true);
+    if(busy)return;
+    if(a.confirm_before_run&&!confirm('Run action "'+a.name+'" for '+appName+'?'+(a.requires_app_stopped?' It requires the application to be stopped; it does not stop it.':'')))return;
+    exclusive('Starting action '+a.name+'…',async()=>{
+      await request('/api/processes/'+encodeURIComponent(id)+'/actions/'+encodeURIComponent(a.id)+'/run','POST');
+      notice('Action '+a.name+' started. Its status is shown on '+appName+'.');
+    });
+  }
+  function buildActions(list){
+    closeMenu(false);
+    const inline=list.slice(0,2).map(a=>{
+      const button=withIcon(el('button',a.name,'action-inline'),actionIcon(a.icon));button.type='button';
+      button.dataset.actionId=a.id;button.setAttribute('aria-label',a.name+' (action)');
+      button.onclick=()=>runConfigured(a,false);return button;
+    });
+    menu.replaceChildren(...list.map((a,i)=>{
+      const item=withIcon(el('button',a.name),actionIcon(a.icon));item.type='button';item.tabIndex=-1;
+      item.setAttribute('role','menuitem');item.dataset.actionId=a.id;
+      if(i<2)item.classList.add('action-duplicate');
+      item.onclick=()=>{if(item.getAttribute('aria-disabled')!=='true')runConfigured(a,true);};
+      return item;
+    }));
+    menuWrap.classList.toggle('action-menu-narrow-only',list.length<=2);
+    actionBox.replaceChildren(...inline,menuWrap);
+    actionBox.hidden=!list.length;
+  }
+  stopRun.onclick=()=>{
+    const a=lastRun;if(busy||!a)return;
+    if(!confirm('Stop action "'+a.name+'" and forcibly terminate its process tree? '+appName+' is not affected.'))return;
+    exclusive('Stopping action '+a.name+'…',async()=>{
+      await request('/api/processes/'+encodeURIComponent(id)+'/actions/'+encodeURIComponent(a.id)+'/stop','POST');
+      notice('Stop requested for action '+a.name+'.');
+    });
+  };
+  viewRun.onclick=()=>{if(lastRun?.session)openActionOutput(lastRun.session);};
+  function updateActions(p){
+    appName=p.name;
+    const list=actionsAllowed?(p.actions??[]):[];
+    const key=JSON.stringify(list);
+    if(key!==actionKey){actionKey=key;actionList=list;buildActions(list);}
+    menu.setAttribute('aria-label','Actions for '+p.name);
+    const run=actionsAllowed?p.action??null:null,active=actionActive(run);lastRun=run;
+    for(const node of actionBox.querySelectorAll('[data-action-id]')){
+      const a=actionList.find(a=>a.id===node.dataset.actionId);
+      const why=active?'Wait for '+run.name+' to finish or stop it':a?.requires_app_stopped?'Requires '+p.name+' to be stopped (it is not stopped automatically)':'';
+      if(node.getAttribute('role')==='menuitem'){if(active)node.setAttribute('aria-disabled','true');else node.removeAttribute('aria-disabled');}
+      else node.disabled=active;
+      node.title=a?a.name+(why?' — '+why:''):'';
+    }
+    runBox.classList.toggle('idle',!run);
+    if(!run){setText(runStatus,'');delete runStatus.dataset.result;stopRun.hidden=viewRun.hidden=true;return;}
+    const code=run.exit_code==null?'':' · exit code '+run.exit_code;
+    const text={starting:'starting…',running:'running',stopping:'stopping…',succeeded:'succeeded'+code,
+      failed:'failed'+code+(run.error?' · '+run.error:''),stopped:'stopped'+code}[run.state]??run.state;
+    setText(runStatus,'Action '+run.name+': '+text);
+    runStatus.dataset.result=run.state;
+    stopRun.hidden=!active;stopRun.disabled=run.state==='stopping';
+    viewRun.hidden=!run.session;
+  }
   top.append(info,controls);row.append(top,root);
   let phase=null;
   function setText(node,value){if(node.textContent!==value)node.textContent=value;}
@@ -208,6 +321,7 @@ function createApplicationRow(id){
     edit.disabled=!p.editable&&!p.profile_editable;remove.disabled=!p.editable;
     edit.title=p.editable?'Edit':p.profile_editable?'Edit child process (running)':'Wait until the application is running or stopped';
     remove.title=p.editable?'Remove':'Stop this application and cancel queued restarts first';
+    updateActions(p);
     terminalLabel=p.name+' — read-only application terminal';
     if(viewer)root.querySelector('[data-console=terminal]').setAttribute('aria-label',terminalLabel);
   }
@@ -279,6 +393,164 @@ function field(parent,label,key,value,kind=null){
   const row=el('div',undefined,'input-row');row.append(input);parent.append(title,row);
   return input;
 }
+// Native Windows selection dialog for a path field (desktop only).
+function browseButton(label,kind,input){
+  const b=withIcon(el('button',label),'folder');b.type='button';input.parentElement.append(b);
+  b.onclick=()=>exclusive('Waiting for the native Windows selection dialog…',async()=>{
+    pickerPending=true;
+    try{
+      const result=await request('/api/picker/'+kind,'POST',undefined,new AbortController().signal);
+      if(result.path!==null){input.value=result.path;input.dispatchEvent(new Event('input',{bubbles:true}));}
+    }finally{pickerPending=false;}
+  });
+  return b;
+}
+// Stable action ID from the display name of a new action: [a-z0-9-], 1–48, unique per application.
+function actionSlug(name,taken){
+  const stem=name.normalize('NFKD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-+|-+$/g,'').slice(0,48).replace(/-+$/,'')||'action';
+  let id=stem;
+  for(let n=2;taken.has(id);n++){const suffix='-'+n;id=stem.slice(0,48-suffix.length).replace(/-+$/,'')+suffix;}
+  return id;
+}
+let actionSeq=0;
+// Compact per-application action list; definitions are validated again by the server.
+function actionsEditor(p){
+  const section=el('div',undefined,'arguments actions-editor');
+  section.append(el('h3','Actions (optional)','form-section'),
+    el('p','Commands you can run for this application from its card, for example an update or cleanup script. Each run has its own status and retained output, separate from the application console. Actions are available only in the desktop monitor, not in the Windows service.','muted'));
+  const list=el('ol',undefined,'action-list');list.setAttribute('aria-label','Configured actions');
+  const announce=el('p','','muted action-announce');announce.setAttribute('aria-live','polite');
+  const add=withIcon(el('button','Add action'),'add');add.type='button';
+  const changed=()=>{editorDirty=true;reportDraft();};
+  function refreshOrder(){
+    const rows=[...list.children];
+    rows.forEach((row,i)=>{row.moveUp.disabled=i===0;row.moveDown.disabled=i===rows.length-1;});
+    add.disabled=rows.length>=16;
+  }
+  function move(row,delta,button){
+    const rows=[...list.children],at=rows.indexOf(row),to=at+delta;
+    if(to<0||to>=rows.length)return;
+    if(delta<0)list.insertBefore(row,rows[to]);else list.insertBefore(row,rows[to].nextSibling);
+    refreshOrder();changed();
+    announce.textContent=row.label()+' moved to position '+(to+1)+' of '+rows.length+'.';
+    (button.disabled?(delta<0?row.moveDown:row.moveUp):button).focus();
+  }
+  function actionRow(a){
+    const n=++actionSeq,row=el('li',undefined,'action-item');row.dataset.actionId=a.id??'';
+    const fieldId=key=>'action-'+n+'-'+key;
+    const input=(parent,label,key,value)=>{
+      const title=el('label',label);title.htmlFor=fieldId(key);
+      const node=el('input');node.id=title.htmlFor;node.dataset.actionKey=key;node.value=value??'';
+      const line=el('div',undefined,'input-row');line.append(node);parent.append(title,line);return node;
+    };
+    const check=(parent,label,key,value)=>{
+      const node=el('input');node.type='checkbox';node.id=fieldId(key);node.dataset.actionKey=key;node.checked=!!value;
+      const wrapper=el('label',undefined,'check');wrapper.htmlFor=node.id;wrapper.append(node,document.createTextNode(label));parent.append(wrapper);return node;
+    };
+    const head=el('div',undefined,'action-head'),preview=el('span',undefined,'action-title'),title=el('span');
+    const details=el('details');details.open=!a.id;
+    const summary=el('summary','Details');details.append(summary);
+    const name=input(details,'Action name','name',a.name);name.maxLength=64;
+    row.label=()=>name.value.trim()||'New action';
+    const iconLabel=el('label','Icon');iconLabel.htmlFor=fieldId('icon');
+    const picker=el('select');picker.id=iconLabel.htmlFor;picker.dataset.actionKey='icon';
+    for(const [key,label] of Object.entries(actionIcons)){const option=el('option',label);option.value=key;picker.append(option);}
+    picker.value=actionIcon(a.icon??'tool');details.append(iconLabel,picker);
+    const program=input(details,'Program (EXE, BAT, CMD, PS1, PY)','program',a.program);
+    const runtimeBox=el('div');
+    const runtime=input(runtimeBox,'Interpreter executable','runtime',a.runtime);
+    const runtimeHint=el('p','Select the exact interpreter executable.','muted');runtimeBox.append(runtimeHint);
+    const discover=el('button','Find interpreters for this action');discover.type='button';
+    const choices=el('select');choices.setAttribute('aria-label','Available action interpreters');choices.hidden=true;
+    const choose=el('button','Use selected action interpreter');choose.type='button';choose.hidden=true;
+    if(base.can_quit)runtimeBox.append(discover,choices,choose);
+    discover.onclick=()=>exclusive('Looking for installed interpreters…',async()=>{
+      const candidates=await request('/api/runtime-candidates','POST',{target:unquote(program.value.trim())});
+      choices.replaceChildren(...candidates.map(path=>{const option=el('option',path);option.value=path;return option;}));
+      choices.hidden=choose.hidden=!candidates.length;
+      runtimeHint.textContent=candidates.length?'Select the intended interpreter. The saved path will not change automatically.':'No interpreter found. Enter its absolute path or browse manually.';
+    });
+    choose.onclick=()=>{if(choices.value){runtime.value=choices.value;runtime.dispatchEvent(new Event('input',{bubbles:true}));}};
+    details.append(runtimeBox);
+    const cwd=input(details,'Working directory','cwd',a.cwd);
+    if(base.desktop){browseButton('Browse action program…','file',program);browseButton('Browse action interpreter…','runtime',runtime);browseButton('Browse action folder…','folder',cwd);}
+    let suggested=parentDirectory(a.program||'');if(cwd.value!==suggested)suggested=null;
+    program.addEventListener('input',()=>{
+      if(!cwd.value||cwd.value===suggested){const next=parentDirectory(program.value);if(next){cwd.value=next;suggested=next;}}
+      update();
+    });
+    program.onchange=()=>{program.value=unquote(program.value.trim());};
+    cwd.addEventListener('input',()=>{suggested=null;});
+    const args=el('div',undefined,'action-args');args.append(el('p','Arguments, one field each (EXE, PS1 or PY)','muted'));
+    const addArg=withIcon(el('button','Add action argument'),'add');addArg.type='button';
+    const arg=(value='')=>{
+      const line=el('div',undefined,'arg-row'),node=el('input'),remove=withIcon(el('button','Remove'),'remove');
+      node.value=value;node.dataset.actionArg='1';node.setAttribute('aria-label','Action argument');remove.type='button';
+      remove.setAttribute('aria-label','Remove action argument');
+      remove.onclick=()=>{line.remove();changed();addArg.focus();};
+      line.append(node,remove);args.insertBefore(line,addArg);return node;
+    };
+    args.append(addArg);for(const value of a.args??[])arg(value);
+    addArg.onclick=()=>{arg().focus();changed();};
+    const batch=el('p','Batch files cannot receive arguments directly. Remove all arguments or use an EXE.','muted note');
+    details.append(args,batch);
+    check(details,'Require managed app stopped','requires_app_stopped',a.requires_app_stopped);
+    details.append(el('p','The action is refused while this application is running, starting or stopping in Process Monitor. It does not stop the application, and it does not detect copies started outside Process Monitor.','muted'));
+    check(details,'Ask before running','confirm_before_run',a.confirm_before_run);
+    const moveUp=el('button','Move up'),moveDown=el('button','Move down'),remove=withIcon(el('button','Remove action','danger'),'remove');
+    for(const b of [moveUp,moveDown,remove])b.type='button';
+    row.moveUp=moveUp;row.moveDown=moveDown;
+    moveUp.onclick=()=>move(row,-1,moveUp);moveDown.onclick=()=>move(row,1,moveDown);
+    remove.onclick=()=>{
+      const next=row.nextElementSibling??row.previousElementSibling;
+      const label=row.label();row.remove();refreshOrder();changed();
+      announce.textContent=label+' removed.';
+      (next?.querySelector('summary')??add).focus();
+    };
+    const tools=el('div',undefined,'controls');tools.append(moveUp,moveDown,remove);
+    head.append(preview,tools);row.append(head,details);
+    function update(){
+      const label=row.label();
+      preview.replaceChildren(icon(actionIcon(picker.value)),title);title.textContent=label;
+      moveUp.setAttribute('aria-label','Move '+label+' up');moveDown.setAttribute('aria-label','Move '+label+' down');
+      remove.setAttribute('aria-label','Remove action '+label);
+      summary.setAttribute('aria-label','Details of '+label);
+      const target=unquote(program.value.trim()),script=/\.(ps1|py)$/i.test(target);
+      runtimeBox.hidden=!script;
+      batch.hidden=!/\.(bat|cmd)$/i.test(target);
+    }
+    name.addEventListener('input',update);picker.addEventListener('input',update);
+    update();list.append(row);return name;
+  }
+  for(const a of p.action??[])actionRow(a);
+  add.onclick=()=>{actionRow({}).focus();refreshOrder();changed();};
+  section.append(list,add,announce);refreshOrder();
+  return section;
+}
+function readActions(item){
+  const rows=[...item.querySelectorAll('.action-item')];
+  if(rows.length>16)throw new Error('An application can have at most 16 actions.');
+  const taken=new Set(rows.map(row=>row.dataset.actionId).filter(Boolean));
+  return rows.map((row,i)=>{
+    const get=key=>row.querySelector('[data-action-key='+key+']');
+    const name=get('name').value.trim(),label='Action '+(i+1)+(name?' ('+name+')':'');
+    const fail=text=>{row.querySelector('details').open=true;return new Error(label+': '+text);};
+    if(!name||[...name].length>64)throw fail('enter a name of 1–64 characters.');
+    let id=row.dataset.actionId;
+    if(!id){id=actionSlug(name,taken);taken.add(id);}
+    const value={id,name,icon:actionIcon(get('icon').value),program:unquote(get('program').value.trim()),cwd:unquote(get('cwd').value.trim()),
+      args:Array.from(row.querySelectorAll('[data-action-arg]'),x=>x.value),
+      requires_app_stopped:get('requires_app_stopped').checked,confirm_before_run:get('confirm_before_run').checked};
+    if(!value.program)throw fail('enter the program.');
+    if(!value.cwd)throw fail('enter the working directory.');
+    if(/\.(ps1|py)$/i.test(value.program)){
+      value.runtime=unquote(get('runtime').value.trim());
+      if(!value.runtime)throw fail('select the interpreter executable.');
+    }
+    if(/\.(bat|cmd)$/i.test(value.program)&&value.args.length)throw fail('batch files require an empty argument list.');
+    return value;
+  });
+}
 function addEditor(p,running=false){
   const item=el('fieldset',undefined,'edit-item');item.dataset.id=p.id;
   item.append(el('h3','Application identity'));
@@ -312,16 +584,7 @@ function addEditor(p,running=false){
   program.onchange=()=>{program.value=unquote(program.value.trim());};
   cwd.oninput=()=>{suggested=null;};
   if(base.desktop){
-    for(const [label,kind,input] of [['Browse application…','file',program],['Browse interpreter…','runtime',runtime],['Browse folder…','folder',cwd]]){
-      const b=withIcon(el('button',label),'folder');b.type='button';input.parentElement.append(b);
-      b.onclick=()=>exclusive('Waiting for the native Windows selection dialog…',async()=>{
-        pickerPending=true;
-        try{
-          const result=await request('/api/picker/'+kind,'POST',undefined,new AbortController().signal);
-          if(result.path!==null){input.value=result.path;input.dispatchEvent(new Event('input',{bubbles:true}));}
-        }finally{pickerPending=false;}
-      });
-    }
+    for(const [label,kind,input] of [['Browse application…','file',program],['Browse interpreter…','runtime',runtime],['Browse folder…','folder',cwd]])browseButton(label,kind,input);
   }
   const args=el('div',undefined,'arguments');args.append(el('h3','Arguments','form-section'),el('p','One field per argument (EXE, PS1 or PY)','muted'));
   const add=withIcon(el('button','Add argument'),'add');add.type='button';
@@ -400,8 +663,13 @@ function addEditor(p,running=false){
   };
   child.append(detect,detected,useDetected,detectHint);
   item.append(child);
-  if(running){
-    const note=el('p','This application is running. Only its child process can be changed now; stop it to edit other settings.','note');
+  // The service neither runs nor configures actions (PRODUCT.md §1/§2).
+  if(actionsAllowed)item.append(actionsEditor(p));
+  if(running==='action'){
+    item.prepend(el('p','An action of this application is running. Wait for it to finish or stop it before editing.','note'));
+    for(const control of item.querySelectorAll('input,select,button'))control.disabled=true;
+  }else if(running){
+    const note=el('p','This application is running. Only its child process can be changed now; stop it to edit other settings and actions.','note');
     item.prepend(note);
     for(const control of item.querySelectorAll('input,select,button'))if(!child.contains(control))control.disabled=true;
   }
@@ -439,7 +707,7 @@ function addEditor(p,running=false){
 function renderEditor(s,id,running=false){
   const p=id?s.process.find(p=>p.id===id):{id:crypto.randomUUID(),name:'',program:'',cwd:'',args:[],autostart:false,restart_policy:'never',allow_multiple_instances:false};
   if(!p)throw new Error('Application no longer exists. Your draft was not discarded.');
-  clearDraft();base=s;editorId=id;editorRunning=running;canQuit(s);addEditor(p,running);
+  clearDraft();base=s;editorId=id;editorRunning=running===true;canQuit(s);addEditor(p,running);
   $('editor-heading').textContent=id?'Edit application':'Add application';showPanel('editor');
 }
 function readEditor(){
@@ -459,14 +727,19 @@ function readEditor(){
   value.env=Object.fromEntries(variables);
   if(!/\.(ps1|py)$/i.test(value.program))delete value.runtime;
   if(/\.(bat|cmd)$/i.test(value.program)&&value.args.length)throw new Error('Batch files require an empty argument list.');
+  // Outside desktop/foreground mode existing actions are kept unchanged.
+  const actions=actionsAllowed?readActions(item):base.process.find(p=>p.id===value.id)?.action??[];
+  if(actions.length)value.action=actions;
   return value;
 }
 const payload=(s,process=s.process,port=s.port,debug=s.debug,terminal_retention_mib=s.terminal_retention_mib,open_dashboard_on_launch=s.open_dashboard_on_launch,stop_managed_on_exit=s.desktop?s.stop_managed_on_exit:undefined,network_access=s.network_access)=>({instance:s.instance,revision:s.revision,port,network_access,debug,terminal_retention_mib,open_dashboard_on_launch,stop_managed_on_exit,process});
 let editorRunning=false;
 // A stable running generation may change only its child profile.
+// 'action' locks the whole editor while one of the application's actions runs.
 async function isRunning(id){
   if(!id)return false;
   const item=(await request('/api/processes')).find(p=>p.id===id);
+  if(item&&actionActive(item.action))return 'action';
   return !!item&&!item.editable&&!!item.profile_editable;
 }
 async function openEditor(id=null){
@@ -684,20 +957,33 @@ async function loadHistory(){
   const select=$('terminal-history');select.replaceChildren();
   const first=el('option','Monitor log');first.value='';select.append(first);
   for(const record of records){
-    const option=el('option',record.app_name+' · '+new Date(record.started_ms).toLocaleString()+' · '+record.recording);
+    // Action runs are distinct sessions labelled with action and parent application.
+    const label=record.action_id?'Action '+record.action_name+' · '+record.app_name:record.app_name;
+    const option=el('option',label+' · '+new Date(record.started_ms).toLocaleString()+' · '+record.recording);
     option.value=record.id;select.append(option);
   }
   select.value=selectedHistory||'';
 }
-$('terminal-history').onchange=()=>{
-  closeConsole();selectedHistory=$('terminal-history').value||null;
+$('terminal-history').onchange=()=>selectHistory($('terminal-history').value||null);
+// Open a retained action session in the existing history viewer.
+async function openActionOutput(session){
+  if(busy||!mayLeave())return;
+  await exclusive('Loading action output…',async()=>{
+    await loadView('diagnostics');notice('');
+    const select=$('terminal-history');
+    if(![...select.options].some(o=>o.value===session))throw new Error('This action output is no longer retained.');
+    select.value=session;selectHistory(session);
+  });
+}
+function selectHistory(value){
+  closeConsole();selectedHistory=value;
   $('diagnostic-log').hidden=!!selectedHistory;
   historyRoot.hidden=!selectedHistory;
   $('refresh-log').hidden=$('copy-log').hidden=!!selectedHistory;
   $('log-title').textContent=selectedHistory?'Terminal history':'Diagnostics';
   historyViewer.processState(selectedHistory?'Historical session · independent of current process state':'');
   openConsole();
-};
+}
 document.addEventListener('visibilitychange',()=>{if(document.hidden)closeAllConsoles();else resumeConsoles();});
 window.addEventListener('pagehide',()=>closeAllConsoles());
 
