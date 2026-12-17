@@ -243,8 +243,11 @@ sys.exit(23)
         check(program.is_file(),f"ULR native probe interpreter unavailable: {program}")
         warm=root/("warm-"+label+".json")
         started=time.monotonic()
-        primed=subprocess.run([str(program),"-NoProfile","-NonInteractive","-File",str(ps_script)],
-            env={**os.environ,"PM_ULR_RESULT":str(warm)},capture_output=True,timeout=120)
+        try:
+            primed=subprocess.run([str(program),"-NoProfile","-NonInteractive","-File",str(ps_script)],
+                env={**os.environ,"PM_ULR_RESULT":str(warm)},capture_output=True,timeout=120)
+        except subprocess.TimeoutExpired as hung:
+            raise AssertionError(f"{label} warm-up hung: {hung.stdout!r} {hung.stderr!r}") from None
         print(f"ULR interpreter warm-up: {label} {time.monotonic()-started:.2f} s, exit {primed.returncode}",flush=True)
         check(primed.returncode==23 and warm.is_file(),
               f"{label} warm-up failed: {primed.stdout[-2000:]!r} {primed.stderr[-2000:]!r}")
@@ -308,8 +311,11 @@ sys.exit(23)
             started=time.monotonic()
             try: end=wait(completed,timeout=15)
             except AssertionError:
-                print("ULR fixture still active:",id,json.dumps(find(id),ensure_ascii=True),flush=True)
-                console(); raise
+                try:
+                    print("ULR fixture still active:",id,json.dumps(find(id),ensure_ascii=True),flush=True)
+                    console()
+                except Exception as diagnostic: print("ULR fixture diagnostics failed:",repr(diagnostic),flush=True)
+                raise
             data=json.loads(result.read_text(encoding="utf-8-sig")) if result.is_file() else None
             print("ULR feasibility:",json.dumps({"id":id,"requested":expected,"actual":data,
                   "root_exit":end["last_exit"],"seconds":round(time.monotonic()-started,2),"native":native},ensure_ascii=True),flush=True)
