@@ -40,7 +40,8 @@ const glyphs={
   download:'<path d="M12 4v11m-4-4 4 4 4-4M4 14v5a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-5"/>',
   terminal:'<rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M12 15h5"/>',
   tool:'<path d="M15 4a5 5 0 0 0-4.6 7L4 17.4 6.6 20l6.4-6.4A5 5 0 0 0 20 9l-3 3-3-1-1-3z"/>',
-  clean:'<path d="m15 3-4 9M5 12h12l-1.5 9h-9zM9 16v5m3-5v5"/>'
+  clean:'<path d="m15 3-4 9M5 12h12l-1.5 9h-9zM9 16v5m3-5v5"/>',
+  open:'<path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>'
 };
 // Mirrors src/config.rs ACTION_ICONS: configured actions name built-in entries only.
 const actionIcons={start:'Start',restart:'Restart',update:'Update',download:'Download',terminal:'Terminal',tool:'Tool',clean:'Clean',folder:'Folder',settings:'Settings',logs:'Logs'};
@@ -63,7 +64,7 @@ for(const button of document.querySelectorAll('[data-service]')){
 }
 function connection(text,state){$('connection').textContent=text;$('connection').dataset.state=state;}
 const phases = {starting:'Starting',running:'Running', stopped:'Stopped', stopping:'Stopping', restart_wait:'Restart scheduled', exited:'Exited', failed:'Failed', unknown:'Unknown'};
-let live=false, panel='process', base=null, editorId=null, selectedHistory=null, actionsAllowed=false;
+let live=false, panel='process', base=null, editorId=null, selectedHistory=null, actionsAllowed=false, desktopMode=false;
 const applicationRows=new Map();
 let generalDirty=false, editorDirty=false, startupDirty=false, startupAvailable=false;
 let busy=false, generation=0, timer, refreshing=false, pickerPending=false, closing=false;
@@ -113,7 +114,31 @@ function showPanel(name){
   }
 }
 // Configured actions exist only in desktop/foreground mode (never the service).
-function canQuit(s){$('quit').hidden=!s.can_quit;actionsAllowed=!!s.can_quit;}
+function canQuit(s){$('quit').hidden=!s.can_quit;actionsAllowed=!!s.can_quit;desktopMode=!!s.desktop;}
+function resolveWebUrl(raw){
+  const s=(raw??'').trim();
+  if(!s||/[\u0000-\u0020\u007f\s]/.test(s))return null;
+  if(s.startsWith(':')){
+    const m=s.match(/^:(\d{1,5})(\/[^\s]*)?$/);
+    if(!m)return null;
+    const port=Number(m[1]);
+    if(port<1||port>65535)return null;
+    const path=m[2]||'';
+    if(path.startsWith('//'))return null;
+    const h=location.hostname;
+    const host=h.includes(':')&&!h.startsWith('[')?'['+h+']':h;
+    return 'http://'+host+':'+port+(path||'/');
+  }
+  if(/^https?:\/\//i.test(s)){
+    try{
+      const auth=s.slice(s.indexOf('://')+3).split(/[/?#]/,1)[0];
+      if(auth.includes('@'))return null;
+      const u=new URL(s);
+      if((u.protocol==='http:'||u.protocol==='https:')&&!u.username&&!u.password&&u.hostname)return u.href;
+    }catch{}
+  }
+  return null;
+}
 // One user operation owns the view and all mutable controls at a time.
 // Polling is read-only and generation-fenced; old replies cannot restore stale UI.
 // Failed navigation or a failed save never clears the existing draft.
@@ -164,6 +189,9 @@ function createApplicationRow(id){
     if(root.hidden)close();else open();
   };
   controls.append(toggle);
+  const webLink=withIcon(el('a','Open Web UI','control-link'),'open');
+  webLink.target='_blank';webLink.rel='noopener noreferrer';webLink.hidden=true;
+  controls.append(webLink);
   function actionButton(action,label,handler,cls='',iconOnly=false){
     const button=withIcon(el('button',iconOnly?'':label,cls+(iconOnly?' icon-action':'')),action);
     if(iconOnly)button.setAttribute('aria-label',label);
@@ -185,7 +213,12 @@ function createApplicationRow(id){
   const check=actionButton('restart','Check other instances',()=>exclusive('Checking other instances…',async()=>{
     await request('/api/processes/'+encodeURIComponent(id)+'/refresh','POST');notice('');
   }),'',true);
+  const openFolder=actionButton('folder','Open working folder',()=>exclusive('Opening working folder…',async()=>{
+    await request('/api/processes/'+encodeURIComponent(id)+'/open-folder','POST');
+    notice('Opened working folder for '+appName+'.','success');
+  }),'',true);
   const edit=actionButton('edit','Edit',()=>openEditor(id),'',true);
+  const duplicate=actionButton('copy','Duplicate',()=>duplicateApplication(id),'',true);
   const remove=actionButton('remove','Remove',()=>removeApplication(id),'danger',true);
   // Configured actions: the first two inline, all of them in the Actions
   // menu (inline duplicates are hidden there on wide screens, and inline
@@ -321,6 +354,10 @@ function createApplicationRow(id){
     edit.disabled=!p.editable&&!p.profile_editable;remove.disabled=!p.editable;
     edit.title=p.editable?'Edit':p.profile_editable?'Edit child process (running)':'Wait until the application is running or stopped';
     remove.title=p.editable?'Remove':'Stop this application and cancel queued restarts first';
+    const href=p.phase==='running'&&p.web_url?resolveWebUrl(p.web_url):null;
+    if(href){webLink.href=href;webLink.hidden=false;webLink.title='Open Web UI ('+href+')';}
+    else{webLink.hidden=true;webLink.removeAttribute('href');webLink.removeAttribute('title');}
+    openFolder.hidden=!desktopMode;
     updateActions(p);
     terminalLabel=p.name+' — read-only application terminal';
     if(viewer)root.querySelector('[data-console=terminal]').setAttribute('aria-label',terminalLabel);
@@ -555,6 +592,9 @@ function addEditor(p,running=false){
   const item=el('fieldset',undefined,'edit-item');item.dataset.id=p.id;
   item.append(el('h3','Application identity'));
   const name=field(item,'Display name','name',p.name);
+  const webUrl=field(item,'Web UI URL or :port (optional)','web_url',p.web_url);
+  webUrl.required=false;webUrl.placeholder='http://127.0.0.1:8188/ or :8188';
+  item.append(el('p','Shown as an Open Web UI link while the application is running. A :port/path value uses the current dashboard host.','muted'));
   item.append(el('h3','Program and working directory','form-section'));
   const program=field(item,'Application file (EXE, BAT, CMD, PS1, PY)','program',p.program);
   const runtimeSection=el('div',undefined,'arguments');
@@ -714,6 +754,9 @@ function readEditor(){
   const item=$('edit-processes').firstElementChild;
   const value={id:item.dataset.id,args:Array.from(item.querySelectorAll('[data-arg]'),x=>x.value)};
   for(const input of item.querySelectorAll('[data-key]'))value[input.dataset.key]=input.type==='checkbox'?input.checked:unquote(input.value.trim());
+  if(!value.web_url)delete value.web_url;
+  else if(!resolveWebUrl(value.web_url))throw new Error('Enter a valid http://, https:// or :port Web UI address without credentials.');
+  else if(/^https?:\/\//i.test(value.web_url))value.web_url=value.web_url.replace(/^https?:\/\//i,m=>m.toLowerCase());
   const childExe=unquote(item.querySelector('[data-child=executable]').value.trim());
   const childArgs=Array.from(item.querySelectorAll('[data-child-arg]'),x=>x.value).filter(x=>x!=='');
   if(childExe)value.child={executable:childExe,args:childArgs};
@@ -747,6 +790,20 @@ async function openEditor(id=null){
   await exclusive('Loading application…',async()=>{
     const s=await request('/api/settings');
     renderEditor(s,id,await isRunning(id));notice('');
+  });
+}
+async function duplicateApplication(id){
+  if(busy||!mayLeave())return;
+  await exclusive('Loading application…',async()=>{
+    const s=await request('/api/settings'),src=s.process.find(p=>p.id===id);
+    if(!src)throw new Error('Application no longer exists. Your draft was not discarded.');
+    const copy={...src,id:crypto.randomUUID(),name:src.name+' (Copy)',autostart:false,
+      args:[...(src.args??[])],env:{...(src.env??{})},
+      child:src.child?{executable:src.child.executable,args:[...(src.child.args??[])]}:undefined,
+      action:(src.action??[]).map(a=>({...a,id:crypto.randomUUID(),args:[...(a.args??[])]}))};
+    clearDraft();base=s;editorId=null;editorRunning=false;canQuit(s);addEditor(copy,false);
+    editorDirty=true;reportDraft();
+    $('editor-heading').textContent='Add application';showPanel('editor');notice('');
   });
 }
 $('editor-form').oninput=()=>{editorDirty=true;reportDraft();};
