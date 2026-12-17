@@ -158,7 +158,16 @@ pub struct Snapshot {
     /// are unavailable. Independent of `phase`, `last_exit` and `retries`.
     #[serde(skip_serializing_if = "Option::is_none")]
     action: Option<crate::action::Status>,
+    /// Configured actions in saved order, without command details, for the
+    /// dashboard controls; omitted in service mode and when none exist.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    actions: Vec<ActionSummary>,
 }
+
+/// Presentation fields of one configured action. Program, runtime, working
+/// directory and arguments stay in the settings view only.
+#[derive(Serialize)]
+pub struct ActionSummary { id: String, name: String, icon: String, requires_app_stopped: bool, confirm_before_run: bool }
 
 /// Rejection of an action request; never changes the application state.
 #[derive(Debug, PartialEq, Eq)]
@@ -568,6 +577,8 @@ impl Entry {
             retries:self.retries, editable:self.idle(), profile_editable:self.profile_editable() && !self.action_active(), identity:self.identity.clone(),
             allow_multiple_instances:self.config.allow_multiple_instances,
             action:if self.service { None } else { self.run.as_ref().map(crate::action::Run::status) },
+            actions:if self.service { Vec::new() } else { self.config.action.iter().map(|a| ActionSummary { id:a.id.clone(), name:a.name.clone(), icon:a.icon.clone(),
+                requires_app_stopped:a.requires_app_stopped, confirm_before_run:a.confirm_before_run }).collect() },
         }
     }
 }
@@ -822,6 +833,12 @@ mod tests {
     #[test]
     fn action_runs_in_own_session_and_reports_its_own_result() {
         let (dir, mut e) = action_fixture("pm-action-run");
+        // Dashboard summary: saved order, presentation fields only.
+        let json = serde_json::to_value(e.snapshot()).unwrap();
+        let ids: Vec<_> = json["actions"].as_array().unwrap().iter().map(|a| a["id"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(ids, ["ok", "fail", "wait", "gated"]);
+        assert_eq!(json["actions"][3]["requires_app_stopped"], true);
+        assert!(json["actions"][0].get("program").is_none() && json["actions"][0].get("args").is_none());
         e.run_action("ok").unwrap();
         let ok = finish_action(&mut e);
         assert_eq!((ok.id.as_str(), ok.state, ok.exit_code), ("ok", crate::action::State::Succeeded, Some(0)), "{:?}", ok.error);
@@ -920,7 +937,7 @@ mod tests {
         assert!(matches!(e.stop_action("ok"), Err(ActionError::Unavailable(_))));
         assert!(e.run.is_none() && e.history.sessions().is_empty());
         let json = serde_json::to_value(e.snapshot()).unwrap();
-        assert!(json.get("action").is_none());
+        assert!(json.get("action").is_none() && json.get("actions").is_none());
         assert_app_untouched(&e);
         drop(e);
         remove_dir(&dir);
