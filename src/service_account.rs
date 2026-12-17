@@ -474,8 +474,8 @@ mod tests {
                 &std::net::SocketAddr::from(([127,0,0,1], installed.port)), Duration::from_secs(3))?;
             stream.set_read_timeout(Some(Duration::from_secs(5)))?;
             stream.set_write_timeout(Some(Duration::from_secs(3)))?;
-            write!(stream, "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                installed.port, installed.token)?;
+            write!(stream, "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                installed.port)?;
             let mut bytes = Vec::new();
             (&mut stream).take(64 * 1024).read_to_end(&mut bytes)?;
             let response = String::from_utf8(bytes)?;

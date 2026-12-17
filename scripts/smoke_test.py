@@ -9,6 +9,7 @@ import re
 import secrets
 import socket
 import subprocess
+import tomllib
 import sys
 import tempfile
 import time
@@ -197,7 +198,7 @@ def service_state():
     match = re.search(r"STATE\s*:\s*(\d+)", result)
     return int(match.group(1)) if match else None
 
-def ulr_runtime_feasibility(root, system, api, act, find, base, token):
+def ulr_runtime_feasibility(root, system, api, act, find, base):
     """Native direct-script contract through the shared resolver and job path."""
     ps_script=root/"ULR native probe.ps1"
     ps_script.write_text("""param([string]$Named,[switch]$Flag)
@@ -292,8 +293,7 @@ sys.exit(23)
             print("ULR feasibility:",json.dumps({"id":id,"requested":expected,"actual":data,
                   "root_exit":end["last_exit"],"native":native},ensure_ascii=True),flush=True)
             if data is None or end["last_exit"]!=23:
-                with urllib.request.urlopen(urllib.request.Request(base+f"/api/processes/{id}/console/download",
-                        headers={"Authorization":"Bearer "+token}),timeout=4) as response:
+                with urllib.request.urlopen(urllib.request.Request(base+f"/api/processes/{id}/console/download"),timeout=4) as response:
                     print("ULR fixture console:",repr(response.read(4096)),flush=True)
             if kind in ("ps-basic","ps-edge") and (data is None or end["last_exit"]!=23 or
                     data["Named"]!="value" or not data["Flag"] or data["Arguments"]!=expected):
@@ -652,6 +652,7 @@ def smoke(exe):
         config = root / "config.toml"
         p, listener_port = port(), port()
         while listener_port == p: listener_port = port()
+        # A legacy access token in the configuration must still load.
         token = secrets.token_hex(32)
         system = Path(os.environ["SystemRoot"]) / "System32"
         script = root / "listener.py"
@@ -701,9 +702,11 @@ time.sleep(180)
         original=b"legacy\x00\xff\r\n\x1b[31m"
         legacy.write_bytes(original)
         base=f"http://127.0.0.1:{p}"
-        def api(path, method="GET", body=None, auth=True, origin=None):
-            headers={"Authorization":"Bearer "+token} if auth else {}
+        def api(path, method="GET", body=None, origin=None, host=None, site=None):
+            headers={}
             if origin: headers["Origin"]=origin
+            if host: headers["Host"]=host
+            if site: headers["Sec-Fetch-Site"]=site
             if body is not None: headers["Content-Type"]="application/json"
             req=urllib.request.Request(base+path,data=None if body is None else json.dumps(body).encode(),headers=headers,method=method)
             with urllib.request.urlopen(req,timeout=4) as response:
@@ -737,41 +740,41 @@ time.sleep(180)
             fourth=first; endpoint=base+"/api/processes/listener/console"
             # Sections share this monitor; a development filter runs only the named ones.
             if want("core"):
-                denied("/api/settings","GET",401,auth=False)
                 denied("/api/desktop/preferences","GET",404)
-                denied("/api/desktop/preferences","GET",401,auth=False)
                 denied("/api/settings","GET",403,origin="http://example.org")
-                denied("/api/settings","PUT",401,auth=False,body={})
+                # No sign-in, but websites and rebound DNS names are rejected.
+                denied("/api/settings","PUT",403,body={},origin="http://example.org")
+                denied("/api/settings","GET",403,host=f"rebound.example:{p}")
+                denied("/api/settings","GET",403,host=f"127.0.0.1:{p+1 if p<65535 else p-1}")
+                denied("/api/settings","GET",403,site="cross-site")
+                check(api("/api/settings",host=f"localhost:{p}",origin=f"http://localhost:{p}",site="same-origin")["active_port"]==p,"same-origin localhost rejected")
                 with urllib.request.urlopen(base+"/",timeout=3) as response: check(b"Process Monitor" in response.read(),"dashboard missing")
                 settings=api("/api/settings")
-                check("token" not in settings,"token leaked")
+                check("token" not in settings and settings["network_access"] is False and not settings["network_active"] and settings["addresses"]==[],"loopback default or settings shape changed")
                 check(settings["terminal_retention_mib"]==256,"legacy configuration default retention missing")
                 policies={p["id"]:p for p in settings["process"]}
                 check(policies["ping"]["restart_policy"]=="always" and policies["listener"]["restart_policy"]=="never",
                       "legacy restart policy migration changed intent")
                 check(all("autorestart" not in p for p in settings["process"]),"legacy policy leaked into canonical settings")
-                denied("/api/console/legacy","GET",401,auth=False)
                 denied("/api/console/sessions","GET",403,origin="http://example.org")
                 check(api("/api/console/legacy")==[{"name":"process-old.log","bytes":len(original)}],"legacy inventory incorrect")
                 grant=api("/api/console/legacy/process-old.log/grant","POST")["url"]
                 with urllib.request.urlopen(base+grant,timeout=4) as response:
                     check(response.read()==original,"legacy download changed original bytes")
-                denied(grant,"GET",404,auth=False)
+                denied(grant,"GET",404)
                 denied("/api/console/legacy/not-a-log/grant","POST",404)
                 check(legacy.read_bytes()==original,"legacy bytes changed")
-                denied("/api/processes/ping/console","GET",401,auth=False)
                 denied("/api/processes/unknown/console","GET",404)
-                denied("/api/processes/ping/console/download","GET",401,auth=False)
                 denied("/api/processes/ping/console/input","POST",404,body={"text":"fixture"})
                 denied("/api/console/legacy/%2e%2e%2foutside.log/grant","POST",404)
                 end=time.monotonic()+10
                 while time.monotonic()<end:
-                    with urllib.request.urlopen(urllib.request.Request(base+"/api/processes/listener/console/download",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
+                    with urllib.request.urlopen(urllib.request.Request(base+"/api/processes/listener/console/download"),timeout=4) as response:
                         transcript=response.read().decode("utf-8",errors="replace")
                     if "CONPTY Unicode:" in transcript and "\U0001f680" in transcript and "CONPTY_STDERR_ONLY_MARKER" in transcript: break
                     time.sleep(.1)
                 check("CONPTY Unicode:" in transcript and "\U0001f680" in transcript,"native Unicode console output missing")
-                with urllib.request.urlopen(urllib.request.Request(base+"/api/processes/listener/console/download",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
+                with urllib.request.urlopen(urllib.request.Request(base+"/api/processes/listener/console/download"),timeout=4) as response:
                     data=response.read()
                     check("CONPTY Unicode: \u00fc \u96ea \U0001f680".encode("utf-8") in data,"download lost native Unicode bytes")
                     check(b"CONPTY_STDERR_ONLY_MARKER" in data,"native stderr did not reach ConPTY")
@@ -780,7 +783,7 @@ time.sleep(180)
                     "managed application stdout/stderr escaped into redirected monitor output")
                 endpoint=base+"/api/processes/listener/console"
                 def viewer():
-                    return urllib.request.urlopen(urllib.request.Request(endpoint,headers={"Authorization":"Bearer "+token}),timeout=4)
+                    return urllib.request.urlopen(urllib.request.Request(endpoint),timeout=4)
                 # One viewer initially does not consume output; the other observes
                 # the same ordered bytes independently.
                 with viewer() as slow, viewer() as response:
@@ -791,8 +794,7 @@ time.sleep(180)
                 grant=api(f"/api/console/sessions/{session_id}/grant","POST")["url"]
                 with urllib.request.urlopen(base+grant,timeout=4) as response:
                     check(response.read().startswith(data),"native download grant altered earlier retained prefix")
-                denied(grant,"GET",404,auth=False)
-                denied(f"/api/console/sessions/{session_id}/grant","POST",401,auth=False)
+                denied(grant,"GET",404)
                 denied("/api/console/sessions/invalid/stream","GET",404)
                 # Exhaust viewer slots while retaining an independent export slot.
                 # Close one and prove a new viewer can be admitted within 2 s.
@@ -831,10 +833,10 @@ time.sleep(180)
                 history=next(r for r in api("/api/console/sessions") if r["app_id"]=="ping")
                 session_id=history["id"]
                 check(history["recording"]=="complete","normal stop failed to finalize transcript")
-                with urllib.request.urlopen(urllib.request.Request(base+"/api/processes/ping/console",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
+                with urllib.request.urlopen(urllib.request.Request(base+"/api/processes/ping/console"),timeout=4) as response:
                     status=latest_terminal_status(response,session_id)
                     check(status.startswith("Ended"),"finalized latest terminal status: "+status)
-                with urllib.request.urlopen(urllib.request.Request(base+f"/api/console/sessions/{session_id}/stream",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
+                with urllib.request.urlopen(urllib.request.Request(base+f"/api/console/sessions/{session_id}/stream"),timeout=4) as response:
                     replay=finite_terminal(response,session_id)
                 grant=api(f"/api/console/sessions/{session_id}/grant","POST")["url"]
                 with urllib.request.urlopen(base+grant,timeout=4) as response:
@@ -858,7 +860,7 @@ time.sleep(180)
                 # arbitrary input and inability to stop are not.
                 for app_id,marker in (("pause",b"CMD_PAUSE_READY"),("python-input",b"INPUT_READY"),("console-input",b"INPUT_READY")):
                     act("start",app_id); row=running(app_id)
-                    with urllib.request.urlopen(urllib.request.Request(base+f"/api/processes/{app_id}/console",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
+                    with urllib.request.urlopen(urllib.request.Request(base+f"/api/processes/{app_id}/console"),timeout=4) as response:
                         terminal_data(response,marker)
                     time.sleep(.3)
                     check(find(app_id)["phase"]=="running",f"{app_id} unexpectedly exited")
@@ -866,7 +868,7 @@ time.sleep(180)
                     wait(lambda:find(app_id)["phase"]=="stopped",timeout=10)
                     check(time.monotonic()-start<=10 and not alive(row["root_pid"]),f"{app_id} could not be stopped")
                     record=next(r for r in api("/api/console/sessions") if r["app_id"]==app_id)
-                    with urllib.request.urlopen(urllib.request.Request(base+f"/api/console/sessions/{record['id']}/stream",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
+                    with urllib.request.urlopen(urllib.request.Request(base+f"/api/console/sessions/{record['id']}/stream"),timeout=4) as response:
                         output=finite_terminal(response,record["id"])
                     check(marker in output and b"UNEXPECTED_INPUT" not in output,"unattended input contract failed")
                     outcome=next((x.decode() for x in (b"CMD_PAUSE_RETURNED",b"INPUT_EOF",b"CONSOLE_EMPTY_RETURN") if x in output),"blocked until explicit stop")
@@ -885,6 +887,7 @@ time.sleep(180)
                 check(any(r["id"]==session_id and r["app_id"]=="ping" for r in api("/api/console/sessions")),"edit lost immutable session identity")
                 denied("/api/settings","PUT",409,body=update)
                 check("Ping edited" in config.read_text(encoding="utf-8"),"edit not persisted")
+                check("token" not in tomllib.loads(config.read_text(encoding="utf-8")),"legacy access token was written back")
                 check("settings saved" in api("/api/diagnostics"),"diagnostic event missing")
                 act("start"); fourth=running("ping")
                 while (remaining:=deadline-time.monotonic())>0: time.sleep(remaining)
@@ -896,7 +899,7 @@ time.sleep(180)
                     replacement=wait(available_grant,timeout=2)
                     with urllib.request.urlopen(base+replacement,timeout=4) as response:
                         check(bool(response.read()),"expired grant did not release export capacity")
-                denied(expiring,"GET",404,auth=False)
+                denied(expiring,"GET",404)
                 print("Expired grant released its export permit independently of viewers")
                 proc.kill(); proc.wait(timeout=10)
                 wait(lambda:not alive(fourth["root_pid"]) and not alive(listener["root_pid"]))
@@ -942,7 +945,7 @@ time.sleep(180)
             if not want("handles"):
                 # Later sections start as after "handles": listener stopped.
                 act("stop","listener"); wait(lambda:find("listener").get("editable"))
-            if want("ulr-runtime"): ulr_runtime_feasibility(root,system,api,act,find,base,token)
+            if want("ulr-runtime"): ulr_runtime_feasibility(root,system,api,act,find,base)
             if want("ulr-claims"): ulr_managed_claims(root,api,act,find)
             if want("ulr-restart"): ulr_restart_policies(root,api,act,find)
             if want("ulr-observation"): ulr_native_observation(root,system,api)
@@ -951,7 +954,7 @@ time.sleep(180)
             # An idle live HTTP stream must not retain its connection through
             # shutdown, even before native owned-process teardown completes.
             import http.client
-            with urllib.request.urlopen(urllib.request.Request(endpoint,headers={"Authorization":"Bearer "+token}),timeout=2) as response:
+            with urllib.request.urlopen(urllib.request.Request(endpoint),timeout=2) as response:
                 terminal_data(response,b"CONPTY_STDERR_ONLY_MARKER")
                 started=time.monotonic()
                 try: api("/api/quit","POST")
@@ -1061,7 +1064,6 @@ def protected_service_smoke(exe):
     Only the external operator staging directory is prepared by this test."""
     import hashlib
     import shutil
-    import tomllib
     check(os.environ.get("GITHUB_ACTIONS")=="true" and os.environ.get("RUNNER_ENVIRONMENT")=="github-hosted",
           "protected service test requires a disposable hosted runner")
     program_files=Path(os.environ["ProgramFiles"])
@@ -1162,9 +1164,7 @@ def protected_service_smoke(exe):
               "service image differs from tested binary")
         check(actual_config.is_file(),"protected config was not created")
         config=tomllib.loads(actual_config.read_text(encoding="utf-8"))
-        check(config["token"]!=tomllib.loads(source.read_text(encoding="utf-8"))["token"],
-              "service reused desktop/import token")
-        token=config["token"]
+        check("token" not in config,"service configuration kept a legacy access token")
         check(config["port"]==fixed_port,"service port changed")
         qc=command("sc.exe","qc","ProcessMonitor")
         check(str(actual_image).lower() in qc.lower() and str(actual_config).lower() in qc.lower()
@@ -1178,8 +1178,8 @@ def protected_service_smoke(exe):
         check("LOCAL SERVICE" in acl_data.upper() and not any(x in acl_data.upper() for x in
               ("EVERYONE:","AUTHENTICATED USERS:","BUILTIN\\USERS:")),"service data ACL is not private")
         failed(image,"install-service",source)
-        def api(path,method="GET",body=None,credential=token):
-            headers={"Authorization":"Bearer "+credential}
+        def api(path,method="GET",body=None,origin=None):
+            headers={"Origin":origin} if origin else {}
             if body is not None:headers["Content-Type"]="application/json"
             req=urllib.request.Request(f"http://127.0.0.1:{fixed_port}"+path,headers=headers,
                 data=None if body is None else json.dumps(body).encode(),method=method)
@@ -1198,11 +1198,11 @@ def protected_service_smoke(exe):
         check(blocked["root_pid"] is None and blocked["active_processes"]==0 and blocked["retries"]==0
               and blocked["error"],"missing service workload was not isolated as permanent failure")
         initial_child=wait(owned_child)
-        with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{fixed_port}/api/processes/child/console",headers={"Authorization":"Bearer "+token}),timeout=4) as response:
+        with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{fixed_port}/api/processes/child/console"),timeout=4) as response:
             terminal_data(response,b"SERVICE_CONPTY_READY")
-        try:api("/api/settings",credential=tomllib.loads(source.read_text(encoding="utf-8"))["token"])
-        except urllib.error.HTTPError as e:check(e.code==401,"import token was not rejected")
-        else:raise AssertionError("import token authenticated to service")
+        try:api("/api/settings",origin="http://example.org")
+        except urllib.error.HTTPError as e:check(e.code==403,"cross-origin service request was not rejected")
+        else:raise AssertionError("cross-origin request controlled the service")
         # Stop the old tree before changing it, then reject an unprotected
         # workload and prove the on-disk configuration is unchanged.
         api("/api/processes/child/stop","POST")
@@ -1281,8 +1281,7 @@ def protected_service_smoke(exe):
         def start_python():
             api("/api/processes/protected-python/start","POST")
             with urllib.request.urlopen(urllib.request.Request(
-                    f"http://127.0.0.1:{fixed_port}/api/processes/protected-python/console",
-                    headers={"Authorization":"Bearer "+token}),timeout=10) as response:
+                    f"http://127.0.0.1:{fixed_port}/api/processes/protected-python/console"),timeout=10) as response:
                 terminal_data(response,b"PROTECTED_VENV_SITE_PACKAGE")
             running=wait(lambda:python_row() if python_row()["active_processes"]>=2 else None)
             check(running["phase"]=="running","protected Python tree not running")
@@ -1397,8 +1396,7 @@ exit 0
             item=wait(lambda:next((p for p in api("/api/processes") if p["id"]==id
                 and p["phase"] in ("failed","exited") and p["editable"]),None))
             with urllib.request.urlopen(urllib.request.Request(
-                    f"http://127.0.0.1:{fixed_port}/api/processes/{id}/console/download",
-                    headers={"Authorization":"Bearer "+token}),timeout=4) as response:
+                    f"http://127.0.0.1:{fixed_port}/api/processes/{id}/console/download"),timeout=4) as response:
                 transcript=response.read()
             print("ULR protected PowerShell experiment:",id,repr(transcript[:8192]),flush=True)
             check(item["last_exit"]==0 and marker in transcript,"protected PowerShell fixture failed: "+str(item))
@@ -1489,7 +1487,6 @@ def measure_idle(proc, exe, supervisor_pid):
 def desktop_startup_smoke(exe):
     """Native registry state and stored command execution, not a real logon."""
     import shutil
-    import tomllib
     import winreg
     key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
     name = "ProcessMonitor"
@@ -1516,9 +1513,10 @@ def desktop_startup_smoke(exe):
         if not tray_attached(root, proc.pid): return None
         config = tomllib.loads((root / "config.toml").read_text(encoding="utf-8"))
         base = url.split("#")[0].rstrip("/")
-        return base, config["token"]
-    def api(base, token, path, method="GET", body=None):
-        headers = {"Authorization": "Bearer " + token}
+        check("token" not in config, "new configuration contains an access token")
+        return base
+    def api(base, path, method="GET", body=None):
+        headers = {}
         if body is not None: headers["Content-Type"] = "application/json"
         request = urllib.request.Request(base + path, headers=headers, method=method,
             data=None if body is None else json.dumps(body).encode())
@@ -1527,19 +1525,19 @@ def desktop_startup_smoke(exe):
     try:
         # The real login mode is silent without the CI browser opt-out.
         proc = subprocess.Popen([str(exe), "--login"], env=env)
-        base, token = wait(endpoint)
+        base = wait(endpoint)
         def preferences():
-            request=urllib.request.Request(base+"/api/desktop/preferences",headers={"Authorization":"Bearer "+token})
+            request=urllib.request.Request(base+"/api/desktop/preferences")
             with urllib.request.urlopen(request,timeout=4) as response:
                 return tomllib.loads(response.read().decode("utf-8"))
         check(preferences()=={"open_dashboard_on_launch":False,"stop_managed_on_exit":False}, "unexpected desktop preferences")
         try:
-            urllib.request.urlopen(base+"/api/desktop/preferences",timeout=4)
-            raise AssertionError("desktop preferences accessible without authorization")
+            urllib.request.urlopen(urllib.request.Request(base+"/api/desktop/preferences",headers={"Origin":"http://example.org"}),timeout=4)
+            raise AssertionError("desktop preferences accessible from a foreign website")
         except urllib.error.HTTPError as error:
-            check(error.code==401,"desktop preferences authorization failed")
-        get = lambda: api(base, token, "/api/startup")
-        update = lambda on, dash: api(base, token, "/api/startup", "PUT",
+            check(error.code==403,"cross-origin desktop preferences request was not rejected")
+        get = lambda: api(base, "/api/startup")
+        update = lambda on, dash: api(base, "/api/startup", "PUT",
             {"enabled": on, "open_dashboard": dash})
         check(get()["state"] == "disabled", "startup enabled by default")
         check(update(True, True)["open_dashboard"], "dashboard login registration failed")
@@ -1547,16 +1545,16 @@ def desktop_startup_smoke(exe):
         check(update(True, False)["state"] == "enabled", "silent login registration failed")
         command, kind = registered()
         check(kind == winreg.REG_SZ and command == f'"{exe}" --login', "wrong silent Run command")
-        api(base, token, "/api/quit", "POST")
+        api(base, "/api/quit", "POST")
         check(proc.wait(timeout=15) == 0, "desktop shutdown failed")
         check((root / "monitor.lock").read_bytes() == b"", "orderly shutdown left a published endpoint")
         # Invoke exact stored registry command, not a reconstruction of arguments.
         proc = subprocess.Popen(command, env=env)
-        base, token = wait(endpoint)
+        base = wait(endpoint)
         check(get()["state"] == "enabled" and not get()["open_dashboard"], "stored command did not start silent desktop")
         check(update(False, False)["state"] == "disabled" and registered() is None, "disable did not remove Run value")
         check(update(False, False)["state"] == "disabled", "disable is not idempotent")
-        check(api(base,token,"/api/settings")["process"]==[],"idle measurement must have no applications")
+        check(api(base, "/api/settings")["process"]==[],"idle measurement must have no applications")
         supervisor_pid, supervisor_created = fixture_supervisor(root)
         # The 60-second idle footprint is release metadata, not a gate.
         if os.environ.get("EXPECTED_VERSION"): measure_idle(proc,exe,supervisor_pid)
@@ -1571,35 +1569,34 @@ def desktop_startup_smoke(exe):
             "detached = pathlib.Path(sys.argv[2])\n"
             "while True:\n    print('LIFECYCLE_DETACHED' if detached.exists() else 'LIFECYCLE_ALIVE', flush=True)\n    time.sleep(0.25)\n", encoding="utf-8")
         def update_policy(stop, entries=None):
-            settings=api(base,token,"/api/settings")
+            settings=api(base, "/api/settings")
             payload={k:settings[k] for k in ("instance","revision","port","debug","terminal_retention_mib","open_dashboard_on_launch","process")}
             if entries is not None: payload["process"]=entries
             payload["stop_managed_on_exit"]=stop
-            return api(base,token,"/api/settings","PUT",payload)
-        settings=api(base,token,"/api/settings")
+            return api(base, "/api/settings","PUT",payload)
+        settings=api(base, "/api/settings")
         check(settings["stop_managed_on_exit"] is False, "keep-running is not the default")
         entry=dict(id="lifecycle",name="Lifecycle fixture",program=sys.executable,cwd=str(root),args=[str(workload),str(child_file),str(detached_file)],autostart=False,autorestart=False)
         update_policy(False,[entry])
-        api(base,token,"/api/processes/lifecycle/start","POST")
+        api(base, "/api/processes/lifecycle/start","POST")
         def current():
-            return next(e for e in api(base,token,"/api/processes") if e["id"]=="lifecycle")
+            return next(e for e in api(base, "/api/processes") if e["id"]=="lifecycle")
         running=wait(lambda: (e if (e:=current())["phase"]=="running" and (e["active_processes"] or 0)>=2 else None))
         pid=running["root_pid"]
         child_pid=int(wait(lambda:child_file.read_text(encoding="ascii").strip()))
         check(alive(pid) and alive(child_pid),"fixture tree not running")
         def session():
-            return next((r for r in api(base,token,"/api/console/sessions") if r["app_id"]=="lifecycle"),None)
+            return next((r for r in api(base, "/api/console/sessions") if r["app_id"]=="lifecycle"),None)
         # Inventory exposes durable checkpoints (256 KiB), not the live
         # recorded length. Export the recorded bytes through the real API.
         def recorded():
-            request=urllib.request.Request(base+"/api/processes/lifecycle/console/download",
-                headers={"Authorization":"Bearer "+token})
+            request=urllib.request.Request(base+"/api/processes/lifecycle/console/download")
             with urllib.request.urlopen(request,timeout=4) as response:
                 return response.read()
         before=wait(session)
         initial=wait(lambda: (raw if b"LIFECYCLE_ALIVE" in (raw:=recorded()) else None))
         check(b"LIFECYCLE_DETACHED" not in initial,"unexpected detached marker before exit")
-        check(api(base,token,"/api/quit?stop_managed_on_exit=false","POST") is True,"keep-running exit rejected")
+        check(api(base, "/api/quit?stop_managed_on_exit=false","POST") is True,"keep-running exit rejected")
         check(proc.wait(timeout=15)==0,"tray did not exit")
         check(alive(supervisor_pid) and alive(pid) and alive(child_pid),"keep-running exit killed owned processes")
         check(fixture_supervisor(root)==(supervisor_pid,supervisor_created),"supervisor was replaced")
@@ -1648,17 +1645,17 @@ def desktop_startup_smoke(exe):
         check(update_policy(True)["stop_managed_on_exit"] is True,"stop policy not persisted")
         check(preferences()["stop_managed_on_exit"] is True,"desktop preferences did not reflect committed policy")
         try:
-            api(base,token,"/api/quit?stop_managed_on_exit=false","POST")
+            api(base, "/api/quit?stop_managed_on_exit=false","POST")
             raise AssertionError("stale confirmation changed lifecycle")
         except urllib.error.HTTPError as error:
             check(error.code==409,"stale confirmation did not fail closed")
         # Keep a real live console response open while shutdown is requested.
         # The accepted control reply must still be readable and the stream
         # must not hold the native owner alive indefinitely.
-        request=urllib.request.Request(base+"/api/processes/lifecycle/console",headers={"Authorization":"Bearer "+token})
+        request=urllib.request.Request(base+"/api/processes/lifecycle/console")
         with urllib.request.urlopen(request,timeout=4) as feed:
             terminal_data(feed,b"LIFECYCLE_DETACHED")
-            check(api(base,token,"/api/quit?stop_managed_on_exit=true","POST") is True,"shutdown acknowledgement missing")
+            check(api(base, "/api/quit?stop_managed_on_exit=true","POST") is True,"shutdown acknowledgement missing")
             feed.read()
         check(proc.wait(timeout=15)==0,"stop-on-exit tray did not exit")
         check(not alive(supervisor_pid) and not alive(pid) and not alive(child_pid),"stop-on-exit left an owned process")

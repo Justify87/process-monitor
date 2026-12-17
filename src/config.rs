@@ -6,7 +6,13 @@ use std::{collections::{BTreeMap, HashSet}, path::{Path, PathBuf}};
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub port: u16,
-    pub token: String,
+    /// Listen on all local network interfaces instead of loopback only.
+    #[serde(default)]
+    pub network_access: bool,
+    // Earlier versions stored a dashboard access token. It is accepted so
+    // existing configurations keep loading and is dropped on the next save.
+    #[serde(default, rename = "token", skip_serializing)]
+    pub _legacy_token: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     pub debug: bool,
     #[serde(default)]
@@ -142,7 +148,7 @@ fn default_terminal_retention() -> u64 { 256 }
 
 impl Config {
     pub fn initial() -> Result<Self> {
-        Ok(Self { port: 0, token: random_token()?, debug: false, open_dashboard_on_launch: false, stop_managed_on_exit: false, terminal_retention_mib: default_terminal_retention(), process: vec![] })
+        Ok(Self { port: 0, network_access: false, _legacy_token: None, debug: false, open_dashboard_on_launch: false, stop_managed_on_exit: false, terminal_retention_mib: default_terminal_retention(), process: vec![] })
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -169,7 +175,7 @@ impl Config {
     }
 
     pub fn parse(text: &str) -> Result<Self> {
-        // Do not include parse errors with source snippets: they may contain the token.
+        // Do not include parse errors with source snippets: they may contain user data.
         let config: Self = toml::from_str(text).map_err(|_| anyhow::anyhow!("invalid TOML configuration or unknown/missing field"))?;
         config.validate()?;
         Ok(config)
@@ -183,7 +189,7 @@ impl Config {
 
     pub fn validate(&self) -> Result<()> {
         ensure!((16..=1024).contains(&self.terminal_retention_mib), "terminal history retention must be 16–1024 MiB");
-        ensure!(self.token.len() == 64 && self.token.bytes().all(|b| b.is_ascii_hexdigit()) && self.token != "0".repeat(64), "token must be a randomly generated 64-character hexadecimal string");
+        ensure!(!self.network_access || self.port != 0, "Network access requires a fixed nonzero dashboard port");
         let mut ids = HashSet::new();
         for p in &self.process {
             ensure!(!p.id.is_empty() && p.id.len() <= 48 && p.id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'), "invalid process ID");
@@ -196,9 +202,9 @@ impl Config {
     }
 }
 
-// The lock record contains an endpoint only after an authenticated readiness
+// The lock record contains an endpoint only after a confirmed readiness
 // exchange. Check the actual listener owner and process creation identity before
-// allowing the temporary browser credential to leave this process.
+// trusting the recorded instance identity.
 fn process_creation(handle: windows_sys::Win32::Foundation::HANDLE) -> Result<u64> {
     use windows_sys::Win32::{Foundation::FILETIME, System::Threading::GetProcessTimes};
     let mut created: FILETIME = unsafe { std::mem::zeroed() };
@@ -210,7 +216,7 @@ fn process_creation(handle: windows_sys::Win32::Foundation::HANDLE) -> Result<u6
     Ok((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
 }
 
-fn loopback_listeners() -> Result<Vec<(u16, u32, bool)>> {
+fn loopback_listeners() -> Result<Vec<(u16, u32)>> {
     use windows_sys::Win32::NetworkManagement::IpHelper::{GetExtendedTcpTable,
         TCP_TABLE_OWNER_PID_LISTENER, MIB_TCPROW_OWNER_PID};
     use windows_sys::Win32::Networking::WinSock::AF_INET;
@@ -230,10 +236,9 @@ fn loopback_listeners() -> Result<Vec<(u16, u32, bool)>> {
         ensure!(count <= (buffer.len() * 4 - 4) / std::mem::size_of::<MIB_TCPROW_OWNER_PID>(),
             "invalid TCP listener table");
         let rows = unsafe { std::slice::from_raw_parts(buffer.as_ptr().add(1).cast::<MIB_TCPROW_OWNER_PID>(), count) };
-        return Ok(rows.iter().filter_map(|row| {
-            let loopback = row.dwLocalAddr.to_ne_bytes() == [127, 0, 0, 1];
-            (loopback || row.dwLocalAddr == 0).then_some((u16::from_be(row.dwLocalPort as u16), row.dwOwningPid, loopback))
-        }).collect());
+        // Loopback and wildcard listeners are both reachable at 127.0.0.1.
+        return Ok(rows.iter().filter(|row| row.dwLocalAddr.to_ne_bytes() == [127, 0, 0, 1] || row.dwLocalAddr == 0)
+            .map(|row| (u16::from_be(row.dwLocalPort as u16), row.dwOwningPid)).collect());
     }
     anyhow::bail!("TCP listener table changed during verification")
 }
@@ -241,14 +246,14 @@ fn loopback_listeners() -> Result<Vec<(u16, u32, bool)>> {
 fn listener_owned(port: u16, pid: u32) -> Result<bool> {
     let rows = loopback_listeners()?;
     let mut matching = rows.iter().filter(|row| row.0 == port);
-    Ok(matching.next() == Some(&(port, pid, true)) && matching.next().is_none())
+    Ok(matching.next() == Some(&(port, pid)) && matching.next().is_none())
 }
 
 // Resolve only a unique actual loopback listener owned by the SCM process.
-// Never read the protected service token or probe arbitrary local web servers.
-fn unique_service_port(rows: &[(u16, u32, bool)], pid: u32) -> Result<u16> {
+// Never read the protected service configuration or probe arbitrary local web servers.
+fn unique_service_port(rows: &[(u16, u32)], pid: u32) -> Result<u16> {
     ensure!(pid != 0, "Invalid service process identity");
-    let mut ports = rows.iter().filter(|row| row.1 == pid && row.2 && row.0 != 0);
+    let mut ports = rows.iter().filter(|row| row.1 == pid && row.0 != 0);
     let port = ports.next().context("The service has no verified dashboard listener")?.0;
     ensure!(ports.next().is_none() && rows.iter().filter(|row| row.0 == port).count() == 1,
         "Ambiguous service dashboard listener");
@@ -324,12 +329,11 @@ mod tests {
     use super::*;
     #[test]
     fn service_port_requires_unique_owned_loopback_listener() {
-        assert_eq!(unique_service_port(&[(9123,42,true),(8787,17,true)],42).unwrap(),9123);
-        assert!(unique_service_port(&[(8787,17,true)],42).is_err());
-        assert!(unique_service_port(&[(9123,42,false)],42).is_err());
-        assert!(unique_service_port(&[(9123,42,true),(9124,42,true)],42).is_err());
-        assert!(unique_service_port(&[(9123,42,true),(9123,17,false)],42).is_err());
-        assert!(unique_service_port(&[(9123,0,true)],0).is_err());
+        assert_eq!(unique_service_port(&[(9123,42),(8787,17)],42).unwrap(),9123);
+        assert!(unique_service_port(&[(8787,17)],42).is_err());
+        assert!(unique_service_port(&[(9123,42),(9124,42)],42).is_err());
+        assert!(unique_service_port(&[(9123,42),(9123,17)],42).is_err());
+        assert!(unique_service_port(&[(9123,0)],0).is_err());
     }
     fn config() -> Config {
         toml::from_str(&format!(r#"
@@ -397,7 +401,9 @@ cwd='C:\Apps'
         assert!(!c.stop_managed_on_exit);
         c.stop_managed_on_exit = true;
         c.open_dashboard_on_launch = true;
-        assert_ne!(c.token, Config::initial().unwrap().token);
+        assert!(!c.network_access);
+        // A legacy access token still loads but is never written back.
+        assert!(!toml::to_string(&config()).unwrap().contains("token"));
         c.save(&path).unwrap();
         c.debug = true;
         c.port = 12345;
@@ -408,11 +414,10 @@ cwd='C:\Apps'
         assert!(loaded.open_dashboard_on_launch);
         assert!(loaded.stop_managed_on_exit);
         assert_eq!(loaded.port, 12345);
-        assert_eq!(loaded.token, c.token);
         c.port = 0;
         assert!(c.validate().is_ok());
         assert!(c.validate_service_port().is_err());
-        c.token.clear();
+        c.network_access = true;
         assert!(c.save(&path).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), original);
         std::fs::remove_dir_all(dir).unwrap();

@@ -237,26 +237,25 @@ def main():
         assert owner_pid not in (proc.pid,contender.pid) and contender.wait(timeout=10)==0, "concurrent activation failed"
         assert proc.poll() is None
         config=tomllib.loads(path.read_text(encoding="utf-8"))
-        assert config["port"]==0 and len(config["token"])==64 and config.get("process",[])==[]
+        assert config["port"]==0 and "token" not in config and config.get("process",[])==[]
+        assert config["network_access"] is False
         assert config["open_dashboard_on_launch"] is False and config["stop_managed_on_exit"] is False
         assert urllib.parse.urlsplit(url).port not in (0,8787)
-        assert url.split("#")[1]!=config["token"],"browser token must not be persistent config token"
         # Second invocation must not replace the first monitor or its configuration.
         assert subprocess.run([str(exe)],env=env,timeout=10).returncode==0
         assert proc.poll() is None
         with sync_playwright() as pw:
             browser=pw.chromium.launch(headless=True)
             errors=[]
-            # Capture the locked view in its own context. Navigating only the
-            # fragment of an already loaded document does not rerun startup JS.
-            locked_page=browser.new_page(viewport={"width":1100,"height":800})
+            # The dashboard needs no credential: a plain URL connects directly.
+            plain_page=browser.new_page(viewport={"width":1100,"height":800})
             try:
-                locked_page.on("pageerror",lambda e: errors.append(str(e)))
-                locked_page.goto(url.split("#")[0])
-                expect(locked_page.locator("#login")).to_be_visible()
-                locked_page.screenshot(path="desktop-unlock.png",full_page=True)
+                plain_page.on("pageerror",lambda e: errors.append(str(e)))
+                plain_page.goto(url.split("#")[0])
+                expect(plain_page.locator("#dashboard")).to_be_visible(timeout=15000)
+                expect(plain_page.locator("#connection")).to_have_text("Connected")
             finally:
-                locked_page.close()
+                plain_page.close()
             page=browser.new_page(viewport={"width":1100,"height":800})
             page.on("pageerror",lambda e: errors.append(str(e)))
             terminal_requests=[];terminal_ended=[]
@@ -267,7 +266,7 @@ def main():
             page.on("request",terminal_request)
             page.on("requestfailed",terminal_end)
             page.on("requestfinished",terminal_end)
-            page.goto(url)
+            page.goto(url.split("#")[0])
             expect(page.locator("#dashboard")).to_be_visible(timeout=15000)
             expect(page.locator("#total")).to_have_text("0")
             logo=page.locator("img.brand-mark")
@@ -298,8 +297,8 @@ def main():
             page.emulate_media(forced_colors="active", reduced_motion="reduce")
             theme.focus()
             page.keyboard.press("Tab")
-            expect(page.locator("#logout")).to_be_focused()
-            assert page.locator("#logout").evaluate("(e) => getComputedStyle(e).outlineStyle")=="solid", "forced-color keyboard focus missing"
+            expect(page.locator("#show-processes")).to_be_focused()
+            assert page.locator("#show-processes").evaluate("(e) => getComputedStyle(e).outlineStyle")=="solid", "forced-color keyboard focus missing"
             assert page.locator(".brand").evaluate("(e) => getComputedStyle(e,'::before').maskImage")!="none", "forced-color brand missing"
             page.emulate_media(forced_colors="none", reduced_motion="no-preference")
             # Exercise text enlargement separately from the 320px reflow check.
@@ -356,8 +355,7 @@ def main():
             expect(page.get_by_text("No matching instance found",exact=False)).to_be_visible(timeout=8000)
             page.get_by_role("button",name="Start",exact=True).click()
             def script_done():
-                response=page.request.get(urllib.parse.urljoin(page.url,"/api/processes"),
-                    headers={"Authorization":"Bearer "+url.split("#")[1]},timeout=4000)
+                response=page.request.get(urllib.parse.urljoin(page.url,"/api/processes"),timeout=4000)
                 assert response.ok
                 item=response.json()[0]
                 assert item["phase"]!="failed",f"direct script UI launch failed: {item}"
@@ -432,7 +430,7 @@ def main():
             first_row=page.locator("#processes article").filter(has_text="Ping from UI")
             first_terminal=first_row.locator(".xterm").element_handle()
             first_button=first_row.get_by_role("button",name="Console",exact=True).element_handle()
-            headers={"Authorization":"Bearer "+url.split("#")[1]}
+            headers={}
             settings=page.request.get(urllib.parse.urljoin(page.url,"/api/settings"),headers=headers).json()
             candidate={k:settings[k] for k in ("instance","revision","port","debug","terminal_retention_mib","process")}
             candidate["process"]=[*settings["process"],{**settings["process"][0],"id":uuid.uuid4().hex,"name":"Parallel terminal","args":["-n","120","127.0.0.2"]}]
@@ -465,10 +463,10 @@ def main():
             assert len(terminal_requests)==2
             # Saturate three viewer slots from the same origin. The fourth
             # viewer is refused, while export and ordinary control still work.
-            capacity=page.evaluate("""async ({endpoint,auth})=>{
+            capacity=page.evaluate("""async ({endpoint})=>{
               const abort=new AbortController();
               const signal=AbortSignal.any([abort.signal,AbortSignal.timeout(8000)]);
-              const opts={headers:{Authorization:auth},signal,cache:'no-store'};
+              const opts={signal,cache:'no-store'};
               try{
                 const stream=await fetch(endpoint+'?capacity=third',opts);
                 const [denied,status]=await Promise.all([
@@ -480,7 +478,7 @@ def main():
                 const bytes=(await download.arrayBuffer()).byteLength;
                 return {stream:stream.status,denied:denied.status,control:status.status,export:download.status,bytes:bytes>0};
               }finally{abort.abort();}
-            }""",{"endpoint":"/api/processes/"+settings["process"][0]["id"]+"/console","auth":headers["Authorization"]})
+            }""",{"endpoint":"/api/processes/"+settings["process"][0]["id"]+"/console"})
             assert capacity=={"stream":200,"denied":429,"control":200,"export":200,"bytes":True},capacity
             with page.expect_event("requestfailed",predicate=lambda req:req.url.endswith("/console"),timeout=10000):
                 second_row.get_by_role("button",name="Console",exact=True).click()
@@ -644,7 +642,7 @@ def main():
             # page.wait_for_function requires a synchronous predicate: a
             # Promise resolving to false is still truthy at its first poll
             # (Playwright #29132). Wait on the real HTTP result instead.
-            headers={"Authorization":"Bearer "+url.split("#")[1]}
+            headers={}
             processes=tomllib.loads(path.read_text(encoding="utf-8"))["process"]
             fixture=next(p for p in processes if p["name"]=="Terminal fixture")
             def exited_fixture():
@@ -720,7 +718,7 @@ def main():
             expect(page.locator("#console-terminal .xterm-rows")).to_contain_text("TERMINAL_DONE",timeout=20000)
             # A removed identity with retained data may not silently become a
             # different application via the settings API.
-            headers={"Authorization":"Bearer "+url.split("#")[1]}
+            headers={}
             settings=page.request.get(urllib.parse.urljoin(page.url,"/api/settings"),headers=headers).json()
             candidate={k:settings[k] for k in ("instance","revision","port","debug","terminal_retention_mib","process")}
             candidate["process"]=[{**fixture,"name":"Unrelated application"}]
@@ -842,11 +840,7 @@ def main():
                 try:
                     service_page.on("pageerror",lambda e: errors.append(str(e)))
                     service_page.goto(service_url)
-                    expect(service_page.locator("#login")).to_be_visible()
-                    service_page.locator("#token").fill(service_config["token"])
-                    service_page.get_by_role("button",name="Connect",exact=True).click()
                     expect(service_page.locator("#dashboard")).to_be_visible(timeout=15000)
-                    assert service_page.locator("#token").input_value()=="", "service login field was not cleared"
                     expect(service_page.locator("#quit")).to_be_hidden()
                     expect(service_page.locator("#total")).to_have_text("0")
                     service_page.locator("#theme").select_option("dark")

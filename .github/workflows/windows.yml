@@ -136,7 +136,8 @@ jobs:
           python -m playwright install chromium --only-shell > NUL
       - name: Set up WinApp CLI (pinned Windows x64 archive)
         id: winapp
-        if: ${{ !cancelled() && (env.SCOPE == 'all' || env.SCOPE == 'native') }}
+        # The browser scenario also drives native file pickers.
+        if: ${{ !cancelled() && (env.SCOPE == 'all' || env.SCOPE == 'native' || env.SCOPE == 'browser') }}
         uses: microsoft/setup-WinAppCli@9288bd0729bd3f71e2ed1b9eb247dc91470b824e # v0.3.0
         with:
           version: v0.8.0
@@ -150,7 +151,7 @@ jobs:
       # Verify the original cold native browser launch before service activation
       # exercises the already-installed default browser in the UI scenario.
       - name: Native shell and tray product validation
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.native-preconditions.outcome == 'success' }}
+        if: ${{ !cancelled() && (env.SCOPE == 'all' || env.SCOPE == 'native') && steps.build.outcome == 'success' && steps.native-preconditions.outcome == 'success' }}
         env:
           WINAPP_CLI_TELEMETRY_OPTOUT: '1'
         run: python scripts/native_surfaces.py target/release/process-monitor.exe
@@ -167,7 +168,6 @@ jobs:
           path: |
             desktop-smoke.png
             desktop-dashboard-dark.png
-            desktop-unlock.png
             desktop-empty.png
             desktop-settings.png
             desktop-general.png

@@ -48,23 +48,20 @@ fn http_handler() -> Option<PathBuf> {
 }
 
 fn edge_parameters(url: &str) -> Result<String> {
-    // Desktop launches carry a per-run hex fragment; service launches are
-    // deliberately credential-free. Reject all other endpoint shapes.
+    // The dashboard needs no credential: only the plain loopback endpoint,
+    // optionally with a panel selection, is ever passed to a browser.
     let (port, rest) = url.strip_prefix("http://127.0.0.1:")
         .and_then(|s| s.split_once('/')).context("invalid browser endpoint")?;
     ensure!(!port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
         && port.parse::<u16>().is_ok_and(|p| p != 0), "invalid browser endpoint");
-    if rest.is_empty() { return Ok(format!("--no-first-run \"{url}\"")); }
-    let fragment = rest.strip_prefix('#')
-        .or_else(|| rest.strip_prefix("?view=settings#"))
-        .or_else(|| rest.strip_prefix("?view=diagnostics#"))
-        .context("invalid browser endpoint")?;
-    ensure!(fragment.len() == 64 && fragment.bytes().all(|b| b.is_ascii_hexdigit()),
-        "invalid browser endpoint");
+    ensure!(matches!(rest, "" | "?view=settings" | "?view=diagnostics"), "invalid browser endpoint");
     Ok(format!("--no-first-run \"{url}\""))
 }
 
-pub fn open_browser(url: &str) -> Result<()> {
+pub fn open_browser(endpoint: &str) -> Result<()> {
+    // Internal endpoints carry the instance identity as a fragment; it is not
+    // a browser credential and never leaves the monitor.
+    let url = endpoint.split_once('#').map_or(endpoint, |(url, _)| url);
     let parameters_text = edge_parameters(url)?;
     let verb = wide(OsStr::new("open"));
     // Owner requirement: every explicit Edge launch includes --no-first-run,
@@ -79,9 +76,6 @@ pub fn open_browser(url: &str) -> Result<()> {
         }
         None => (wide(OsStr::new(url)), None),
     };
-    // Never log the argument/URL, which carries a temporary session credential.
-    // Native browser launch (including normal URL association) can expose this
-    // fragment in the browser process command line to the same user.
     let result = unsafe { ShellExecuteW(null_mut(), verb.as_ptr(), target.as_ptr(),
         parameters.as_ref().map_or(std::ptr::null(), |p| p.as_ptr()),
         std::ptr::null(), SW_SHOWNORMAL) };
@@ -95,9 +89,10 @@ mod browser_tests {
 
     #[test]
     fn edge_receives_first_run_switch_and_exact_loopback_url() {
-        let url = format!("http://127.0.0.1:12345/#{}", "ab".repeat(32));
-        assert_eq!(edge_parameters(&url).unwrap(), format!("--no-first-run \"{url}\""));
-        assert_eq!(edge_parameters("http://127.0.0.1:8787/").unwrap(), "--no-first-run \"http://127.0.0.1:8787/\"");
+        let url = "http://127.0.0.1:12345/";
+        assert_eq!(edge_parameters(url).unwrap(), format!("--no-first-run \"{url}\""));
+        assert_eq!(edge_parameters("http://127.0.0.1:8787/?view=settings").unwrap(), "--no-first-run \"http://127.0.0.1:8787/?view=settings\"");
+        assert!(edge_parameters(&format!("{url}#{}", "ab".repeat(32))).is_err());
         assert!(edge_parameters("http://127.0.0.1:8787/?token=secret").is_err());
         assert!(edge_parameters("https://example.org").is_err());
         assert!(edge_parameters(&format!("{url}\" --other")).is_err());
@@ -154,8 +149,8 @@ pub fn choose_startup(login: bool, open_on_start: bool) -> Result<StartupChoice>
     }
     let title = wide(OsStr::new("Process Monitor — choose startup mode"));
     let service_action = match state {
-        ServiceState::Running => "Yes: open the Windows service dashboard (service access token required).",
-        ServiceState::Stopped => "Yes: request starting the Windows service, then open its dashboard (administrator consent and service access token required).",
+        ServiceState::Running => "Yes: open the Windows service dashboard.",
+        ServiceState::Stopped => "Yes: request starting the Windows service, then open its dashboard (administrator consent required).",
         _ => "Yes: open the service dashboard if the service is running; otherwise show its current unavailability.",
     };
     let text = wide(OsStr::new(&format!(

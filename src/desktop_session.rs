@@ -8,7 +8,7 @@ pub struct ExitEvent(OwnedHandle);
 impl ExitEvent {
     fn name(token: &str) -> Result<Vec<u16>> {
         ensure!(token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()), "invalid desktop instance identity");
-        // Never expose the bearer credential as a kernel object name.
+        // Never expose the secret instance identity as a kernel object name.
         // Windows 10's CNG SHA-256 pseudo-handle needs no provider lifetime.
         use windows_sys::Win32::Security::Cryptography::{BCryptHash, BCRYPT_SHA256_ALG_HANDLE};
         let mut digest = [0u8; 32];
@@ -82,12 +82,12 @@ impl DesktopPreferences {
 fn endpoint(url: &str) -> Result<(&str, &str)> {
     let (host, token) = url.strip_prefix("http://").and_then(|s| s.split_once("/#")).context("invalid desktop endpoint")?;
     ensure!(host.strip_prefix("127.0.0.1:").and_then(|s| s.parse::<u16>().ok()).is_some_and(|p| p != 0), "invalid desktop host");
-    ensure!(token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()), "invalid desktop credential");
+    ensure!(token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()), "invalid desktop instance identity");
     Ok((host, token))
 }
 
 // The URL is obtained from the existing verified owner record, never from a
-// command line or arbitrary user input. Use the existing authenticated API.
+// command line or arbitrary user input. Use the existing local API.
 pub fn request_exit(url: &str, stop: bool) -> Result<()> {
     post(url, &format!("/api/quit?stop_managed_on_exit={stop}"))
 }
@@ -104,7 +104,7 @@ pub fn request_attach(url: &str) -> Result<bool> {
 pub fn report_browser_failure(url: &str) -> Result<()> { post(url, "/api/desktop/browser-failure") }
 
 /// Only these two small booleans are needed by the native client. The
-/// endpoint is authenticated and the response is fixed-length, not streamed.
+/// endpoint is the verified owner and the response is fixed-length, not streamed.
 pub fn preferences(url: &str) -> Result<Option<DesktopPreferences>> {
     match owner_preferences(url)? {
         OwnerPreferences::Desktop(value) => Ok(Some(value)),
@@ -139,11 +139,11 @@ fn remaining(deadline: Instant) -> Result<Duration> {
 }
 
 fn request(url: &str, method: &str, path: &str, want_body: bool) -> Result<(u16, Vec<u8>)> {
-    let (host, token) = endpoint(url)?;
+    let (host, _) = endpoint(url)?;
     let address = host.parse().context("invalid desktop address")?;
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut stream = TcpStream::connect_timeout(&address, remaining(deadline)?)?;
-    let req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    let req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     let mut bytes = req.as_bytes();
     while !bytes.is_empty() {
         stream.set_write_timeout(Some(remaining(deadline)?))?;
