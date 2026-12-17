@@ -405,7 +405,7 @@ mod tests {
         candidate.process.push(crate::config::ProcessConfig {
             id: "dedicated-observation".into(), name: "Dedicated observation fixture".into(),
             program: script, runtime: Some(crate::launch::system_directory()?.join(r"WindowsPowerShell\v1.0\powershell.exe")),
-            cwd: cleanup.stage.clone(), args: vec!["-KeepAlive".into()], autostart: true, restart_policy: crate::config::RestartPolicy::Never, allow_multiple_instances: false, env: Default::default(), child: None, action: Vec::new(),
+            cwd: cleanup.stage.clone(), args: vec!["-KeepAlive".into()], autostart: true, restart_policy: crate::config::RestartPolicy::Never, allow_multiple_instances: false, env: Default::default(), child: None, action: Vec::new(), web_url: None,
         });
         let mut inspect = candidate.process[0].clone();
         inspect.id = "dedicated-check".into();

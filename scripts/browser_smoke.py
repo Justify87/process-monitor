@@ -218,11 +218,13 @@ def action_scenario(page,root,path):
     expect(page.locator("#total")).to_have_text("0")
     page.get_by_role("button",name="Add application").click()
     page.locator('[data-key="name"]').fill("Action host")
+    page.locator('[data-key="web_url"]').fill(":8188/ui")
     page.locator('[data-key="program"]').fill(str(system/"PING.EXE"))
     page.locator('[data-key="cwd"]').fill(str(system))
     for argument in ["-n","120","127.0.0.1"]:
         page.get_by_role("button",name="Add argument").click()
         page.locator("[data-arg]").last.fill(argument)
+    page.locator('[data-key="autostart"]').check()
     items=page.locator(".action-item")
     add=page.get_by_role("button",name="Add action",exact=True)
     def configure(index,name,icon,script,gated=False):
@@ -263,6 +265,9 @@ def action_scenario(page,root,path):
     page.get_by_role("button",name="Save application").click()
     host=page.locator("#processes article").filter(has_text="Action host")
     expect(host.get_by_role("heading",name="Action host")).to_be_visible(timeout=10000)
+    expect(host.get_by_role("button",name="Open working folder",exact=True)).to_be_visible()
+    web_link=host.get_by_role("link",name="Open Web UI")
+    expect(web_link).to_be_hidden()
     configured=tomllib.loads(path.read_text(encoding="utf-8"))["process"]
     assert len(configured)==1
     actions=configured[0]["action"]
@@ -346,6 +351,10 @@ def action_scenario(page,root,path):
     # Stopped-app gate: confirmed, then rejected while the application runs.
     host.get_by_role("button",name="Start",exact=True).click()
     expect(phase).to_have_text("Running",timeout=10000)
+    expect(web_link).to_be_visible()
+    expect(web_link).to_have_attribute("href","http://127.0.0.1:8188/ui")
+    expect(web_link).to_have_attribute("target","_blank")
+    expect(web_link).to_have_attribute("rel","noopener noreferrer")
     prompts=[]
     def accept(dialog):
         prompts.append(dialog.message);dialog.accept()
@@ -361,6 +370,7 @@ def action_scenario(page,root,path):
     page.once("dialog",lambda dialog:dialog.accept())
     host.get_by_role("button",name="Stop",exact=True).click()
     expect(host.get_by_role("button",name="Edit",exact=True)).to_be_enabled(timeout=10000)
+    expect(web_link).to_be_hidden()
     # Declining the confirmation sends nothing.
     runs=[]
     def collect_run(req):
@@ -396,6 +406,72 @@ def action_scenario(page,root,path):
     for marker in ("ACTION_OK_MARKER","ACTION_FAIL_MARKER","ACTION_GATED_MARKER","ACTION_WAIT_MARKER"):
         expect(host.locator("[data-console=terminal] .xterm-rows")).not_to_contain_text(marker)
     host.get_by_role("button",name="Console",exact=True).click()
+    host.get_by_role("button",name="Duplicate",exact=True).click()
+    expect(page.locator("#editor-panel")).to_be_visible()
+    expect(page.locator("#editor-heading")).to_have_text("Add application")
+    expect(page.locator('[data-key="name"]')).to_have_value("Action host (Copy)")
+    expect(page.locator('[data-key="web_url"]')).to_have_value(":8188/ui")
+    expect(page.locator('[data-key="autostart"]')).not_to_be_checked()
+    expect(page.locator("#editor-draft")).to_contain_text("Unsaved")
+    page.once("dialog",lambda dialog:dialog.dismiss())
+    page.get_by_role("button",name="Back to applications").click()
+    expect(page.locator("#editor-panel")).to_be_visible()
+    page.get_by_role("button",name="Save application").click()
+    copy_card=page.locator("#processes article").filter(has_text="Action host (Copy)")
+    expect(copy_card.get_by_role("heading",name="Action host (Copy)")).to_be_visible(timeout=10000)
+    expect(page.locator("#total")).to_have_text("2")
+    both=tomllib.loads(path.read_text(encoding="utf-8"))["process"]
+    assert len(both)==2
+    orig,dup=both[0],both[1]
+    assert orig["id"]!=dup["id"] and orig["autostart"] is True and dup["autostart"] is False
+    assert dup["web_url"]==":8188/ui"
+    assert len(dup["action"])==len(orig["action"])
+    dup_action_ids=[a["id"] for a in dup["action"]]
+    assert len(set(dup_action_ids))==len(dup_action_ids)
+    assert set(dup_action_ids).isdisjoint(a["id"] for a in orig["action"])
+    host_card=page.locator("#processes article").filter(has=page.get_by_role("heading",name="Action host",exact=True))
+    host_card.get_by_role("button",name="Start",exact=True).click()
+    expect(host_card.locator(".phase")).to_have_text("Running",timeout=10000)
+    procs=page.request.get(urllib.parse.urljoin(page.url,"/api/processes")).json()
+    orig_pid=next(p["root_pid"] for p in procs if p["id"]==orig["id"])
+    assert orig_pid is not None
+    expect(host_card.get_by_role("button",name="Move Action host up",exact=True)).to_be_disabled()
+    expect(host_card.get_by_role("button",name="Move Action host down",exact=True)).to_be_enabled()
+    expect(copy_card.get_by_role("button",name="Move Action host (Copy) up",exact=True)).to_be_enabled()
+    expect(copy_card.get_by_role("button",name="Move Action host (Copy) down",exact=True)).to_be_disabled()
+    copy_card.get_by_role("button",name="Move Action host (Copy) up",exact=True).focus()
+    page.keyboard.press("Enter")
+    expect(page.locator("#processes article h3")).to_have_text(["Action host (Copy)","Action host"],timeout=10000)
+    expect(copy_card.get_by_role("button",name="Move Action host (Copy) up",exact=True)).to_be_disabled()
+    expect(copy_card.get_by_role("button",name="Move Action host (Copy) down",exact=True)).to_be_focused()
+    expect(host_card.get_by_role("button",name="Move Action host up",exact=True)).to_be_enabled()
+    expect(host_card.get_by_role("button",name="Move Action host down",exact=True)).to_be_disabled()
+    expect(host_card.locator(".phase")).to_have_text("Running")
+    reordered_toml=tomllib.loads(path.read_text(encoding="utf-8"))["process"]
+    assert [p["id"] for p in reordered_toml]==[dup["id"],orig["id"]],reordered_toml
+    procs=page.request.get(urllib.parse.urljoin(page.url,"/api/processes")).json()
+    assert [p["id"] for p in procs]==[dup["id"],orig["id"]],procs
+    orig_snap=next(p for p in procs if p["id"]==orig["id"])
+    assert orig_snap["phase"]=="running" and orig_snap["root_pid"]==orig_pid,orig_snap
+    settings=page.request.get(urllib.parse.urljoin(page.url,"/api/settings")).json()
+    candidate={k:settings[k] for k in ("instance","revision","port","network_access","debug","terminal_retention_mib","open_dashboard_on_launch","stop_managed_on_exit","process")}
+    bumped=page.request.put(urllib.parse.urljoin(page.url,"/api/settings"),data=candidate)
+    assert bumped.ok, bumped.text()
+    with page.expect_response(lambda r:r.request.method=="PUT" and r.url.endswith("/api/settings")) as conflict:
+        copy_card.get_by_role("button",name="Move Action host (Copy) down",exact=True).click()
+    assert conflict.value.status==409
+    expect(page.locator("#message")).to_contain_text("Settings changed")
+    page.reload()
+    expect(page.locator("#processes article h3")).to_have_text(["Action host (Copy)","Action host"],timeout=10000)
+    copy_card.get_by_role("button",name="Move Action host (Copy) down",exact=True).click()
+    expect(page.locator("#processes article h3")).to_have_text(["Action host","Action host (Copy)"],timeout=10000)
+    expect(host_card.locator(".phase")).to_have_text("Running")
+    page.once("dialog",lambda dialog:dialog.accept())
+    host_card.get_by_role("button",name="Stop",exact=True).click()
+    expect(host_card.get_by_role("button",name="Edit",exact=True)).to_be_enabled(timeout=10000)
+    page.once("dialog",lambda dialog:dialog.accept())
+    copy_card.get_by_role("button",name="Remove",exact=True).click()
+    expect(page.locator("#total")).to_have_text("1",timeout=10000)
     page.once("dialog",lambda dialog:dialog.accept())
     host.get_by_role("button",name="Remove",exact=True).click()
     expect(page.locator("#total")).to_have_text("0",timeout=10000)
@@ -1063,7 +1139,15 @@ def main():
                     expect(service_page.get_by_role("button",name="Browse folder…")).to_have_count(0)
                     expect(service_page.get_by_role("button",name="Browse interpreter…")).to_have_count(0)
                     expect(service_page.get_by_role("button",name="Find installed interpreters")).to_have_count(0)
-                    service_page.get_by_role("button",name="Back to applications").click()
+                    service_page.locator('[data-key="name"]').fill("Service card check")
+                    service_page.locator('[data-key="program"]').fill(str(system/"PING.EXE"))
+                    service_page.locator('[data-key="cwd"]').fill(str(system))
+                    service_page.get_by_role("button",name="Save application").click()
+                    expect(service_page.get_by_role("heading",name="Service card check")).to_be_visible(timeout=10000)
+                    expect(service_page.get_by_role("button",name="Open working folder")).to_have_count(0)
+                    service_page.once("dialog",lambda dialog:dialog.accept())
+                    service_page.get_by_role("button",name="Remove",exact=True).click()
+                    expect(service_page.locator("#total")).to_have_text("0",timeout=10000)
                     service_page.get_by_role("button",name="Settings",exact=True).click()
                     expect(service_page.locator("#startup-settings")).to_be_hidden()
                     expect(service_page.locator("#manual-launch-setting")).to_be_hidden()

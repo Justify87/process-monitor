@@ -745,6 +745,27 @@ async fn open_data(State(app): State<Shared>) -> Response {
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
+fn resolve_process_folder(mode: Mode, shutdown: bool, state: Option<&SettingsState>, id: &str) -> std::result::Result<PathBuf, StatusCode> {
+    if !mode.desktop() { return Err(StatusCode::NOT_FOUND); }
+    if shutdown { return Err(StatusCode::SERVICE_UNAVAILABLE); }
+    let state = state.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let entry = state.entries.iter().find(|e| e.id() == id).ok_or(StatusCode::NOT_FOUND)?;
+    Ok(entry.config().cwd.clone())
+}
+async fn open_process_folder(State(app): State<Shared>, RoutePath(id): RoutePath<String>) -> Response {
+    let folder = {
+        let Ok(guard) = app.state.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
+        match resolve_process_folder(app.mode, *app.shutdown.borrow(), guard.as_ref(), &id) {
+            Ok(folder) => folder,
+            Err(status) => return status.into_response(),
+        }
+    };
+    match tokio::task::spawn_blocking(move || crate::desktop::open_folder(&folder, "Working directory")).await {
+        Ok(Ok(())) => Json(true).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
 async fn diagnostic_log(State(app): State<Shared>) -> Response {
     tail_log(&app.config_path.with_file_name("monitor.log"))
 }
@@ -802,7 +823,7 @@ async fn launch_preview(State(app): State<Shared>, Json(query): Json<PreviewQuer
     let cwd = query.program.parent().map(Path::to_path_buf).unwrap_or_default();
     let config = ProcessConfig { id: "preview".into(), name: "preview".into(), program: query.program, runtime: query.runtime,
         cwd, args: Vec::new(), autostart: false, restart_policy: Default::default(), allow_multiple_instances: false,
-        env: Default::default(), child: None, action: Vec::new() };
+        env: Default::default(), child: None, action: Vec::new(), web_url: None };
     match crate::launch::resolve(&config, service) {
         Ok(launch) => Json(LaunchPreview { executable: launch.executable, command_line: launch.command_line }).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(),
@@ -1031,6 +1052,7 @@ pub async fn run(config_path: &Path, stop: tokio::sync::watch::Sender<bool>, shu
         .route("/api/desktop/browser-failure", post(report_browser_failure))
         .route("/api/quit", post(quit))
         .route("/api/processes/{id}/refresh", post(refresh_identity))
+        .route("/api/processes/{id}/open-folder", post(open_process_folder))
         .route("/api/processes/{id}/child-candidates", post(child_candidates))
         .route("/api/processes/{id}/actions/{action_id}/run", post(run_action))
         .route("/api/processes/{id}/actions/{action_id}/stop", post(stop_action))
@@ -1245,6 +1267,103 @@ cwd = 'C:\Apps'
         assert!(service_actions_unchanged(&old, &[app("a", one), app("c", one)]).is_err());
         let mut edited = app("a", one); edited.action[0].name = "Upgrade".into();
         assert!(service_actions_unchanged(&old, &[edited]).is_err());
+    }
+    #[test]
+    fn resolve_process_folder_enforces_desktop_mode_shutdown_and_known_id() {
+        let root = std::env::temp_dir().join(format!("pm-web-folder-{}", crate::config::random_token().unwrap()));
+        let history = crate::history::History::open_limits(root.clone(), 32, 2);
+        let process: ProcessConfig = toml::from_str(r#"id = "app-1"
+name = "Test"
+program = 'C:\Apps\test.exe'
+cwd = 'C:\Apps'"#).unwrap();
+        let expected_cwd = process.cwd.clone();
+        let config = Config {
+            port: 8787,
+            network_access: false,
+            _legacy_token: None,
+            debug: false,
+            open_dashboard_on_launch: false,
+            stop_managed_on_exit: false,
+            terminal_retention_mib: 256,
+            process: vec![process.clone()],
+        };
+        let state = SettingsState {
+            config,
+            revision: 1,
+            instance: "inst-1".into(),
+            entries: vec![Entry::new(process, history.clone())],
+            reservations: Arc::new(Reservations::default()),
+        };
+
+        assert_eq!(resolve_process_folder(Mode::Service, false, Some(&state), "app-1"), Err(StatusCode::NOT_FOUND));
+        assert_eq!(resolve_process_folder(Mode::Foreground, false, Some(&state), "app-1"), Err(StatusCode::NOT_FOUND));
+        assert_eq!(resolve_process_folder(Mode::Desktop { separate: false }, true, Some(&state), "app-1"), Err(StatusCode::SERVICE_UNAVAILABLE));
+        assert_eq!(resolve_process_folder(Mode::Desktop { separate: false }, false, None, "app-1"), Err(StatusCode::SERVICE_UNAVAILABLE));
+        assert_eq!(resolve_process_folder(Mode::Desktop { separate: false }, false, Some(&state), "missing"), Err(StatusCode::NOT_FOUND));
+        assert_eq!(resolve_process_folder(Mode::Desktop { separate: false }, false, Some(&state), "app-1"), Ok(expected_cwd.clone()));
+        assert_eq!(resolve_process_folder(Mode::Desktop { separate: true }, false, Some(&state), "app-1"), Ok(expected_cwd));
+
+        drop(state);
+        drop(history);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn reordering_applications_preserves_running_entries_and_updates_snapshot_order() {
+        let root = std::env::temp_dir().join(format!("pm-web-reorder-{}", crate::config::random_token().unwrap()));
+        std::fs::create_dir_all(&root).unwrap();
+        let config_path = root.join("config.toml");
+        let history = crate::history::History::open_limits(root.clone(), 32, 2);
+        let app1: ProcessConfig = toml::from_str(r#"id = "app-1"
+name = "First"
+program = 'C:\Apps\first.exe'
+cwd = 'C:\Apps'
+autostart = true"#).unwrap();
+        let app2: ProcessConfig = toml::from_str(r#"id = "app-2"
+name = "Second"
+program = 'C:\Apps\second.exe'
+cwd = 'C:\Apps'
+autostart = false"#).unwrap();
+        let entry1 = Entry::new(app1.clone(), history.clone());
+        assert!(!entry1.editable());
+        let rx1 = entry1.terminal();
+        let entry2 = Entry::new(app2.clone(), history.clone());
+        assert!(entry2.editable());
+        let config = Config {
+            port: 8787,
+            network_access: false,
+            _legacy_token: None,
+            debug: false,
+            open_dashboard_on_launch: false,
+            stop_managed_on_exit: false,
+            terminal_retention_mib: 256,
+            process: vec![app1.clone(), app2.clone()],
+        };
+        let mut state = SettingsState {
+            config: config.clone(),
+            revision: 1,
+            instance: "inst-1".into(),
+            entries: vec![entry1, entry2],
+            reservations: Arc::new(Reservations::default()),
+        };
+
+        let candidate = Config { process: vec![app2.clone(), app1.clone()], ..config };
+        apply_settings(&mut state, candidate, &config_path, &history, Mode::Desktop { separate: false }, HashMap::new()).unwrap();
+
+        assert_eq!(state.revision, 2);
+        assert!(state.config.process == vec![app2.clone(), app1.clone()]);
+        assert_eq!(state.entries.iter().map(Entry::id).collect::<Vec<_>>(), vec!["app-2", "app-1"]);
+        assert!(!state.entries[1].editable());
+        assert!(rx1.same_channel(&state.entries[1].terminal()));
+        let snapshots: Vec<_> = state.entries.iter().map(|e| serde_json::to_value(e.snapshot()).unwrap()).collect();
+        assert_eq!(snapshots.iter().map(|s| s["id"].as_str().unwrap()).collect::<Vec<_>>(), vec!["app-2", "app-1"]);
+        assert_eq!(snapshots[1]["phase"], "restart_wait");
+        let on_disk = Config::load(&config_path).unwrap();
+        assert!(on_disk.process == vec![app2, app1]);
+
+        drop(rx1);
+        drop(state);
+        drop(history);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
 

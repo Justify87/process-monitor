@@ -100,14 +100,42 @@ mod browser_tests {
     }
 }
 
-pub fn open_data_folder(folder: &Path) -> Result<()> {
-    ensure!(folder.is_absolute() && folder.is_dir(), "Monitor data directory is unavailable");
+pub fn open_folder(folder: &Path, label: &str) -> Result<()> {
+    ensure!(folder.is_absolute() && folder.is_dir(), "{label} is unavailable");
     let verb = wide(OsStr::new("open"));
     let folder = wide(folder.as_os_str());
     let result = unsafe { ShellExecuteW(null_mut(), verb.as_ptr(), folder.as_ptr(),
         std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
-    ensure!(result as isize > 32, "Windows could not open the monitor data folder (code {})", result as isize);
+    ensure!(result as isize > 32, "Windows could not open the {} (code {})", label.to_ascii_lowercase(), result as isize);
     Ok(())
+}
+
+pub fn open_data_folder(folder: &Path) -> Result<()> {
+    open_folder(folder, "Monitor data directory")
+}
+
+#[cfg(test)]
+mod folder_tests {
+    use super::*;
+
+    #[test]
+    fn open_folder_rejects_relative_missing_and_file_paths() {
+        let relative = open_folder(Path::new("relative/dir"), "Working directory").unwrap_err();
+        assert_eq!(relative.to_string(), "Working directory is unavailable");
+
+        let root = std::env::temp_dir().join(format!("pm-open-folder-{}", crate::config::random_token().unwrap()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let missing = open_folder(&root.join("missing"), "Working directory").unwrap_err();
+        assert_eq!(missing.to_string(), "Working directory is unavailable");
+
+        let file = root.join("file.txt");
+        std::fs::write(&file, b"ok").unwrap();
+        let file_err = open_folder(&file, "Working directory").unwrap_err();
+        assert_eq!(file_err.to_string(), "Working directory is unavailable");
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
 
 pub fn show_error(error: &str) {
