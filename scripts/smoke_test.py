@@ -234,6 +234,20 @@ sys.exit(23)
     subprocess.run([sys.executable,"-m","venv","--without-pip",str(venv)],check=True,timeout=30)
     ps_candidates=[("ps51",system/"WindowsPowerShell"/"v1.0"/"powershell.exe"),
                    ("ps7",Path(os.environ["ProgramFiles"])/"PowerShell"/"7"/"pwsh.exe")]
+    # The first Windows PowerShell start on a fresh runner pays one-time .NET
+    # Framework and module-cache initialisation (measured 3-9 s, once >15 s);
+    # later starts take under 1 s. That cost belongs to the runner image, not
+    # to the resolver: pay it once here, untimed, so the 15 s probe bound stays
+    # a hang detector for the monitored launch path.
+    for label,program in ps_candidates:
+        check(program.is_file(),f"ULR native probe interpreter unavailable: {program}")
+        warm=root/("warm-"+label+".json")
+        started=time.monotonic()
+        primed=subprocess.run([str(program),"-NoProfile","-NonInteractive","-File",str(ps_script)],
+            env={**os.environ,"PM_ULR_RESULT":str(warm)},capture_output=True,timeout=120)
+        print(f"ULR interpreter warm-up: {label} {time.monotonic()-started:.2f} s, exit {primed.returncode}",flush=True)
+        check(primed.returncode==23 and warm.is_file(),
+              f"{label} warm-up failed: {primed.stdout[-2000:]!r} {primed.stderr[-2000:]!r}")
     basic=["plain","two words","雪"]
     edge=["","a\"b","trailing\\","-Literal"]
     probes=[]
