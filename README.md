@@ -66,7 +66,9 @@ By default, the dashboard is only reachable on this PC (http://127.0.0.1). To op
 > [!WARNING]
 > There is no sign-in. Every device that can reach this port has full control of Process Monitor, including adding and starting applications. Only enable network access on networks you trust and never expose the port to the internet.
 
-Links from other websites cannot control the dashboard: requests from foreign websites and from unknown host names are rejected. A separate desktop session (see below) always stays local. Disable the setting and restart to return to local-only access.
+Links from other websites cannot control the dashboard: requests from foreign websites and from unknown host names are rejected. A separate desktop session (see below) always stays local. Disable the setting and restart to return to local-only access. Network access uses IPv4 only. MagicDNS names are matched against the Windows computer name; if the machine has a different name in Tailscale, use its 100.x address.
+
+Earlier versions protected the dashboard with a sign-in token. That sign-in has been removed: an old `token` entry in the configuration is ignored and dropped on the next save, and old dashboard links containing a token simply open the dashboard.
 
 ## Windows service
 
@@ -90,7 +92,7 @@ Desktop applications and credentials are not copied to the service. Setup starts
 | Application fails to start | Check its path, working directory, interpreter and arguments; open **Console** and **Diagnostics**. |
 | Start blocked as already running | Stop the other instance, or enable **Allow multiple instances** if copies are intended, then start again. |
 | Need configuration or logs | See **Settings** for the data location or **Diagnostics → Open data folder** in desktop mode (normally %LOCALAPPDATA%\ProcessMonitor). |
-| Other devices cannot connect | Check that network access is enabled and active in **Settings** and that the other device is in the same network or Tailscale network. If Windows' firewall prompt was declined, allow Process Monitor under **Windows Defender Firewall → Allow an app through the firewall**. |
+| Other devices cannot connect | Check that network access is enabled and active in **Settings**, that you use one of the addresses listed there, and that the other device is in the same network or Tailscale network. If Windows' firewall prompt was declined, allow Process Monitor under **Windows Defender Firewall → Allow an app through the firewall**. |
 | Need a different port | Change it in **Settings**, then restart. Desktop ports are automatic by default; services require a fixed port. |
 | Updating or removing the desktop app | Exit first. Replace the EXE at the same path, or disable sign-in startup before deleting it. |
 
@@ -107,6 +109,8 @@ cargo test --locked
 cargo build --release --locked
 ~~~
 
-[Development rules](AGENTS.md) · [Product contract](.project/PRODUCT.md) · [Design contract](DESIGN.md) · [Release guide](docs/RELEASING.md) · [Windows CI](https://github.com/Justify87/process-monitor/actions/workflows/windows.yml)
+Pull requests start as drafts. The full [Windows validation](https://github.com/Justify87/process-monitor/actions/workflows/windows.yml) runs when a pull request is ready for review (opened as ready or switched from draft) and on every push to `main`. During development, run it manually on your branch and narrow it with the `scope` and `test_filter` inputs to the step or test that failed; run the full suite once at the end. Smoke and screenshot outputs are written to the repository root, ignored by Git and uploaded only as CI artifacts. Releases are published only through the Release workflow, never by merging.
+
+[Development rules](AGENTS.md) · [Product contract](.project/PRODUCT.md) · [Design contract](DESIGN.md) · [Decisions](.project/DECISIONS.md) · [CI & PR workflow](.project/WORKFLOWS.md) · [Release guide](docs/RELEASING.md)
 
 [MIT license](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.txt)
