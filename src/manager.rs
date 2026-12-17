@@ -29,9 +29,9 @@ enum Phase { Stopped, Starting, Running, Stopping, RestartWait, Exited, Failed, 
 
 const MAX_LIFECYCLE_WORKERS: usize = 16;
 static LIFECYCLE_WORKERS: AtomicUsize = AtomicUsize::new(0);
-struct LifecyclePermit;
+pub(crate) struct LifecyclePermit;
 impl LifecyclePermit {
-    fn acquire() -> Option<Self> {
+    pub(crate) fn acquire() -> Option<Self> {
         LIFECYCLE_WORKERS.try_update(Ordering::AcqRel, Ordering::Acquire,
             |n| (n < MAX_LIFECYCLE_WORKERS).then_some(n + 1)).ok().map(|_| Self)
     }
@@ -154,7 +154,15 @@ pub struct Snapshot {
     profile_editable: bool,
     identity: Option<crate::observation::Evidence>,
     allow_multiple_instances: bool,
+    /// Last configured-action run; omitted in service mode, where actions
+    /// are unavailable. Independent of `phase`, `last_exit` and `retries`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    action: Option<crate::action::Status>,
 }
+
+/// Rejection of an action request; never changes the application state.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ActionError { NotFound, Unavailable(String), Conflict(String) }
 
 pub struct Entry {
     config: ProcessConfig,
@@ -177,12 +185,13 @@ pub struct Entry {
     service: bool,
     identity: Option<crate::observation::Evidence>,
     inspection: u64,
+    run: Option<crate::action::Run>,
 }
 
 impl Entry {
     pub fn new(config: ProcessConfig, history: Arc<crate::history::History>) -> Self {
         let desired = config.autostart;
-        let mut e = Self { config, history, output:crate::terminal::output(), job:None, worker:None, reservations:Arc::new(Reservations::default()), phase:Phase::Stopped, started:None, pending:None, desired, stopping:false, retries:0, exit:None, error:None, observation_error:None, active:Some(0), pid:None, service:false, identity:None, inspection:0 };
+        let mut e = Self { config, history, output:crate::terminal::output(), job:None, worker:None, reservations:Arc::new(Reservations::default()), phase:Phase::Stopped, started:None, pending:None, desired, stopping:false, retries:0, exit:None, error:None, observation_error:None, active:Some(0), pid:None, service:false, identity:None, inspection:0, run:None };
         if desired { e.pending = Some(Instant::now()); e.phase = Phase::RestartWait; }
         e
     }
@@ -195,8 +204,46 @@ impl Entry {
     pub fn terminal(&self) -> tokio::sync::watch::Receiver<crate::terminal::OutputState> {
         self.output.subscribe()
     }
+    /// Application console plus the last action run's own terminal.
+    pub fn terminal_outputs(&self) -> Vec<tokio::sync::watch::Receiver<crate::terminal::OutputState>> {
+        std::iter::once(self.terminal()).chain(self.run.as_ref().map(crate::action::Run::terminal)).collect()
+    }
     pub fn config(&self) -> &ProcessConfig { &self.config }
     pub fn editable(&self) -> bool { !self.has_job() && self.pending.is_none() }
+    pub fn action_active(&self) -> bool { self.run.as_ref().is_some_and(crate::action::Run::active) }
+    /// No application generation, queued start or action run in flight.
+    pub fn idle(&self) -> bool { self.editable() && !self.action_active() }
+    pub fn has_workload(&self) -> bool { self.has_job() || self.action_active() }
+    /// Supervisor stop-all: the application and its action run.
+    pub fn stop_all(&mut self) {
+        let _ = self.action("stop");
+        if self.action_active() { if let Some(run) = &mut self.run { let _ = run.stop(); } }
+    }
+    /// Run a configured action by ID only. At most one action per
+    /// application; `requires_app_stopped` is checked, never enforced by
+    /// stopping the application.
+    pub fn run_action(&mut self, action_id: &str) -> Result<(), ActionError> {
+        if self.service { return Err(ActionError::Unavailable("Application actions are available only in desktop or foreground mode.".into())); }
+        self.observe();
+        let action = self.config.action.iter().find(|a| a.id == action_id).ok_or(ActionError::NotFound)?;
+        if let Some(run) = self.run.as_ref().filter(|r| r.active()) {
+            return Err(ActionError::Conflict(format!("{} is already running for {}. Wait for it to finish or stop it.", run.status().name, self.config.name)));
+        }
+        if action.requires_app_stopped && !self.editable() {
+            return Err(ActionError::Conflict(format!("{} requires {} to be stopped. Stop the application first; it is not stopped automatically.", action.name, self.config.name)));
+        }
+        tracing::info!(process = %self.config.id, action = %action.id, "action run requested");
+        self.run = Some(crate::action::Run::start(&self.config, action, &self.history, self.service).map_err(ActionError::Conflict)?);
+        Ok(())
+    }
+    pub fn stop_action(&mut self, action_id: &str) -> Result<(), ActionError> {
+        if self.service { return Err(ActionError::Unavailable("Application actions are available only in desktop or foreground mode.".into())); }
+        let action = self.config.action.iter().find(|a| a.id == action_id).ok_or(ActionError::NotFound)?;
+        match self.run.as_mut().filter(|r| r.id() == action_id) {
+            Some(run) => run.stop().map_err(ActionError::Conflict),
+            None => Err(ActionError::Conflict(format!("{} is not running", action.name))),
+        }
+    }
     pub fn generation(&self) -> u64 { self.output.borrow().generation }
     pub(crate) fn begin_inspection(&mut self) -> Option<(ProcessConfig, u64)> {
         if !self.editable() { return None; }
@@ -379,6 +426,7 @@ impl Entry {
     }
     // Observation collects completed native work, but never launches a process.
     pub fn observe(&mut self) {
+        if let Some(run) = &mut self.run { run.poll(); }
         let now = Instant::now();
         if self.worker.as_ref().is_some_and(|w| !w.finished()) { return; }
         if let Some(worker) = self.worker.take() {
@@ -517,8 +565,9 @@ impl Entry {
             root_pid:self.pid, active_processes:self.active,
             uptime_seconds:self.started.map(|s| s.elapsed().as_secs()),
             last_exit:self.exit, error:self.observation_error.clone().or_else(|| self.error.clone()), restart_policy:self.config.restart_policy,
-            retries:self.retries, editable:self.editable(), profile_editable:self.profile_editable(), identity:self.identity.clone(),
+            retries:self.retries, editable:self.idle(), profile_editable:self.profile_editable() && !self.action_active(), identity:self.identity.clone(),
             allow_multiple_instances:self.config.allow_multiple_instances,
+            action:if self.service { None } else { self.run.as_ref().map(crate::action::Run::status) },
         }
     }
 }
@@ -724,6 +773,157 @@ mod tests {
         println!("stalled recorder: first readiness={first_elapsed:?}, unrelated readiness={elapsed:?}, live_bytes={}, held={held:?}, independent cleanup={independent_stop:?}, both generations finalized={finalized:?}", captured.len());
         drop(stalled); drop(other); drop(history);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+    fn remove_dir(dir: &std::path::Path) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match std::fs::remove_dir_all(dir) {
+                Ok(()) => break,
+                Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) && Instant::now() < deadline =>
+                    thread::sleep(Duration::from_millis(50)),
+                Err(e) => panic!("test directory cleanup failed: {e}"),
+            }
+        }
+    }
+    // Real BAT actions under a temp dir; the application is a PING.EXE that
+    // only some tests start.
+    fn action_fixture(prefix: &str) -> (PathBuf, Entry) {
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", crate::config::random_token().unwrap()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        std::fs::write(dir.join("ok.cmd"), "@echo off\r\necho action-ok\r\nexit /b 0\r\n").unwrap();
+        std::fs::write(dir.join("fail.cmd"), "@echo off\r\necho action-fail\r\nexit /b 3\r\n").unwrap();
+        std::fs::write(dir.join("wait.cmd"), format!("@echo off\r\n\"{}\" -n 30 127.0.0.1 >nul\r\n", system.join("PING.EXE").display())).unwrap();
+        let action = |id: &str, file: &str, requires_app_stopped: bool| crate::config::ActionConfig {
+            id: id.into(), name: format!("Action {id}"), icon: "tool".into(), program: dir.join(file), runtime: None,
+            cwd: dir.clone(), args: vec![], requires_app_stopped, confirm_before_run: false };
+        let config = ProcessConfig { id: "action-app".into(), name: "Action app".into(), program: system.join("PING.EXE"), runtime: None,
+            cwd: system, args: vec!["-n".into(), "60".into(), "127.0.0.1".into()], autostart: false,
+            restart_policy: RestartPolicy::Never, allow_multiple_instances: false, env: Default::default(), child: None,
+            action: vec![action("ok", "ok.cmd", false), action("fail", "fail.cmd", false), action("wait", "wait.cmd", false), action("gated", "ok.cmd", true)] };
+        let history = crate::history::History::open(dir.join("terminal-history"), 256);
+        (dir, Entry::new_idle(config, history))
+    }
+    fn finish_action(e: &mut Entry) -> crate::action::Status {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while e.action_active() && Instant::now() < deadline {
+            e.observe();
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!e.action_active(), "action did not finish");
+        e.snapshot().action.expect("action status")
+    }
+    fn assert_app_untouched(e: &Entry) {
+        assert_eq!(e.phase, Phase::Stopped);
+        assert!(!e.has_job() && e.pending.is_none() && !e.desired);
+        assert!(e.exit.is_none() && e.error.is_none() && e.retries == 0);
+        assert!(e.output.borrow().session_id.is_none(), "application console must not carry an action session");
+    }
+    #[test]
+    fn action_runs_in_own_session_and_reports_its_own_result() {
+        let (dir, mut e) = action_fixture("pm-action-run");
+        e.run_action("ok").unwrap();
+        let ok = finish_action(&mut e);
+        assert_eq!((ok.id.as_str(), ok.state, ok.exit_code), ("ok", crate::action::State::Succeeded, Some(0)), "{:?}", ok.error);
+        assert!(ok.finished_ms.is_some_and(|f| f >= ok.started_ms));
+        let session = ok.session.clone().expect("action session");
+        let meta = e.history.sessions().into_iter().find(|s| s.id == session).expect("retained action session");
+        assert_eq!((meta.app_id.as_str(), meta.app_name.as_str()), ("action-app", "Action app"));
+        assert_eq!((meta.action_id.as_deref(), meta.action_name.as_deref()), (Some("ok"), Some("Action ok")));
+        assert_ne!(meta.recording, crate::history::Recording::Recording);
+        let text = std::fs::read(e.history.path(&session)).unwrap();
+        assert!(text.windows(9).any(|w| w == b"action-ok"), "action output not retained");
+        assert_app_untouched(&e);
+        // A nonzero action exit is the action's failure only.
+        e.run_action("fail").unwrap();
+        let failed = finish_action(&mut e);
+        assert_eq!((failed.state, failed.exit_code), (crate::action::State::Failed, Some(3)));
+        assert_ne!(failed.session, Some(session));
+        assert_app_untouched(&e);
+        assert_eq!(e.history.sessions().iter().filter(|s| s.action_id.is_some()).count(), 2);
+        // IDs are the only authority.
+        assert_eq!(e.run_action("missing"), Err(ActionError::NotFound));
+        assert_eq!(e.run_action("Bad ID"), Err(ActionError::NotFound));
+        assert_eq!(e.stop_action("missing"), Err(ActionError::NotFound));
+        assert_eq!(e.snapshot().action.unwrap().id, "fail");
+        assert_app_untouched(&e);
+        // Action definitions are not a running-profile change.
+        let mut changed = e.config().clone();
+        changed.action.pop();
+        assert!(!Entry::profile_only(e.config(), &changed));
+        drop(e);
+        remove_dir(&dir);
+    }
+    #[test]
+    fn duplicate_action_is_rejected_and_stop_ends_the_owned_tree() {
+        let (dir, mut e) = action_fixture("pm-action-dup");
+        e.run_action("wait").unwrap();
+        assert!(e.action_active() && !e.idle() && e.has_workload() && e.editable());
+        for other in ["wait", "ok"] {
+            assert!(matches!(e.run_action(other), Err(ActionError::Conflict(_))), "{other}");
+        }
+        assert_eq!(e.snapshot().action.unwrap().id, "wait");
+        assert!(matches!(e.stop_action("ok"), Err(ActionError::Conflict(_))));
+        e.stop_action("wait").unwrap();
+        let stopped = finish_action(&mut e);
+        assert_eq!((stopped.id.as_str(), stopped.state), ("wait", crate::action::State::Stopped));
+        assert!(e.idle() && !e.has_workload());
+        assert!(matches!(e.stop_action("wait"), Err(ActionError::Conflict(_))));
+        assert_app_untouched(&e);
+        drop(e);
+        remove_dir(&dir);
+    }
+    #[test]
+    fn requires_app_stopped_rejects_running_or_queued_app_without_changing_it() {
+        let (dir, mut e) = action_fixture("pm-action-gate");
+        // Queued start: rejected, the queue and intent are untouched.
+        let due = Instant::now() + Duration::from_secs(3600);
+        e.desired = true;
+        e.pending = Some(due);
+        e.phase = Phase::RestartWait;
+        assert!(matches!(e.run_action("gated"), Err(ActionError::Conflict(_))));
+        assert!(e.desired && e.pending == Some(due) && e.phase == Phase::RestartWait && e.run.is_none());
+        e.action("stop").unwrap();
+        e.action("start").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while e.phase != Phase::Running && Instant::now() < deadline {
+            e.observe();
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(e.phase, Phase::Running);
+        let pid = e.pid;
+        let generation = e.generation();
+        assert!(matches!(e.run_action("gated"), Err(ActionError::Conflict(_))));
+        e.observe();
+        assert!(e.phase == Phase::Running && e.pid == pid && e.generation() == generation && e.desired && e.run.is_none());
+        // Never stopped automatically; once the user stops it, the gate opens.
+        e.action("stop").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while e.has_job() && Instant::now() < deadline {
+            e.observe();
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(e.phase, Phase::Stopped);
+        e.run_action("gated").unwrap();
+        let gated = finish_action(&mut e);
+        assert_eq!((gated.state, gated.exit_code), (crate::action::State::Succeeded, Some(0)));
+        assert_eq!(e.phase, Phase::Stopped);
+        assert_eq!(e.generation(), generation);
+        drop(e);
+        remove_dir(&dir);
+    }
+    #[test]
+    fn service_mode_rejects_actions_and_omits_status() {
+        let (dir, e) = action_fixture("pm-action-service");
+        let mut e = e.for_service(true);
+        assert!(matches!(e.run_action("ok"), Err(ActionError::Unavailable(_))));
+        assert!(matches!(e.stop_action("ok"), Err(ActionError::Unavailable(_))));
+        assert!(e.run.is_none() && e.history.sessions().is_empty());
+        let json = serde_json::to_value(e.snapshot()).unwrap();
+        assert!(json.get("action").is_none());
+        assert_app_untouched(&e);
+        drop(e);
+        remove_dir(&dir);
     }
     #[test]
     fn restart_policy_distinguishes_exit_unknown_transient_and_stop() {

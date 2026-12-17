@@ -181,7 +181,7 @@ impl Job {
         let (env_ptr, env_flag) = env.as_ref().map_or((null(), 0), |block| (block.as_ptr().cast::<c_void>(), CREATE_UNICODE_ENVIRONMENT));
         let handle = kill_on_close_job()?;
 
-        let mut terminal = Terminal::new(history, &p.id, &p.name, updates)?;
+        let mut terminal = Terminal::new(history, &p.id, &p.name, p.action.as_ref().map(|(id, name)| (id.as_str(), name.as_str())), updates)?;
         let mut job_handles = [handle.as_raw_handle()];
         let attrs = Attributes::new()?;
         attrs.set_handles(JOB_LIST, &mut job_handles).context("atomic job assignment requires Windows 10+")?;

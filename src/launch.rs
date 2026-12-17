@@ -94,8 +94,12 @@ pub(crate) struct ResolvedLaunch {
     pub(crate) protected_script: bool,
     pub(crate) allow_multiple_instances: bool,
     pub(crate) child: Option<crate::config::ChildIdentity>,
+    /// Managed (parent) application; owns the terminal-history identity.
     pub(crate) id: String,
     pub(crate) name: String,
+    /// Configured action (ID, name) for a one-shot action run; None for the
+    /// managed application itself.
+    pub(crate) action: Option<(String, String)>,
 }
 
 // Standard Windows CRT argument quoting, including trailing backslashes.
@@ -127,9 +131,10 @@ pub(crate) fn admit(p: &ResolvedLaunch, service: bool) -> Result<Vec<crate::serv
     // Protected mode must reject UNC, reparse and unsafe paths BEFORE any
     // ordinary filesystem availability query against user-provided paths.
     if service { return crate::service_security::workload(p); }
-    ensure!(p.target.is_file(), "{}: application file not found or inaccessible", p.name);
-    ensure!(p.executable.is_file(), "{}: runtime executable not found or inaccessible", p.name);
-    ensure!(p.cwd.is_dir(), "{}: working directory not found or inaccessible", p.name);
+    let name = p.action.as_ref().map_or(&p.name, |(_, name)| name);
+    ensure!(p.target.is_file(), "{name}: application file not found or inaccessible");
+    ensure!(p.executable.is_file(), "{name}: runtime executable not found or inaccessible");
+    ensure!(p.cwd.is_dir(), "{name}: working directory not found or inaccessible");
     Ok(Vec::new())
 }
 
@@ -192,7 +197,20 @@ pub(crate) fn resolve(p: &ProcessConfig, service: bool) -> Result<ResolvedLaunch
         env
     } else { p.env.clone() };
     Ok(ResolvedLaunch { kind, target: p.program.clone(), args: p.args.clone(), executable, command_line, cwd: p.cwd.clone(), env, protected_script,
-        allow_multiple_instances: p.allow_multiple_instances, child: p.child.clone(), id: p.id.clone(), name: p.name.clone() })
+        allow_multiple_instances: p.allow_multiple_instances, child: p.child.clone(), id: p.id.clone(), name: p.name.clone(), action: None })
+}
+
+/// One configured action of `app`, built through the same command rules and
+/// construction as the application. Actions are desktop/foreground only,
+/// have no environment overrides and no instance identity.
+pub(crate) fn resolve_action(app: &ProcessConfig, action: &crate::config::ActionConfig, service: bool) -> Result<ResolvedLaunch> {
+    ensure!(!service, "Application actions are available only in desktop or foreground mode");
+    let spec = action.command();
+    let kind = validate_command(&spec)?;
+    let (executable, command_line) = command_line(&spec, kind, false)?;
+    Ok(ResolvedLaunch { kind, target: action.program.clone(), args: action.args.clone(), executable, command_line, cwd: action.cwd.clone(),
+        env: BTreeMap::new(), protected_script: false, allow_multiple_instances: true, child: None, id: app.id.clone(), name: app.name.clone(),
+        action: Some((action.id.clone(), action.name.clone())) })
 }
 
 /// Suggestions are advisory and are evaluated only on an explicit editor

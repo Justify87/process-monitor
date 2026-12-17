@@ -194,8 +194,11 @@ pub struct Terminal {
     updates: Output,
 }
 impl Terminal {
-    pub fn new(history: &Arc<History>, app_id: &str, app_name: &str, updates: Output) -> Result<Self> {
-        let session = Session::new(crate::config::random_token()?, app_id, app_name);
+    /// `action` (ID, name) tags an action run's own session; `app_*` always
+    /// name the managed (parent) application.
+    pub fn new(history: &Arc<History>, app_id: &str, app_name: &str, action: Option<(&str, &str)>, updates: Output) -> Result<Self> {
+        let mut session = Session::new(crate::config::random_token()?, app_id, app_name);
+        if let Some((id, name)) = action { session = session.for_action(id, name); }
         let (input_read, input_write) = pipe().context("create terminal input pipe")?;
         let (output_read, output_write) = pipe().context("create terminal output pipe")?;
         let mut handle = 0;
