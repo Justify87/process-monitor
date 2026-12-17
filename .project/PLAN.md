@@ -32,7 +32,7 @@ The plan is grounded in the inspected base above; recheck exact lines and open c
 
 ## 4. Implementation work orders
 
-Run one order per implementation session, in sequence. Each order has one deliverable and one acceptance criterion. Commit each completed step with the given wo-<ID> prefix. Do not mark the PR Ready while this plan is active.
+Run one order per implementation session, in sequence. Each order has one deliverable and one cohesive acceptance-criteria section; that section may contain multiple checks for the same deliverable. Commit each completed step with the given wo-<ID> prefix. Do not mark the PR Ready while this plan is active.
 
 ### WO-PA-01 — Persist and validate action definitions
 

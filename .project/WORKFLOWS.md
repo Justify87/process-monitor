@@ -18,7 +18,7 @@
 - Stable release checkbox requires completed real-PC acceptance (ComfyUI, SmartGallery, FileBrowser Quantum, ConPTY, UAC, desktop + service modes).
 
 ## 4. Work Orders & Independent Verification
-- Write one work order for one implementation unit with one explicit acceptance criterion. Keep work orders short and self-contained; include exact files, relevant contract slices, and the narrow verification command.
+- Write one work order for one implementation unit with one cohesive acceptance-criteria section; it may contain multiple checks for that deliverable. Split independent Done-when outcomes into separate orders. Keep work orders short and self-contained; include exact files, relevant contract slices, and narrow verification commands.
 - Plan, implementation, and verification happen in separate sessions. Each implementation step ends in one commit whose subject references its work order ID (wo-<ID>: <summary>).
 - The independent verifier receives only the acceptance criteria, relevant contract slices, and candidate diff. Do not provide implementation-chat history or rationale.
 - Keep settled decisions in .project/DECISIONS.md beside the specification, one concise chose A; rejected B because C entry per decision.

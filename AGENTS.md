@@ -1,7 +1,7 @@
 # AGENTS.md — Execution & Context Kernel
 
 ## 1. Work-Order & Session Rules (Mandatory)
-- **One work order = one unit:** Each order has one deliverable and one acceptance criterion. Split independent deliverables into sequential orders; each implementation step gets its own commit referencing the order ID (wo-<ID>: <summary>).
+- **One work order = one unit:** Each order has one deliverable and one cohesive acceptance-criteria section, which may contain multiple checks for that deliverable. Split independent deliverables into sequential orders; if an order needs two independent Done-when outcomes, split it. Each implementation step gets its own commit referencing the order ID (wo-<ID>: <summary>).
 - **Separate sessions:** Plan, implement, and verify in separate sessions. A verification session receives only the acceptance criteria, relevant contract slices, and the diff; omit implementation-chat history and rationale.
 - **Decision record:** Keep settled architectural decisions in .project/DECISIONS.md, beside the product specification. Record each as one short line: chose A; rejected B because C. Read the relevant entries before proposing architectural changes.
 

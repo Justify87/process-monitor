@@ -38,7 +38,7 @@ Constraints:
 - No new dependencies, no weakened tests/timeouts, no verbose output dumps.
 
 Acceptance Criteria & Output:
-- Done when: <single testable condition + quiet command, e.g. cargo test -q module_name>
+- Done when: <one acceptance section containing the checks required to prove this deliverable, plus narrow verification commands>
 - Commit (implementer only): Commit this step locally with message `wo-<ID>: <short summary>` once green.
 - Return ONLY (<150 words):
   1. Status: PASS | FAIL | BLOCKER
