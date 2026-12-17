@@ -2,6 +2,7 @@
 
 ## 1. Context & Delegation Rules (Mandatory)
 - **Zero-History Subagents:** Always spawn subagents with `fork_turns="none"` (use `fork_turns=1` only if the immediate previous turn's output is strictly required).
+- **Mandatory Skill:** Before spawning ANY subagent, read and apply `.agents/skills/work-order/SKILL.md`.
 - **Minimal Context Packet:** Never instruct a subagent to "read all docs." The orchestrator must pass a bounded **Work Order** containing only:
   1. `GOAL`: Single verifiable outcome.
   2. `FILES`: Exact file paths and line ranges to read/edit.
@@ -26,4 +27,5 @@
 - **Design:** KISS, YAGNI, native Windows/host APIs first. One authority per contract. Remove obsolete code cleanly (no shims, archives, or dead fallbacks). Never weaken assertions, extend timeouts, or alter pins to hide failures.
 - **Boundaries:** No implicit `main` merge, release, repo-setting change, or host-machine modification. Keep unrelated changes separate. Never leak real user paths, tokens, or secrets into commits, logs, or PRs.
 - **Reviewer Isolation:** For material changes, spawn one separate reviewer subagent (`fork_turns="none"`) given *only* `git diff` and the relevant contract `§` slice—never the full document set or implementation rationale.
+- **Fresh Review:** Every material change requires one separate `reviewer` subagent (`fork_turns="none"`) given ONLY `git diff` and the affected contract `§`-sections.
 - **Completion:** Keep PRs in Draft during work; remove completed `.project/PLAN.md` before marking Ready. Only the latest Ready CI run on the exact candidate head/base counts as integration evidence.
