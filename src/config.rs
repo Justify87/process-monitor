@@ -57,6 +57,9 @@ pub struct ProcessConfig {
     /// Configured application actions, persisted as `[[process.action]]`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub action: Vec<ActionConfig>,
+    /// Optional Web UI link shown on the dashboard; never probed or scraped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub web_url: Option<String>,
 }
 
 /// Single authority for action icon keys; each names a built-in sprite entry.
@@ -137,6 +140,8 @@ struct ProcessConfigInput {
     child: Option<ChildIdentity>,
     #[serde(default)]
     action: Vec<ActionConfig>,
+    #[serde(default)]
+    web_url: Option<String>,
 }
 impl TryFrom<ProcessConfigInput> for ProcessConfig {
     type Error = &'static str;
@@ -150,7 +155,7 @@ impl TryFrom<ProcessConfigInput> for ProcessConfig {
         };
         Ok(Self { id: input.id, name: input.name, program: input.program, runtime: input.runtime,
             cwd: input.cwd, args: input.args, autostart: input.autostart, restart_policy,
-            allow_multiple_instances: input.allow_multiple_instances, env: input.env, child: input.child, action: input.action })
+            allow_multiple_instances: input.allow_multiple_instances, env: input.env, child: input.child, action: input.action, web_url: input.web_url })
     }
 }
 
@@ -243,6 +248,9 @@ impl Config {
             ensure!(ids.insert(&p.id), "duplicate process ID: {}", p.id);
             ensure!(!p.name.trim().is_empty(), "empty process name");
             crate::launch::validate(p)?;
+            if let Some(url) = &p.web_url {
+                validate_web_url(url).with_context(|| format!("{}: invalid web_url", p.id))?;
+            }
             ensure!(p.action.len() <= MAX_ACTIONS, "{}: at most {MAX_ACTIONS} actions per application", p.id);
             let mut action_ids = HashSet::new();
             for a in &p.action {
@@ -255,6 +263,71 @@ impl Config {
         }
         Ok(())
     }
+}
+
+fn parse_nonzero_port(port_str: &str) -> Result<u16> {
+    ensure!(!port_str.is_empty() && port_str.bytes().all(|b| b.is_ascii_digit()), "invalid port");
+    let port: u16 = port_str.parse().context("invalid port")?;
+    ensure!(port != 0, "port must be nonzero");
+    Ok(port)
+}
+
+pub fn validate_web_url(url: &str) -> Result<()> {
+    ensure!(!url.is_empty() && url.len() <= 512, "web_url must be 1–512 bytes");
+    ensure!(
+        !url.bytes().any(|b| b <= 0x20 || b == 0x7f) && !url.chars().any(char::is_whitespace),
+        "web_url must not contain whitespace or control characters"
+    );
+    if let Some(rest) = url.strip_prefix(':') {
+        let (port_str, tail) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, ""),
+        };
+        parse_nonzero_port(port_str)?;
+        ensure!(!tail.starts_with("//"), "port-relative web_url path must not start with '//'");
+        return Ok(());
+    }
+    let after_scheme = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+        .context("web_url must use http://, https://, or :port")?;
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    ensure!(!authority.is_empty(), "web_url is missing host");
+    ensure!(!authority.contains('@'), "web_url must not contain credentials");
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6, rest)) = after_open.split_once(']') else {
+            anyhow::bail!("web_url has unclosed IPv6 host");
+        };
+        ensure!(
+            !ipv6.is_empty()
+                && ipv6.contains(':')
+                && ipv6.bytes().all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.'),
+            "web_url has invalid IPv6 host"
+        );
+        if !rest.is_empty() {
+            let port_str = rest.strip_prefix(':').context("web_url has invalid port separator")?;
+            parse_nonzero_port(port_str)?;
+        }
+    } else {
+        let (host, port_opt) = match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        };
+        ensure!(
+            !host.is_empty()
+                && !host.starts_with('.')
+                && !host.ends_with('.')
+                && !host.starts_with('-')
+                && !host.ends_with('-')
+                && !host.contains("..")
+                && host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.'),
+            "web_url has invalid host"
+        );
+        if let Some(port_str) = port_opt {
+            parse_nonzero_port(port_str)?;
+        }
+    }
+    Ok(())
 }
 
 // The lock record contains an endpoint only after a confirmed readiness
@@ -618,5 +691,67 @@ cwd = 'C:\Apps'
         assert!(c.validate().is_err());
         c.process[0].program = r"C:\%TEMP%\run.bat".into();
         assert!(c.validate().is_err());
+    }
+    #[test]
+    fn web_url_absent_loads_none_and_omits_on_serialize() {
+        let c = Config::parse(BASE).unwrap();
+        assert_eq!(c.process[0].web_url, None);
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(!text.contains("web_url"));
+        let dir = std::env::temp_dir().join(format!("pm-web-url-none-{}", random_token().unwrap()));
+        let history = crate::history::History::open(dir.join("terminal-history"), 256);
+        let snapshot = crate::manager::Entry::new_idle(c.process[0].clone(), history).snapshot();
+        let json = serde_json::to_value(&snapshot).unwrap();
+        assert!(json.get("web_url").is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn web_url_valid_roundtrips_and_appears_in_snapshot() {
+        let dir = std::env::temp_dir().join(format!("pm-web-url-valid-{}", random_token().unwrap()));
+        let history = crate::history::History::open(dir.join("terminal-history"), 256);
+        for link in [
+            "http://127.0.0.1:8188/",
+            "https://my-app.tail1234.ts.net/ui",
+            "http://[::1]:8080/",
+            ":8188",
+            ":8188/ui?x=1",
+        ] {
+            let input = format!("{BASE}web_url = \"{link}\"\n");
+            let c = Config::parse(&input).unwrap();
+            assert_eq!(c.process[0].web_url.as_deref(), Some(link));
+            let text = toml::to_string_pretty(&c).unwrap();
+            let again = Config::parse(&text).unwrap();
+            assert_eq!(again.process[0].web_url.as_deref(), Some(link));
+            let snapshot = crate::manager::Entry::new_idle(again.process[0].clone(), history.clone()).snapshot();
+            let json = serde_json::to_value(&snapshot).unwrap();
+            assert_eq!(json.get("web_url").and_then(|v| v.as_str()), Some(link));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn web_url_rejects_unsafe_and_malformed_values() {
+        let too_long = format!("http://127.0.0.1/{}", "a".repeat(500));
+        for bad in [
+            "",
+            "javascript:alert(1)",
+            "file:///C:/app",
+            "ftp://127.0.0.1/",
+            "data:text/html,hi",
+            "http://user:pass@127.0.0.1:8080/",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:70000",
+            "http://:8080",
+            "http://",
+            ":0",
+            ":70000",
+            ":+80",
+            ":8080//evil",
+            "http://exam ple.com",
+            too_long.as_str(),
+        ] {
+            let mut c = config();
+            c.process[0].web_url = Some(bad.to_owned());
+            assert!(c.validate().is_err(), "expected rejection for {bad:?}");
+        }
     }
 }

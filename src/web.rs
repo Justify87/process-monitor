@@ -802,7 +802,7 @@ async fn launch_preview(State(app): State<Shared>, Json(query): Json<PreviewQuer
     let cwd = query.program.parent().map(Path::to_path_buf).unwrap_or_default();
     let config = ProcessConfig { id: "preview".into(), name: "preview".into(), program: query.program, runtime: query.runtime,
         cwd, args: Vec::new(), autostart: false, restart_policy: Default::default(), allow_multiple_instances: false,
-        env: Default::default(), child: None, action: Vec::new() };
+        env: Default::default(), child: None, action: Vec::new(), web_url: None };
     match crate::launch::resolve(&config, service) {
         Ok(launch) => Json(LaunchPreview { executable: launch.executable, command_line: launch.command_line }).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(),
