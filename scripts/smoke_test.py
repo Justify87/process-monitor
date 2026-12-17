@@ -203,8 +203,10 @@ def ulr_runtime_feasibility(root, system, api, act, find, base):
     ps_script=root/"ULR native probe.ps1"
     ps_script.write_text("""param([string]$Named,[switch]$Flag)
 $ErrorActionPreference = 'Stop'
+[Console]::Out.WriteLine('PMDIAG script-start ms=' + [int]([DateTime]::Now - [Diagnostics.Process]::GetCurrentProcess().StartTime).TotalMilliseconds)
 $data = [ordered]@{Version=$PSVersionTable.PSVersion.ToString(); Named=$Named; Flag=[bool]$Flag; Arguments=@($args)}
 [System.IO.File]::WriteAllText($env:PM_ULR_RESULT, ($data | ConvertTo-Json -Compress -Depth 4), (New-Object System.Text.UTF8Encoding($false)))
+[Console]::Out.WriteLine('PMDIAG script-end ms=' + [int]([DateTime]::Now - [Diagnostics.Process]::GetCurrentProcess().StartTime).TotalMilliseconds)
 exit 23
 """,encoding="ascii")
     py_script=root/"ULR native probe.py"
@@ -299,7 +301,7 @@ sys.exit(23)
             data=json.loads(result.read_text(encoding="utf-8-sig")) if result.is_file() else None
             print("ULR feasibility:",json.dumps({"id":id,"requested":expected,"actual":data,
                   "root_exit":end["last_exit"],"seconds":round(time.monotonic()-started,2),"native":native},ensure_ascii=True),flush=True)
-            if data is None or end["last_exit"]!=23: console()
+            if data is None or end["last_exit"]!=23 or kind.startswith("ps-"): console()
             if kind in ("ps-basic","ps-edge") and (data is None or end["last_exit"]!=23 or
                     data["Named"]!="value" or not data["Flag"] or data["Arguments"]!=expected):
                 failures.append(id+": baseline -File invocation did not round-trip")
