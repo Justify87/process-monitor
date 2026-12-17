@@ -1,6 +1,11 @@
 # AGENTS.md — Execution & Context Kernel
 
-## 1. Context & Delegation Rules (Mandatory)
+## 1. Work-Order & Session Rules (Mandatory)
+- **One work order = one unit:** Each order has one deliverable and one acceptance criterion. Split independent deliverables into sequential orders; each implementation step gets its own commit referencing the order ID (wo-<ID>: <summary>).
+- **Separate sessions:** Plan, implement, and verify in separate sessions. A verification session receives only the acceptance criteria, relevant contract slices, and the diff; omit implementation-chat history and rationale.
+- **Decision record:** Keep settled architectural decisions in .project/DECISIONS.md, beside the product specification. Record each as one short line: chose A; rejected B because C. Read the relevant entries before proposing architectural changes.
+
+## 2. Context & Delegation Rules (Mandatory)
 - **Zero-History Subagents:** Always spawn subagents with `fork_turns="none"` (use `fork_turns=1` only if the immediate previous turn's output is strictly required).
 - **Mandatory Skill:** Before spawning ANY subagent, read and apply `.agents/skills/work-order/SKILL.md`.
 - **Minimal Context Packet:** Never instruct a subagent to "read all docs." The orchestrator must pass a bounded **Work Order** containing only:
@@ -14,8 +19,9 @@
   - Stop immediately on missing evidence or contract conflict; report the exact blocker without speculation.
 - **Architectural Decisions:** Read relevant lines in `.project/DECISIONS.md` before proposing architectural changes or revisiting settled trade-offs. Record new settled trade-offs as one line (`[D-XX] Chose A; rejected B because C`).
 
-## 2. Contract Routing Table (Read ONLY matching slices)
+## 3. Contract Routing Table (Read ONLY matching slices)
 - **UI / CSS / Icons / Layout / A11y:** Read `DESIGN.md` (only affected `§1`–`§8`; read `§2` *only* when touching `assets/process-monitor.svg` or `.ico`).
+- **Application actions:** Read `.project/PRODUCT.md` lifecycle, process, security, and diagnostics rules plus `DESIGN.md §3`–`§5` as applicable.
 - **Lifecycle / Tray / Picker / Startup:** Read `.project/PRODUCT.md §1`.
 - **ConPTY / Jobs / Instance Guard / Config:** Read `.project/PRODUCT.md §2`.
 - **Windows Service (SCM) / Network / Security:** Read `.project/PRODUCT.md §3`.
@@ -23,7 +29,7 @@
 - **CI Dispatch / PR Readiness / Releases:** Read `.project/WORKFLOWS.md` (and `docs/RELEASING.md` only for releases).
 - **Active Multi-Step Work:** Read `.project/PLAN.md` if present.
 
-## 3. Core Engineering Invariants
+## 4. Core Engineering Invariants
 - **Authority:** Explicit current owner instructions > active `.project/PLAN.md` > contracts (`PRODUCT.md`, `DESIGN.md`) > codebase.
 - **Design:** KISS, YAGNI, native Windows/host APIs first. One authority per contract. Remove obsolete code cleanly (no shims, archives, or dead fallbacks). Never weaken assertions, extend timeouts, or alter pins to hide failures.
 - **Boundaries:** No implicit `main` merge, release, repo-setting change, or host-machine modification. Keep unrelated changes separate. Never leak real user paths, tokens, or secrets into commits, logs, or PRs.
