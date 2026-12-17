@@ -1350,7 +1350,7 @@ autostart = false"#).unwrap();
         apply_settings(&mut state, candidate, &config_path, &history, Mode::Desktop { separate: false }, HashMap::new()).unwrap();
 
         assert_eq!(state.revision, 2);
-        assert_eq!(state.config.process, vec![app2.clone(), app1.clone()]);
+        assert!(state.config.process == vec![app2.clone(), app1.clone()]);
         assert_eq!(state.entries.iter().map(Entry::id).collect::<Vec<_>>(), vec!["app-2", "app-1"]);
         assert!(!state.entries[1].editable());
         assert!(rx1.same_channel(&state.entries[1].terminal()));
@@ -1358,7 +1358,7 @@ autostart = false"#).unwrap();
         assert_eq!(snapshots.iter().map(|s| s["id"].as_str().unwrap()).collect::<Vec<_>>(), vec!["app-2", "app-1"]);
         assert_eq!(snapshots[1]["phase"], "restart_wait");
         let on_disk = Config::load(&config_path).unwrap();
-        assert_eq!(on_disk.process, vec![app2, app1]);
+        assert!(on_disk.process == vec![app2, app1]);
 
         drop(rx1);
         drop(state);
